@@ -10,7 +10,7 @@ as work lands, and record a decision here when it changes.
 | Phase | Content                  | Release | Status            |
 |-------|--------------------------|---------|-------------------|
 | 0     | Repository reset         |         | Done (2026-12-06) |
-| 1     | First end-to-end version | 0.0.1   | In progress       |
+| 1     | First end-to-end version | 0.0.1   | Awaiting 0.0.1    |
 | 2     | Generators               |         | Not started       |
 | 3     | Macros                   |         | Not started       |
 | 4     | Runner parity            |         | Not started       |
@@ -319,7 +319,7 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   macro is needed yet) with `--time-budget`, `--seed`, plain output and
   the exit code; `check()`.
 - The self-test harness `minigun/tests/self/` with modules `rng`,
-  `stream`, `shrink`, `search`, `specify` and `budget`.
+  `stream`, `shrink`, `generate`, `search`, `specify` and `budget`.
 - Done when `cargo test -p minigun --test self -- --time-budget 10`
   passes with, among others: an integer shrink bisects to the exact
   boundary within 2·log2 evaluations; a failing list shrinks to exactly

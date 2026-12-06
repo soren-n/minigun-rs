@@ -43,3 +43,15 @@
 - The time budget: minigun-py's attempt policy and constants and its
   `TimeBudget` of equal shares per property.
 - A build with `panic = "abort"` is refused at compile time.
+- The harness: `minigun::main!(time_budget = .., modules = [..])` builds
+  a test binary's `main` (a `[[test]]` target with `harness = false`)
+  that accepts `--time-budget`/`-t` and `--seed`/`-s`, prints a run
+  header with the seed, `FOUND`, `FAIL` and `BROKEN` lines and a
+  `Tests: PASS`/`Tests: FAIL` verdict with the seed to reproduce. It
+  exits 0 when the tests pass, 1 when they fail and 2 on a bad argument. A module whose `spec()` panics is
+  reported as broken and fails the run.
+- `minigun::check(spec)` and `check_with_seed(spec, seed)` run a spec
+  inside an ordinary `#[test]` and panic naming the seed on failure.
+- minigun tests itself through its own harness
+  (`cargo test -p minigun --test self`), with modules `rng`, `stream`,
+  `shrink`, `generate`, `search`, `specify` and `budget`.

@@ -42,6 +42,10 @@ cargo test -p minigun --test self -- --time-budget 30
 cargo test -p minigun --test self -- --time-budget 30 --seed 42
 ```
 
+The `self` target accepts no test-name filter until phase 4 brings the
+libtest flags, so `cargo test -p minigun <filter>` fails on it: add
+`--lib` to filter the unit tests.
+
 ## Workspace
 
 - `minigun/` - the library and runner (from phase 1). Users will add it as

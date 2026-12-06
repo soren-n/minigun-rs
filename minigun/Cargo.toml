@@ -12,3 +12,8 @@ readme.workspace = true
 
 [lints]
 workspace = true
+
+[[test]]
+name = "self"
+path = "tests/self/main.rs"
+harness = false

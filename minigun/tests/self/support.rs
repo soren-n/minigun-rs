@@ -1,0 +1,59 @@
+//! Helpers shared by the self-test modules.
+
+use minigun::generate::{Generator, int_range};
+use minigun::search::{Search, Verdict, find_counter_example};
+use minigun::{Dissection, Rng};
+
+/// Seeds: every `u64`.
+pub fn seeds() -> Generator<u64> {
+    int_range(0, u64::MAX)
+}
+
+/// The first-failing-child search over a dissection: from a failing
+/// root, move to the first alternative that fails until none does.
+/// Returns the minimum and the number of evaluations.
+pub fn first_failing<T: Clone + 'static>(
+    root: Dissection<T>,
+    fails: impl Fn(&T) -> bool,
+) -> (T, usize) {
+    let mut node = root;
+    let mut evaluations = 0;
+    'descend: loop {
+        for child in &node.shrinks {
+            evaluations += 1;
+            if fails(&child.head) {
+                node = child;
+                continue 'descend;
+            }
+        }
+        return (node.head, evaluations);
+    }
+}
+
+/// A search of `max_attempts` attempts from a source seeded with `seed`,
+/// with no deadlines.
+pub fn search<A, V>(
+    seed: u64,
+    generator: &Generator<A>,
+    max_attempts: usize,
+    law: impl Fn(A) -> V,
+) -> Search
+where
+    A: Clone + std::fmt::Debug + 'static,
+    V: Verdict,
+{
+    find_counter_example(
+        &mut Rng::seed(seed),
+        law,
+        generator,
+        max_attempts,
+        None,
+        None,
+        None,
+    )
+}
+
+/// The heads of a dissection's immediate alternatives.
+pub fn heads<T: 'static>(dissection: &Dissection<T>) -> Vec<T> {
+    dissection.shrinks.iter().map(|child| child.head).collect()
+}
