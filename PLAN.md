@@ -160,7 +160,10 @@ model:
      otherwise minigun-py's `ints` tiers; narrow means at most 256 values
      (`u8`, `i8`), since a 16-bit domain exceeds the attempt cap anyway.
      Both are Rust-only, not constants shared with minigun-py. Default
-     strings mix in multi-byte UTF-8, to find byte-index slicing bugs.
+     strings mix in multi-byte UTF-8, to find byte-index slicing bugs:
+     `strings` takes an alphabet, `DEFAULT_ALPHABET` is `PRINTABLE`
+     plus ten multi-byte characters, and `Generate` for `String` and
+     `char` (branch 3) draws from `DEFAULT_ALPHABET`.
      Maps and sets are drawn from sequences and shrink those sequences.
      minigun-py's `float_range(lo, hi, edges)` is two functions,
      `float_range` (edges) and `uniform_float_range`, since a bare `true`

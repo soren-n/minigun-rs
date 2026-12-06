@@ -57,3 +57,29 @@ where
 pub fn heads<T: 'static>(dissection: &Dissection<T>) -> Vec<T> {
     dissection.shrinks.iter().map(|child| child.head).collect()
 }
+
+/// Samples from `generator`, discards skipped, up to `count` of them.
+pub fn samples<T: Clone + 'static>(
+    generator: &Generator<T>,
+    seed: u64,
+    count: usize,
+) -> Vec<Dissection<T>> {
+    let mut rng = Rng::seed(seed);
+    (0..count)
+        .filter_map(|_| generator.sample(&mut rng))
+        .collect()
+}
+
+/// Every node of `node`'s tree to `depth` levels satisfies `holds`.
+pub fn every_node<T: 'static>(
+    node: &Dissection<T>,
+    depth: u32,
+    holds: &impl Fn(&T) -> bool,
+) -> bool {
+    holds(&node.head)
+        && (depth == 0
+            || node
+                .shrinks
+                .iter()
+                .all(|child| every_node(&child, depth - 1, holds)))
+}

@@ -7,24 +7,12 @@
 //! universal laws.
 
 use minigun::generate::{
-    Generator, bools, bounded_vecs, constant, float_range, floats, int_range,
-    ints, nonzero_int_range, tuples, uniform_float_range, vecs,
+    bools, bounded_vecs, constant, float_range, floats, int_range, ints,
+    nonzero_int_range, tuples, uniform_float_range, vecs,
 };
-use minigun::{Cardinality, Dissection, Rng, Spec, conj, prop};
+use minigun::{Cardinality, Spec, conj, prop};
 
-use crate::support::{first_failing, seeds};
-
-/// Samples from `generator`, discards skipped, up to `count` of them.
-fn samples<T: Clone + 'static>(
-    generator: &Generator<T>,
-    seed: u64,
-    count: usize,
-) -> Vec<Dissection<T>> {
-    let mut rng = Rng::seed(seed);
-    (0..count)
-        .filter_map(|_| generator.sample(&mut rng))
-        .collect()
-}
+use crate::support::{first_failing, samples, seeds};
 
 pub fn spec() -> Spec {
     conj![

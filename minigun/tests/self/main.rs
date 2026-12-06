@@ -11,6 +11,7 @@
 #![allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 
 mod budget;
+mod collections;
 mod generate;
 mod rng;
 mod search;
@@ -21,5 +22,14 @@ mod support;
 
 minigun::main!(
     time_budget = 10,
-    modules = [rng, stream, shrink, generate, search, specify, budget]
+    modules = [
+        rng,
+        stream,
+        shrink,
+        generate,
+        collections,
+        search,
+        specify,
+        budget
+    ]
 );

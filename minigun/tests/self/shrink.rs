@@ -2,23 +2,9 @@
 
 use minigun::generate::{bools, floats, int_range, tuples, vecs};
 use minigun::shrink::{self, chunk_removals};
-use minigun::{Dissection, Spec, conj, prop};
+use minigun::{Spec, conj, prop};
 
-use crate::support::{first_failing, heads};
-
-/// Every node of `node`'s tree to `depth` levels satisfies `holds`.
-fn every_node<T: 'static>(
-    node: &Dissection<T>,
-    depth: u32,
-    holds: &impl Fn(&T) -> bool,
-) -> bool {
-    holds(&node.head)
-        && (depth == 0
-            || node
-                .shrinks
-                .iter()
-                .all(|child| every_node(&child, depth - 1, holds)))
-}
+use crate::support::{every_node, first_failing, heads};
 
 /// Whether a bisection over `distance` took few enough evaluations: each
 /// halves the interval, and the final node's alternatives are walked once

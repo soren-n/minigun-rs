@@ -364,6 +364,35 @@ fn float_node<F: Float>(
     Dissection::new(value, shrinks)
 }
 
+/// The dissection of a string that shrinks by removing chunks of
+/// characters, largest first, while at least `min_length` characters
+/// remain; characters themselves do not shrink. Positions count
+/// characters, not bytes, so a removal never splits a character. This is
+/// minigun-py's string order.
+///
+/// ```
+/// use minigun::shrink;
+///
+/// let tree = shrink::string("abc".to_string(), 1);
+/// let alternatives: Vec<String> =
+///     tree.shrinks.iter().map(|child| child.head).collect();
+/// assert_eq!(alternatives, ["c", "bc", "ac", "ab"]);
+/// ```
+#[must_use]
+pub fn string(value: String, min_length: usize) -> Dissection<String> {
+    let trim: Trimmer<String> = Rc::new(move |value: &String| {
+        let chars: Rc<[char]> = value.chars().collect();
+        let removable = chars.len().saturating_sub(min_length);
+        Stream::new(move || {
+            let chars = Rc::clone(&chars);
+            chunk_removals(chars.len(), removable).map(move |(start, end)| {
+                chars[..start].iter().chain(&chars[end..]).collect()
+            })
+        })
+    });
+    unfold(value, &[trim])
+}
+
 /// The dissection of a vector from the dissections of its elements.
 ///
 /// The alternatives remove chunks of elements first, largest chunks
@@ -846,5 +875,43 @@ mod tests {
         let last = *heads(&floating(2.5, 1000.0)).last().unwrap();
         assert_eq!(last, 999.999_998_142_011_5);
         assert_eq!(heads(&floating(2.5, 1000.0)).len(), 30);
+    }
+
+    /// String trees from minigun-py's `shrink.string`.
+    #[test]
+    fn string_alternatives_follow_minigun_py() {
+        let heads_of = |value: &str, min_length| -> Vec<String> {
+            heads(&super::string(value.to_string(), min_length))
+        };
+        assert_eq!(heads_of("abc", 1), ["c", "bc", "ac", "ab"]);
+        assert_eq!(
+            heads_of("h\u{e9}llo", 0),
+            [
+                "",
+                "llo",
+                "h\u{e9}o",
+                "\u{e9}llo",
+                "hllo",
+                "h\u{e9}lo",
+                "h\u{e9}lo",
+                "h\u{e9}ll"
+            ]
+        );
+        let grand: Vec<Vec<String>> = super::string("abcd".to_string(), 2)
+            .shrinks
+            .iter()
+            .map(|child| heads(&child))
+            .collect();
+        assert_eq!(
+            grand,
+            [
+                vec![],
+                vec![],
+                vec!["cd", "bd", "bc"],
+                vec!["cd", "ad", "ac"],
+                vec!["bd", "ad", "ab"],
+                vec!["bc", "ac", "ab"],
+            ]
+        );
     }
 }

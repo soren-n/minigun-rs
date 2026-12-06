@@ -9,6 +9,22 @@
 //!
 //! [`filter`]: Generator::filter
 //!
+//! # Maps and sets
+//!
+//! Maps and sets are drawn as sequences, of entries or of elements, and
+//! shrink those sequences, as minigun-py's dicts and sets do: chunks of
+//! the sequence are removed first, then its items shrink one at a time
+//! (an entry shrinks its key and value round-robin), and each
+//! alternative is rebuilt into the collection. Of entries with equal
+//! keys the last value wins, and equal elements collapse, so a map or
+//! set may hold fewer items than were drawn. Iteration order never
+//! decides a draw or a shrink.
+//!
+//! A `HashMap` or `HashSet` iterates, and prints, in an order that
+//! changes from process to process. A law that iterates one can then
+//! pass and fail on the same value, and a seed no longer replays it: use
+//! the `btree_` forms when the order matters.
+//!
 //! ```
 //! use minigun::generate::{int_range, vecs};
 //! use minigun::Rng;
@@ -27,10 +43,20 @@ use crate::integer::Integer;
 use crate::rng::Rng;
 use crate::shrink::{self, Dissection, Product};
 
+mod collections;
 mod numbers;
+mod strings;
 
+pub use collections::{
+    arrays, bounded_btree_maps, bounded_btree_sets, bounded_hash_maps,
+    bounded_hash_sets, bounded_vec_deques, boxes, btree_maps, btree_sets,
+    hash_maps, hash_sets, options, results, vec_deques,
+};
 pub use numbers::{
     float_range, floats, ints, nonzero_int_range, uniform_float_range,
+};
+pub use strings::{
+    DEFAULT_ALPHABET, PRINTABLE, bounded_strings, char_range, chars, strings,
 };
 
 /// The sampler of a [`Generator<T>`]: draws a dissection, or `None` on a

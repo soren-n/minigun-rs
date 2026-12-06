@@ -15,6 +15,16 @@
   are the same on every platform.
 - `shrink::floating`, minigun-py's float shrink order, matched bit for
   bit for `f64`; `f32` halves in `f32`, to its own precision.
+- `strings(alphabet)` and `bounded_strings`, minigun-py's draws and
+  string shrink order (`shrink::string`: removals by character, never
+  splitting one); `PRINTABLE` (Python's `string.printable`) and
+  `DEFAULT_ALPHABET`, which adds ten characters of two to four bytes.
+- `chars(alphabet)`; `char_range`, which skips surrogates.
+- `options` (minigun-py's `optional`), `results`, `boxes`, `arrays` and
+  `vec_deques`/`bounded_vec_deques`.
+- `btree_maps`, `hash_maps`, `btree_sets`, `hash_sets` and their
+  `bounded_` forms, drawn and shrunk as sequences of entries or elements,
+  as minigun-py's dicts and sets.
 
 ## 0.0.1 (2026-12-06)
 
