@@ -27,6 +27,12 @@ use crate::integer::Integer;
 use crate::rng::Rng;
 use crate::shrink::{self, Dissection, Product};
 
+mod numbers;
+
+pub use numbers::{
+    float_range, floats, ints, nonzero_int_range, uniform_float_range,
+};
+
 /// The sampler of a [`Generator<T>`]: draws a dissection, or `None` on a
 /// discard.
 type Sampler<T> = Rc<dyn Fn(&mut Rng) -> Option<Dissection<T>>>;

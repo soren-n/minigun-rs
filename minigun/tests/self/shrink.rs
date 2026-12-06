@@ -1,6 +1,6 @@
 //! Properties of shrink trees and shrink orders.
 
-use minigun::generate::{bools, int_range, tuples, vecs};
+use minigun::generate::{bools, floats, int_range, tuples, vecs};
 use minigun::shrink::{self, chunk_removals};
 use minigun::{Dissection, Spec, conj, prop};
 
@@ -111,6 +111,31 @@ pub fn spec() -> Spec {
                     .collect();
                 (target == value || alternatives.first() == Some(&target))
                     && distances.windows(2).all(|pair| pair[0] > pair[1])
+            }
+        ),
+        prop(
+            "float alternatives start at the target and are strictly closer to it",
+            tuples((floats::<f64>(), floats::<f64>())),
+            |(target, value)| {
+                let alternatives = heads(&shrink::floating(target, value));
+                #[allow(clippy::float_cmp)]
+                if value == target {
+                    return alternatives.is_empty();
+                }
+                alternatives.first() == Some(&target)
+                    && alternatives
+                        .iter()
+                        .all(|x| (x - target).abs() < (value - target).abs())
+            }
+        ),
+        prop(
+            "every node of a float shrink tree lies between target and root",
+            tuples((floats::<f64>(), floats::<f64>())),
+            |(target, value)| {
+                let (low, high) = (target.min(value), target.max(value));
+                every_node(&shrink::floating(target, value), 3, &|x| {
+                    (low..=high).contains(x)
+                })
             }
         ),
         prop(

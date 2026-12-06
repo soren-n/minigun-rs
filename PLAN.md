@@ -11,7 +11,7 @@ as work lands, and record a decision here when it changes.
 |-------|--------------------------|---------|-------------------|
 | 0     | Repository reset         |         | Done (2026-12-06) |
 | 1     | First end-to-end version | 0.0.1   | Done (2026-12-06) |
-| 2     | Generators               |         | Not started       |
+| 2     | Generators               |         | In progress       |
 | 3     | Macros                   |         | Not started       |
 | 4     | Runner parity            |         | Not started       |
 | 5     | Docs, CI                 | 0.1.0   | Not started       |
@@ -155,9 +155,16 @@ model:
      constructors free functions. Wide integer types draw small-value
      tiers plus boundary values (`0`, `1`, `-1`, `MIN`, `MAX`), which find
      overflow bugs because overflow checks are on in test builds; narrow
-     types draw uniformly, so coverage counts hold. Default strings mix in
-     multi-byte UTF-8, to find byte-index slicing bugs. Maps and sets are
-     drawn from sequences and shrink those sequences.
+     types draw uniformly, so coverage counts hold. Decided in phase 2:
+     `ints::<T>()` draws a boundary value with probability 10% and
+     otherwise minigun-py's `ints` tiers; narrow means at most 256 values
+     (`u8`, `i8`), since a 16-bit domain exceeds the attempt cap anyway.
+     Both are Rust-only, not constants shared with minigun-py. Default
+     strings mix in multi-byte UTF-8, to find byte-index slicing bugs.
+     Maps and sets are drawn from sequences and shrink those sequences.
+     minigun-py's `float_range(lo, hi, edges)` is two functions,
+     `float_range` (edges) and `uniform_float_range`, since a bare `true`
+     reads badly at a call site.
    - **Invalid arguments** to a generator or combinator panic at
      construction with a message naming the argument, documented under
      `# Panics` (minigun-py raises `ValueError` or `TypeError`). The

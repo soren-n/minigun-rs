@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 
-use minigun::generate::{int_range, tuples, vecs};
+use minigun::generate::{float_range, int_range, tuples, vecs};
 use minigun::search::{CounterExample, find_counter_example};
 use minigun::{Failure, Rng, Spec, conj, prop};
 
@@ -10,6 +10,25 @@ use crate::support::{search, seeds};
 
 pub fn spec() -> Spec {
     conj![
+        // At least half of the range fails, as for integers; halving
+        // stops one part in a billion from the boundary, well inside the
+        // tolerance. minigun-py's law.
+        prop(
+            "float counterexamples shrink to the boundary",
+            tuples((seeds(), float_range(1.0, 1000.0), float_range(2.0, 10.0))),
+            |(seed, threshold, spread): (u64, f64, f64)| {
+                let upper = threshold * spread;
+                let result =
+                    search(seed, &float_range(0.0, upper), 200, |x: f64| {
+                        x < threshold
+                    });
+                result.counter_example.is_some_and(|found| {
+                    found.args.parse::<f64>().is_ok_and(|x| {
+                        threshold <= x && x <= threshold * (1.0 + 1e-6)
+                    })
+                })
+            }
+        ),
         // With upper at least twice the threshold, half the draws fail
         // the law, so 200 attempts find a counterexample but for a 2^-200
         // chance.

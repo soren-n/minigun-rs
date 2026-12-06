@@ -8,7 +8,7 @@
 //! failing value.
 //!
 //! The orders here are minigun-py's, and stay identical to them:
-//! [`integer`] bisects toward a target, [`chunk_removals`] is
+//! [`integer`] and [`floating`] bisect toward a target, [`chunk_removals`] is
 //! QuickCheck's sequence order, and [`product`] shrinks one component at
 //! a time, round-robin.
 //!
@@ -24,6 +24,7 @@
 
 use std::rc::Rc;
 
+use crate::float::Float;
 use crate::integer::Integer;
 use crate::stream::Stream;
 
@@ -264,6 +265,105 @@ fn integer_node<T: Integer>(
     Dissection::new(T::from_offset(value), shrinks)
 }
 
+/// Relative difference below which float alternatives stop being
+/// offered, as in minigun-py.
+const FLOAT_RESOLUTION: f64 = 1e-9;
+
+/// The dissection of a float `value` shrinking toward `target`.
+///
+/// The alternatives of a finite value are the target, the value truncated
+/// to an integer when that lies strictly between the target and the
+/// value, then the midpoints between the target and the value as for
+/// [`integer`], each offered knowing the one before it did not fail.
+/// Every alternative lies between the target and the value, so a value
+/// shrinks within any range that holds both. Halving stops once an
+/// alternative differs from the value by less than one part in a billion,
+/// so a search ends after a bounded number of evaluations instead of
+/// walking the full precision of floats. Non-finite values shrink
+/// directly to the target. This is minigun-py's float order.
+///
+/// ```
+/// use minigun::shrink;
+///
+/// let tree = shrink::floating(0.0, 10.5);
+/// let alternatives: Vec<f64> =
+///     tree.shrinks.iter().take(4).map(|child| child.head).collect();
+/// assert_eq!(alternatives, [0.0, 10.0, 10.25, 10.375]);
+/// ```
+pub fn floating<F: Float>(target: F, value: F) -> Dissection<F> {
+    float_node(target, target, value, true)
+}
+
+/// Whether `candidate` is strictly closer to `target` than `value` is.
+fn closer<F: Float>(target: F, candidate: F, value: F) -> bool {
+    (candidate.to_f64() - target.to_f64()).abs()
+        < (value.to_f64() - target.to_f64()).abs()
+}
+
+/// Whether `candidate` differs from `target` and lies on `value`'s side
+/// of it.
+fn same_side<F: Float>(target: F, candidate: F, value: F) -> bool {
+    candidate != target && (candidate > target) == (value > target)
+}
+
+/// Whether `a` and `b` differ by at most the float resolution, relative
+/// to the larger magnitude: Python's `math.isclose` with `rel_tol` only.
+#[allow(clippy::float_cmp)]
+fn is_close<F: Float>(a: F, b: F) -> bool {
+    let (a, b) = (a.to_f64(), b.to_f64());
+    a == b || (a - b).abs() <= FLOAT_RESOLUTION * a.abs().max(b.abs())
+}
+
+/// A node of a float shrink tree; as [`integer_node`], `bound` is the
+/// alternative offered before `value`, or the target at the root.
+#[allow(clippy::float_cmp)]
+fn float_node<F: Float>(
+    target: F,
+    bound: F,
+    value: F,
+    from_target: bool,
+) -> Dissection<F> {
+    let shrinks = Stream::new(move || {
+        let mut children: Box<dyn Iterator<Item = Dissection<F>>> =
+            Box::new(std::iter::empty());
+        if value == target {
+            return children;
+        }
+        if !value.is_finite() {
+            return Box::new(std::iter::once(singleton(target)));
+        }
+        if from_target {
+            children = Box::new(std::iter::once(singleton(target)));
+        }
+        let mut previous = bound;
+        // Python's float(math.trunc(x)) is +0.0 for -1 < x < 0.
+        let truncated = value.trunc() + F::ZERO;
+        if truncated != value
+            && same_side(target, truncated, value)
+            && closer(target, truncated, value)
+            && closer(target, bound, truncated)
+        {
+            let child = float_node(target, bound, truncated, false);
+            children = Box::new(children.chain(std::iter::once(child)));
+            previous = truncated;
+        }
+        let halving = std::iter::from_fn(move || {
+            let candidate = previous + (value - previous) / F::TWO;
+            if candidate == previous
+                || !closer(target, candidate, value)
+                || is_close(candidate, value)
+            {
+                return None;
+            }
+            let child = float_node(target, previous, candidate, false);
+            previous = candidate;
+            Some(child)
+        });
+        Box::new(children.chain(halving))
+    });
+    Dissection::new(value, shrinks)
+}
+
 /// The dissection of a vector from the dissections of its elements.
 ///
 /// The alternatives remove chunks of elements first, largest chunks
@@ -460,8 +560,8 @@ product_impls! {
 #[cfg(test)]
 mod tests {
     use super::{
-        Dissection, Trimmer, append, boolean, chunk_removals, filter, integer,
-        prepend, product, sequence, singleton, tuple, unfold,
+        Dissection, Trimmer, append, boolean, chunk_removals, filter, floating,
+        integer, prepend, product, sequence, singleton, tuple, unfold,
     };
     use crate::stream::Stream;
     use crate::testing::{first_failing, heads};
@@ -700,5 +800,51 @@ mod tests {
         let appended = append(integer(0, 2), 9);
         assert_eq!(appended.head, 2);
         assert_eq!(heads(&appended), [0, 1, 9]);
+    }
+
+    /// Alternatives of float shrink trees, from minigun-py's
+    /// `shrink.floating`; the port matched it bit for bit on depth-2
+    /// trees of eleven cases, these among them.
+    #[test]
+    #[allow(clippy::unreadable_literal)]
+    fn float_alternatives_follow_minigun_py() {
+        let cases: [(f64, f64, &[f64]); 5] = [
+            (
+                -5.0,
+                3.25,
+                &[
+                    -5.0,
+                    3.0,
+                    3.125,
+                    3.1875,
+                    3.21875,
+                    3.234375,
+                    3.242_187_5,
+                    3.246_093_75,
+                ],
+            ),
+            (0.0, f64::INFINITY, &[0.0]),
+            (1.0, -0.5, &[1.0, 0.0, -0.25]),
+            (0.0, -0.0, &[]),
+            (
+                2.5,
+                1000.0,
+                &[2.5, 501.25, 750.625, 875.3125, 937.656_25, 968.828_125],
+            ),
+        ];
+        for (target, value, expected) in cases {
+            let alternatives = heads(&floating(target, value));
+            assert_eq!(
+                &alternatives[..expected.len()],
+                expected,
+                "{target} toward {value}"
+            );
+        }
+        // The truncation of -0.5 is +0.0, as in Python.
+        assert!(heads(&floating(1.0f64, -0.5))[1].is_sign_positive());
+        // The halving stops one part in a billion from the value.
+        let last = *heads(&floating(2.5, 1000.0)).last().unwrap();
+        assert_eq!(last, 999.999_998_142_011_5);
+        assert_eq!(heads(&floating(2.5, 1000.0)).len(), 30);
     }
 }

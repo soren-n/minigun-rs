@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- `ints::<T>()` for every integer type: `u8` and `i8` uniformly; wider
+  types draw a boundary value (`0`, `1`, `-1`, `MIN`, `MAX`) with
+  probability 10% and otherwise minigun-py's `ints` tiers, shrinking
+  toward zero.
+- `nonzero_int_range` for every integer type, as minigun-py's.
+- `floats`, `float_range` and `uniform_float_range` for `f32` and `f64`
+  (the sealed `Float` trait), with minigun-py's draw procedures:
+  `float_range` draws the bounds, zero and tiny magnitudes down to the
+  smallest subnormal often (minigun-py's `edges`), `uniform_float_range`
+  draws uniformly. Their exponentials use an in-crate `exp2`, so draws
+  are the same on every platform.
+- `shrink::floating`, minigun-py's float shrink order, matched bit for
+  bit for `f64`; `f32` halves in `f32`, to its own precision.
+
 ## 0.0.1 (2026-12-06)
 
 The first end-to-end version of `minigun`.

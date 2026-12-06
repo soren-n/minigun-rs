@@ -61,6 +61,7 @@ compile_error!(
 
 pub mod budget;
 pub mod cardinality;
+pub mod float;
 pub mod generate;
 pub mod integer;
 pub mod rng;
@@ -74,6 +75,7 @@ pub mod stream;
 mod testing;
 
 pub use cardinality::Cardinality;
+pub use float::Float;
 pub use generate::Generator;
 pub use integer::Integer;
 pub use rng::Rng;
