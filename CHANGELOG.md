@@ -29,3 +29,17 @@
   `with_cardinality`; `constant`, `bools`, `int_range` for every integer
   type, `vecs`, `bounded_vecs` and `tuples` of up to twelve generators,
   with minigun-py's cardinalities.
+- The counterexample search: laws return a `Verdict` (`bool`, `()` or
+  `Result<(), E>`), and a panic is a failure, captured by a chained panic
+  hook that prints nothing while a law runs. `assume` and `discard`
+  reject arguments. Shrinking keeps the kind of `Failure` (false, `Err`,
+  or a panic at the same location), stops at a shrink deadline, and
+  keeps the shrink path; attempts continue past their deadline until the
+  law has been evaluated once.
+- Specifications: `prop`, `Prop::attempts`, `conj!`, `neg`, `collect`,
+  `leaves`, `combine`, `select`, duplicate descriptions rejected, and
+  `evaluate` (every property, no short-circuit) reporting an `Outcome`
+  per property, with minigun-py's discard ratio (0.9).
+- The time budget: minigun-py's attempt policy and constants and its
+  `TimeBudget` of equal shares per property.
+- A build with `panic = "abort"` is refused at compile time.

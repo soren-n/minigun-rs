@@ -1,0 +1,689 @@
+//! Property specification and evaluation.
+//!
+//! A specification is a tree: properties at the leaves, composed with
+//! conjunction and negation. [`prop`] turns a law and a generator of its
+//! arguments into a property; [`conj!`](crate::conj!) and [`neg`] compose
+//! them. [`evaluate`] runs every property in the tree, reports each
+//! [`Outcome`], and computes the truth of the tree from them.
+//!
+//! Each property draws from its own random source, derived from the run
+//! seed and the property's description, so a property's outcome depends
+//! only on the seed and itself, never on what ran before it.
+//!
+//! ```
+//! use minigun::generate::{int_range, tuples, vecs};
+//! use minigun::specify::{Spec, prop};
+//!
+//! fn spec() -> Spec {
+//!     minigun::conj![
+//!         prop(
+//!             "length distributes over concatenation",
+//!             tuples((vecs(int_range(0, 9)), vecs(int_range(0, 9)))),
+//!             |(xs, ys): (Vec<u8>, Vec<u8>)| {
+//!                 [&xs[..], &ys[..]].concat().len() == xs.len() + ys.len()
+//!             },
+//!         ),
+//!         prop("reverse is involutive", vecs(int_range(0, 9)), |xs: Vec<u8>| {
+//!             let mut ys = xs.clone();
+//!             ys.reverse();
+//!             ys.reverse();
+//!             assert_eq!(ys, xs);
+//!         }),
+//!     ]
+//! }
+//! # assert_eq!(minigun::specify::collect(&spec()).len(), 2);
+//! ```
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Debug};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use crate::cardinality::Cardinality;
+use crate::generate::Generator;
+use crate::rng::Rng;
+use crate::search::{self, CounterExample, Search, Verdict};
+
+/// A specification: a tree of properties under negation and conjunction.
+#[derive(Clone, Debug)]
+pub enum Spec {
+    /// A property.
+    Prop(Prop),
+    /// The negation of a specification: holds when its term fails.
+    Neg(Box<Spec>),
+    /// The conjunction of specifications: holds when every term holds.
+    Conj(Vec<Spec>),
+}
+
+impl From<Prop> for Spec {
+    fn from(prop: Prop) -> Spec {
+        Spec::Prop(prop)
+    }
+}
+
+/// The search a property runs, its law and generator erased.
+trait Law {
+    fn search(
+        &self,
+        rng: &mut Rng,
+        allowance: &Allowance,
+        on_found: Option<&mut dyn FnMut(&CounterExample)>,
+    ) -> Search;
+}
+
+struct TypedLaw<A, F> {
+    generator: Generator<A>,
+    law: F,
+}
+
+impl<A, V, F> Law for TypedLaw<A, F>
+where
+    A: Clone + Debug + 'static,
+    V: Verdict,
+    F: Fn(A) -> V,
+{
+    fn search(
+        &self,
+        rng: &mut Rng,
+        allowance: &Allowance,
+        on_found: Option<&mut dyn FnMut(&CounterExample)>,
+    ) -> Search {
+        search::find_counter_example(
+            rng,
+            &self.law,
+            &self.generator,
+            allowance.max_attempts,
+            allowance.deadline,
+            allowance.shrink_deadline,
+            on_found,
+        )
+    }
+}
+
+/// A property: a described law with a generator of its arguments.
+#[derive(Clone)]
+pub struct Prop {
+    desc: String,
+    attempts: Option<usize>,
+    cardinality: Cardinality,
+    law: Rc<dyn Law>,
+}
+
+impl Debug for Prop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Prop")
+            .field("desc", &self.desc)
+            .field("attempts", &self.attempts)
+            .field("cardinality", &self.cardinality)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Prop {
+    /// The description; unique within a specification, and within a run.
+    #[must_use]
+    pub fn desc(&self) -> &str {
+        &self.desc
+    }
+
+    /// The attempts the property declares, if any.
+    #[must_use]
+    pub fn declared_attempts(&self) -> Option<usize> {
+        self.attempts
+    }
+
+    /// The cardinality of the property's argument domain.
+    #[must_use]
+    pub fn cardinality(&self) -> Cardinality {
+        self.cardinality
+    }
+
+    /// The property, declaring the number of attempts it is worth.
+    ///
+    /// By default the attempts are derived from the size of the argument
+    /// domain, which gives every property over an unbounded domain the
+    /// same number; declare them for properties whose attempts are
+    /// expensive or statistical. They are the attempt count of a run
+    /// without a budget and of a budgeted run, where the property
+    /// makes every attempt even past its share of the time; the other
+    /// properties leave it one share of room.
+    ///
+    /// # Panics
+    ///
+    /// When `attempts` is zero.
+    #[must_use]
+    pub fn attempts(mut self, attempts: usize) -> Prop {
+        assert!(attempts >= 1, "attempts requires attempts >= 1, got 0");
+        self.attempts = Some(attempts);
+        self
+    }
+}
+
+/// A property described by `desc`: `law` holds on every argument drawn
+/// from `generator`.
+///
+/// The law receives an owned argument, a clone of the drawn value; for
+/// several arguments, draw a tuple with
+/// [`tuples`](crate::generate::tuples) and destructure it. It returns a
+/// [`Verdict`]: `bool`, `()` or `Result<(), E>`, and a panic is a
+/// failure. A law should not rely on shared state that a panic could
+/// leave half-updated (see [`crate::search`]).
+pub fn prop<A, V>(
+    desc: impl Into<String>,
+    generator: Generator<A>,
+    law: impl Fn(A) -> V + 'static,
+) -> Prop
+where
+    A: Clone + Debug + 'static,
+    V: Verdict + 'static,
+{
+    Prop {
+        desc: desc.into(),
+        attempts: None,
+        cardinality: generator.cardinality(),
+        law: Rc::new(TypedLaw { generator, law }),
+    }
+}
+
+/// The negation of a specification: holds when its term fails. A negated
+/// property holds when a counterexample is found; a negated conjunction
+/// holds when any of its terms, negated, holds.
+pub fn neg(spec: impl Into<Spec>) -> Spec {
+    Spec::Neg(Box::new(spec.into()))
+}
+
+/// The conjunction of specifications: holds when every term holds. See
+/// also [`conj!`](crate::conj!).
+pub fn conj(specs: impl IntoIterator<Item = Spec>) -> Spec {
+    Spec::Conj(specs.into_iter().collect())
+}
+
+/// The conjunction of specifications or properties: holds when every
+/// term holds.
+///
+/// ```
+/// use minigun::generate::bools;
+/// use minigun::specify::{neg, prop};
+///
+/// let spec = minigun::conj![
+///     prop("or is commutative", minigun::generate::tuples((bools(), bools())),
+///         |(a, b): (bool, bool)| (a || b) == (b || a)),
+///     neg(prop("not every bool is true", bools(), |b: bool| b)),
+/// ];
+/// # let _ = spec;
+/// ```
+#[macro_export]
+macro_rules! conj {
+    ($($spec:expr),* $(,)?) => {
+        $crate::specify::conj([$($crate::specify::Spec::from($spec)),*])
+    };
+}
+
+/// The properties of a specification in evaluation order.
+#[must_use]
+pub fn collect(spec: &Spec) -> Vec<&Prop> {
+    leaves(spec).into_iter().map(|(prop, _)| prop).collect()
+}
+
+/// The properties of a specification in evaluation order, each with
+/// whether it is evaluated under negation.
+#[must_use]
+pub fn leaves(spec: &Spec) -> Vec<(&Prop, bool)> {
+    fn visit<'a>(
+        spec: &'a Spec,
+        negated: bool,
+        out: &mut Vec<(&'a Prop, bool)>,
+    ) {
+        match spec {
+            Spec::Prop(prop) => out.push((prop, negated)),
+            Spec::Neg(term) => visit(term, !negated, out),
+            Spec::Conj(terms) => {
+                for term in terms {
+                    visit(term, negated, out);
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(spec, false, &mut out);
+    out
+}
+
+/// The truth of a specification from whether each property held,
+/// negation applied, as its outcome reports it.
+///
+/// Under negation a conjunction holds when any of its terms holds (De
+/// Morgan), every term's outcome having already applied the negation.
+pub fn combine(spec: &Spec, holds: &impl Fn(&str) -> bool) -> bool {
+    fn visit(
+        spec: &Spec,
+        negated: bool,
+        holds: &impl Fn(&str) -> bool,
+    ) -> bool {
+        match spec {
+            Spec::Prop(prop) => holds(&prop.desc),
+            Spec::Neg(term) => visit(term, !negated, holds),
+            Spec::Conj(terms) => {
+                // Every term is visited; nothing short-circuits.
+                let results: Vec<bool> = terms
+                    .iter()
+                    .map(|term| visit(term, negated, holds))
+                    .collect();
+                if negated {
+                    results.into_iter().any(|held| held)
+                } else {
+                    results.into_iter().all(|held| held)
+                }
+            }
+        }
+    }
+    visit(spec, false, holds)
+}
+
+/// The part of a specification made of the properties `keep` keeps.
+///
+/// Negations and conjunctions are kept around the kept properties, so
+/// each is evaluated under the same negation as in the whole
+/// specification; a conjunction holds or fails over its kept terms only.
+/// `None` when no property is kept.
+#[must_use]
+pub fn select(spec: &Spec, keep: &impl Fn(&Prop) -> bool) -> Option<Spec> {
+    match spec {
+        Spec::Prop(prop) => keep(prop).then(|| spec.clone()),
+        Spec::Neg(term) => {
+            select(term, keep).map(|kept| Spec::Neg(Box::new(kept)))
+        }
+        Spec::Conj(terms) => {
+            let kept: Vec<Spec> =
+                terms.iter().filter_map(|term| select(term, keep)).collect();
+            (!kept.is_empty()).then_some(Spec::Conj(kept))
+        }
+    }
+}
+
+/// A specification cannot be evaluated as written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpecificationError(pub String);
+
+impl fmt::Display for SpecificationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SpecificationError {}
+
+/// Check that every property of a specification has a description of its
+/// own.
+///
+/// # Errors
+///
+/// A [`SpecificationError`] naming the first duplicate description.
+pub fn check_unique(spec: &Spec) -> Result<(), SpecificationError> {
+    let mut seen = BTreeSet::new();
+    for prop in collect(spec) {
+        if !seen.insert(prop.desc.as_str()) {
+            return Err(SpecificationError(format!(
+                "Duplicate property description \"{}\"; descriptions must be \
+                 unique within a specification",
+                prop.desc
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Fraction of attempts that may be discarded before a property fails for
+/// not being tested.
+pub const MAX_DISCARD_RATIO: f64 = 0.9;
+
+/// What a property may spend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Allowance {
+    /// The most attempts to make.
+    pub max_attempts: usize,
+    /// An instant after which no further attempt starts once the law has
+    /// been evaluated, or `None`. Attempts continue past it until one is
+    /// not discarded.
+    pub deadline: Option<Instant>,
+    /// An instant after which no shrunk candidate of a counterexample is
+    /// evaluated, or `None`.
+    pub shrink_deadline: Option<Instant>,
+}
+
+/// The outcome of evaluating one property.
+///
+/// Plain data, so it can cross threads and be serialized.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    /// The property's description.
+    pub desc: String,
+    /// Whether the property was evaluated under negation.
+    pub negated: bool,
+    /// Whether the property held, negation applied.
+    pub holds: bool,
+    /// Wall-clock time spent.
+    pub duration: Duration,
+    /// Attempts performed, discards included.
+    pub attempts: usize,
+    /// Attempts whose arguments were rejected, by a filtered generator or
+    /// by the law through [`assume`](crate::assume).
+    pub discards: usize,
+    /// The counterexample found, if any.
+    pub counter_example: Option<CounterExample>,
+    /// Why the property did not hold when the reason is not a
+    /// counterexample: none found where one was expected, or too many
+    /// discards.
+    pub error: Option<String>,
+}
+
+impl Outcome {
+    /// Attempts on which the law was evaluated.
+    #[must_use]
+    pub fn evaluations(&self) -> usize {
+        self.attempts - self.discards
+    }
+}
+
+/// The random source of the property described by `desc` in a run seeded
+/// with `seed`.
+#[must_use]
+pub fn property_rng(seed: u64, desc: &str) -> Rng {
+    Rng::for_property(seed, desc)
+}
+
+/// Whether a property held from its search, negation applied, and why
+/// not when the reason is not a counterexample.
+#[allow(clippy::cast_precision_loss)]
+fn judge(desc: &str, search: &Search, negated: bool) -> (bool, Option<String>) {
+    if search.evaluations() == 0
+        || search.discards as f64 > MAX_DISCARD_RATIO * search.attempts as f64
+    {
+        return (
+            false,
+            Some(format!(
+                "Property \"{desc}\" was not tested: {} of {} attempts were \
+                 discarded by its generators or assumptions",
+                search.discards, search.attempts
+            )),
+        );
+    }
+    match (&search.counter_example, negated) {
+        (None, true) => (
+            false,
+            Some(format!(
+                "Found no counter example for \"{desc}\" however one was \
+                 expected"
+            )),
+        ),
+        (None, false) => (true, None),
+        (Some(_), negated) => (negated, None),
+    }
+}
+
+/// Evaluate one property of a run seeded with `seed`.
+///
+/// `on_found` is called when a counterexample is found that makes the
+/// property fail, before it is shrunk; never under negation, where a
+/// counterexample is what the property expects.
+#[must_use]
+pub fn evaluate_property(
+    seed: u64,
+    prop: &Prop,
+    negated: bool,
+    allowance: &Allowance,
+    on_found: Option<&mut dyn FnMut(&CounterExample)>,
+) -> Outcome {
+    let started = Instant::now();
+    let mut rng = property_rng(seed, &prop.desc);
+    let on_found = if negated { None } else { on_found };
+    let search = prop.law.search(&mut rng, allowance, on_found);
+    let duration = started.elapsed();
+    let (holds, error) = judge(&prop.desc, &search, negated);
+    Outcome {
+        desc: prop.desc.clone(),
+        negated,
+        holds,
+        duration,
+        attempts: search.attempts,
+        discards: search.discards,
+        counter_example: search.counter_example,
+        error,
+    }
+}
+
+/// Callbacks of [`evaluate`].
+pub trait Observer {
+    /// The allowance of a property about to start.
+    fn allowance(&mut self, prop: &Prop) -> Allowance;
+
+    /// A property starts.
+    fn on_start(&mut self, _prop: &Prop) {}
+
+    /// A counterexample was found that makes a property fail, before it
+    /// is shrunk, so a run whose shrinking is slow can say what failed.
+    /// Not called under negation.
+    fn on_found(&mut self, _prop: &Prop, _found: &CounterExample) {}
+
+    /// A property's outcome.
+    fn on_outcome(&mut self, _outcome: &Outcome) {}
+}
+
+/// Evaluate a specification, reporting every property's outcome to
+/// `observer`.
+///
+/// Every property is evaluated, in the order of [`leaves`]; nothing is
+/// skipped on failure. The truth of the specification is computed from
+/// the outcomes.
+///
+/// # Errors
+///
+/// A [`SpecificationError`] when two properties share a description,
+/// before any property runs.
+pub fn evaluate(
+    seed: u64,
+    spec: &Spec,
+    observer: &mut impl Observer,
+) -> Result<bool, SpecificationError> {
+    check_unique(spec)?;
+    let mut held = BTreeMap::new();
+    for (prop, negated) in leaves(spec) {
+        observer.on_start(prop);
+        let allowance = observer.allowance(prop);
+        let mut on_found =
+            |example: &CounterExample| observer.on_found(prop, example);
+        let outcome = evaluate_property(
+            seed,
+            prop,
+            negated,
+            &allowance,
+            Some(&mut on_found),
+        );
+        held.insert(prop.desc.clone(), outcome.holds);
+        observer.on_outcome(&outcome);
+    }
+    Ok(combine(spec, &|desc| held[desc]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Allowance, Observer, Outcome, Prop, Spec, check_unique, collect,
+        combine, conj, evaluate, leaves, neg, prop, select,
+    };
+    use crate::generate::{bools, int_range};
+    use crate::search::{CounterExample, discard};
+
+    fn named(desc: &str) -> Prop {
+        prop(desc, bools(), |_| true)
+    }
+
+    fn descs(spec: &Spec) -> Vec<(String, bool)> {
+        leaves(spec)
+            .into_iter()
+            .map(|(prop, negated)| (prop.desc().to_string(), negated))
+            .collect()
+    }
+
+    #[test]
+    fn leaves_follow_evaluation_order_with_negation() {
+        let spec = crate::conj![
+            named("a"),
+            neg(crate::conj![named("b"), neg(named("c"))])
+        ];
+        assert_eq!(
+            descs(&spec),
+            [("a".into(), false), ("b".into(), true), ("c".into(), false)]
+        );
+        assert_eq!(collect(&spec).len(), 3);
+    }
+
+    #[test]
+    fn combine_applies_de_morgan_under_negation() {
+        let spec = neg(crate::conj![named("a"), named("b")]);
+        // Each outcome already applied the negation: the negated
+        // conjunction holds when any negated term holds.
+        assert!(combine(&spec, &|desc| desc == "a"));
+        assert!(!combine(&spec, &|_| false));
+        let spec = crate::conj![named("a"), named("b")];
+        assert!(!combine(&spec, &|desc| desc == "a"));
+        assert!(combine(&spec, &|_| true));
+        assert!(combine(&conj([]), &|_| false));
+    }
+
+    #[test]
+    fn select_keeps_negations_around_kept_properties() {
+        let spec =
+            crate::conj![named("a"), neg(crate::conj![named("b"), named("c")])];
+        let kept = select(&spec, &|prop| prop.desc() != "b").unwrap();
+        assert_eq!(descs(&kept), [("a".into(), false), ("c".into(), true)]);
+        assert!(select(&spec, &|_| false).is_none());
+    }
+
+    #[test]
+    fn duplicate_descriptions_are_rejected() {
+        let spec = crate::conj![named("a"), neg(named("a"))];
+        let error = check_unique(&spec).unwrap_err();
+        assert!(error.0.contains("Duplicate property description \"a\""));
+        assert!(check_unique(&crate::conj![named("a"), named("b")]).is_ok());
+    }
+
+    #[test]
+    #[should_panic(expected = "attempts requires attempts >= 1")]
+    fn zero_attempts_are_rejected() {
+        let _ = named("a").attempts(0);
+    }
+
+    #[derive(Default)]
+    struct Record {
+        started: Vec<String>,
+        found: Vec<String>,
+        outcomes: Vec<Outcome>,
+    }
+
+    impl Observer for Record {
+        fn allowance(&mut self, prop: &Prop) -> Allowance {
+            Allowance {
+                max_attempts: prop.declared_attempts().unwrap_or(100),
+                deadline: None,
+                shrink_deadline: None,
+            }
+        }
+        fn on_start(&mut self, prop: &Prop) {
+            self.started.push(prop.desc().into());
+        }
+        fn on_found(&mut self, prop: &Prop, found: &CounterExample) {
+            // Announced as found, before shrinking.
+            assert_eq!(found.path, Vec::<String>::new());
+            self.found.push(prop.desc().into());
+        }
+        fn on_outcome(&mut self, outcome: &Outcome) {
+            self.outcomes.push(outcome.clone());
+        }
+    }
+
+    fn run(spec: &Spec) -> (bool, Record) {
+        let mut record = Record::default();
+        let holds = evaluate(7, spec, &mut record).unwrap();
+        (holds, record)
+    }
+
+    #[test]
+    fn every_property_is_evaluated_and_reported() {
+        let spec = crate::conj![
+            prop("fails", int_range(0, 100), |x| x < 50),
+            prop("holds", int_range(0, 100), |x| x <= 100),
+            neg(prop("expected to fail", int_range(0, 100), |x| x < 50)),
+            neg(prop("expected to fail but holds", bools(), |_| true)),
+        ];
+        let (holds, record) = run(&spec);
+        assert!(!holds);
+        assert_eq!(record.started.len(), 4);
+        let verdicts: Vec<bool> =
+            record.outcomes.iter().map(|o| o.holds).collect();
+        assert_eq!(verdicts, [false, true, true, false]);
+        // Announced only where the counterexample makes the property fail.
+        assert_eq!(record.found, ["fails"]);
+        assert_eq!(
+            record.outcomes[0].counter_example.as_ref().unwrap().args,
+            "50"
+        );
+        assert_eq!(
+            record.outcomes[3].error.as_deref(),
+            Some(
+                "Found no counter example for \"expected to fail but holds\" \
+                 however one was expected"
+            )
+        );
+    }
+
+    #[test]
+    fn a_property_mostly_discarded_was_not_tested() {
+        let spec = crate::conj![
+            prop("all discarded", bools(), |_| -> bool { discard() }),
+            prop("mostly discarded", int_range(0, 99), |x| {
+                crate::assume(x < 5);
+                true
+            }),
+        ];
+        let (holds, record) = run(&spec);
+        assert!(!holds);
+        let first = &record.outcomes[0];
+        assert_eq!(first.evaluations(), 0);
+        assert_eq!(
+            first.error.as_deref(),
+            Some(
+                "Property \"all discarded\" was not tested: 100 of 100 \
+                 attempts were discarded by its generators or assumptions"
+            )
+        );
+        assert!(!record.outcomes[1].holds);
+        assert!(record.outcomes[1].evaluations() > 0);
+    }
+
+    #[test]
+    fn declared_attempts_are_made_and_outcomes_are_reproducible() {
+        let spec: Spec = prop("x", int_range(0, 1_000_000), |_| true)
+            .attempts(37)
+            .into();
+        let (holds, record) = run(&spec);
+        assert!(holds);
+        assert_eq!(record.outcomes[0].attempts, 37);
+        let failing: Spec =
+            prop("y", int_range(0, 1_000_000), |x| x % 1000 != 999).into();
+        let (_, first) = run(&failing);
+        let (_, second) = run(&failing);
+        assert_eq!(
+            first.outcomes[0].counter_example,
+            second.outcomes[0].counter_example
+        );
+    }
+
+    #[test]
+    fn duplicate_descriptions_fail_before_any_property_runs() {
+        let spec = crate::conj![named("a"), named("a")];
+        let mut record = Record::default();
+        assert!(evaluate(1, &spec, &mut record).is_err());
+        assert_eq!(record.started, Vec::<String>::new());
+    }
+}
