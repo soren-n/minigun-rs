@@ -1,0 +1,40 @@
+# Configuration for cargo-deny
+# See: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+all-features = true
+
+[output]
+feature-depth = 1
+
+[advisories]
+db-path = "~/.cargo/advisory-db"
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "warn"
+# Unmaintained-only advisories do not fail the check; vulnerabilities do.
+unmaintained = "none"
+ignore = []
+
+[licenses]
+# Allow-only: anything not listed here is denied. Users compile minigun's
+# dependencies into their tests, so they stay permissive. Phase 3 adds
+# Unicode-3.0 here, for the unicode-ident that syn and proc-macro2 bring.
+allow = [
+    "MIT",
+    "Apache-2.0",
+]
+confidence-threshold = 0.8
+exceptions = []
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+deny = []
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "warn"
+unknown-git = "warn"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

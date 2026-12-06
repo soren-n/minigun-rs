@@ -22,7 +22,7 @@ cargo fmt --all
 cargo fmt --all --check
 
 # Lints (the workspace lints in Cargo.toml; warnings are denied here, by
-# the pre-push hook and, from phase 5, by CI)
+# the pre-push hook and by CI)
 cargo clippy --workspace --all-targets -- -D warnings
 
 # Documentation (every public item is documented)
@@ -122,9 +122,21 @@ serializable, so a process mode stays possible.
 
 ## CI and Releasing
 
-- CI runs only when a `v*` tag is pushed (set up in phase 5), not on
-  branch pushes or pull requests: gate on local runs, and check the run's
-  verdict line explicitly before tagging.
+- CI (`.github/workflows/ci.yml`) runs on every push and pull request to
+  `main`: fmt, clippy, docs and a packaging dry run on Linux stable; the
+  unit tests, doctests and the self-tests (verdict line checked) on Linux
+  stable, Linux 1.88 and Windows stable. `deny.yml` runs cargo-deny
+  (`deny.toml`) on every change and weekly. CI does not replace the local
+  gates: run them before pushing, since a push lands on `main` directly.
+- Dependabot opens weekly grouped PRs for cargo and GitHub Actions;
+  `dependabot-auto-merge.yml` squash-merges them once CI passes. They are
+  the one exception to landing without pull requests.
+- A release is a pushed `v*` tag: `release.yml` refuses a tag that does
+  not match the workspace version or has no `## X.Y.Z` section in
+  `CHANGELOG.md`, tests, publishes with the `CRATES_API_TOKEN` secret and
+  creates the GitHub release with that section as its notes. It publishes
+  only `minigun` until phase 3; then it must publish `minigun-macros`
+  first.
 - Versions are managed by hand and never bumped, tagged or published
   unprompted. `cargo set-version --workspace X.Y.Z` (from cargo-edit)
   updates both crates and the pinned dependency.
@@ -139,7 +151,7 @@ serializable, so a process mode stays possible.
 
 - Edition 2024, `rust-version` 1.88, license MIT OR Apache-2.0.
 - Workspace lints: `unsafe_code` forbidden, `missing_docs` and clippy
-  pedantic warned (denied by the pre-push hook and, from phase 5, CI).
+  pedantic warned (denied by the pre-push hook and by CI).
 - Dependencies stay small, since users compile them into their tests:
   `serde_json` without derive in `minigun`; `syn`, `quote` and
   `proc-macro2` in `minigun-macros` only; no clap, no color crate.

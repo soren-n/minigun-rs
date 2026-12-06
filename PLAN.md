@@ -383,15 +383,21 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   tutorial (as a doctest) and by the self-test `examples` module. The
   tutorial recommends `[profile.test] opt-level = 2`, which keeps
   overflow checks on.
-- GitHub Actions on `v*` tags only: tests with coverage (`cargo llvm-cov`,
-  60% minimum) on Linux and Windows with stable and 1.88; fmt, clippy,
-  docs and `cargo publish --dry-run` on Linux; every job time-limited.
-- A release workflow that refuses a tag not matching the workspace
-  version or lacking a changelog entry, publishes `minigun-macros` and
-  then `minigun`, and creates the GitHub release with the changelog entry
-  as notes. Both crate directories hold copies of the license files
-  (cargo does not package the root ones), added in phase 0.
-- Dependabot, monthly and grouped, for cargo and actions.
+- CI, set up early (2026-12-06) on the model of typeset-rs, at the
+  maintainer's request, replacing the earlier plan of CI on `v*` tags
+  only: GitHub Actions on every push and pull request to `main`, with
+  fmt, clippy, docs and `cargo publish --dry-run` on Linux stable, and
+  tests on Linux stable, Linux 1.88 and Windows stable; every job
+  time-limited. cargo-deny on every change and weekly. Still to add in
+  this phase: coverage (`cargo llvm-cov`, 60% minimum).
+- A release workflow (also set up early) that refuses a tag not matching
+  the workspace version or lacking a changelog entry, publishes, and
+  creates the GitHub release with the changelog entry as notes. From
+  phase 3 it publishes `minigun-macros` before `minigun`. Both crate
+  directories hold copies of the license files (cargo does not package
+  the root ones), added in phase 0.
+- Dependabot, weekly and grouped, for cargo and actions, auto-merged
+  once CI passes (set up early).
 - Release 0.1.0.
 
 ### Phase 6: debugging aids (0.2.0)

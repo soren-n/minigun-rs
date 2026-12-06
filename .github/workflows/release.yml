@@ -1,0 +1,87 @@
+name: Release
+
+# Releases are cut by explicitly pushing a version tag, e.g.
+#
+#   cargo set-version --workspace 0.1.0
+#   # move CHANGELOG.md's Unreleased entries under "## 0.1.0 (date)", commit
+#   git tag -a v0.1.0 -m "minigun 0.1.0" && git push origin main v0.1.0
+#
+# This workflow then verifies the tag matches the workspace version and
+# has a changelog section, tests, publishes to crates.io and creates the
+# GitHub Release with the changelog section as its notes.
+on:
+  push:
+    tags:
+      - 'v*'
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Publish Crates
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Setup Rust cache
+      uses: Swatinem/rust-cache@v2
+
+    - name: Verify tag matches workspace version
+      run: |
+        TAG_VERSION="${GITHUB_REF_NAME#v}"
+        CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+        echo "Tag version:        $TAG_VERSION"
+        echo "Cargo.toml version: $CARGO_VERSION"
+        if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
+          echo "::error::Tag $GITHUB_REF_NAME does not match workspace version $CARGO_VERSION in Cargo.toml. Bump the version (cargo set-version --workspace) and retag."
+          exit 1
+        fi
+
+    # The section under "## X.Y.Z" up to the next "## " heading becomes
+    # the release notes; a tag without one is refused.
+    - name: Extract changelog section
+      run: |
+        VERSION="${GITHUB_REF_NAME#v}"
+        awk -v version="$VERSION" '
+          index($0, "## " version " ") == 1 || $0 == "## " version { found = 1; next }
+          found && /^## / { exit }
+          found { print }
+        ' CHANGELOG.md > notes.md
+        if ! grep -q '[^[:space:]]' notes.md; then
+          echo "::error::CHANGELOG.md has no section for $VERSION."
+          exit 1
+        fi
+        cat notes.md
+
+    - name: Build and test
+      run: |
+        cargo test --workspace --lib
+        cargo test --workspace --doc
+        cargo test -p minigun --test self -- --time-budget 30 | tee self.log
+        grep -qx 'Tests: PASS' self.log
+
+    # minigun-macros is empty and unpublished until phase 3 gives it
+    # macros; from then on, publish it first (cargo publish --workspace
+    # orders them, since minigun will depend on it).
+    - name: Publish to crates.io
+      run: cargo publish -p minigun --token ${{ secrets.CRATES_API_TOKEN }}
+
+    - name: Create GitHub Release
+      uses: softprops/action-gh-release@v3
+      with:
+        tag_name: ${{ github.ref_name }}
+        name: minigun ${{ github.ref_name }}
+        body_path: notes.md
+        draft: false
+        prerelease: false
