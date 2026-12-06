@@ -1,0 +1,142 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working
+with code in this repository.
+
+minigun-rs is the Rust version of minigun-py
+(<https://github.com/soren-n/minigun-py>, usually checked out at
+`../minigun-py`): a property-based testing library and test runner.
+`PLAN.md` holds the agreed plan, its decisions and the phase status: read
+it before starting work, and keep its status table current as phases
+land.
+
+## Development Commands
+
+```bash
+# Build and test the workspace
+cargo build --workspace
+cargo test --workspace
+
+# Formatting (width 80, see rustfmt.toml)
+cargo fmt --all
+cargo fmt --all --check
+
+# Lints (the workspace lints in Cargo.toml; warnings are denied here, by
+# the pre-push hook and, from phase 5, by CI)
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Documentation (every public item is documented)
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+# The minimum supported Rust version
+cargo +1.88 check --workspace
+
+# Git hooks: fmt at commit, clippy at push
+git config core.hooksPath .githooks
+```
+
+From phase 1, minigun tests itself through its own harness:
+
+```bash
+cargo test -p minigun --test self -- --time-budget 30
+cargo test -p minigun --test self -- --time-budget 30 --seed 42
+```
+
+## Workspace
+
+- `minigun/` - the library and runner (from phase 1). Users will add it as
+  a dev-dependency and declare a `[[test]]` target with `harness = false`
+  whose `main` comes from `minigun::main!`; `minigun::check(spec)` will
+  run a spec inside an ordinary `#[test]`.
+- `minigun-macros/` - `#[prop]` and `#[derive(Generate)]`, re-exported by
+  `minigun` (phase 3; empty until then).
+
+Both crates share the workspace version. From phase 3, `minigun` pins
+`minigun-macros` to the exact version and both are released together.
+Each crate directory holds copies of the license files, since cargo does
+not package the root ones.
+
+## Shared Model with minigun-py
+
+The two versions keep the same model and separate, idiomatic APIs.
+Identical in both: shrink orders and bisection, failure kinds, the budget
+and attempt policies and their constants, the coverage test (Wilson bound,
+z = 6), the discard ratio (0.9), CLI flag names and the JSON report
+schema. When one of these changes here, check whether minigun-py needs the
+same change, and the other way round. minigun-py's CLAUDE.md and modules
+document the semantics in detail.
+
+## Key Patterns
+
+### No Silent Fallbacks
+Invalid arguments to generators and combinators panic at construction
+with a message naming the argument, documented under `# Panics`. A module
+whose `spec()` panics is reported as broken and fails the run. Duplicate
+property descriptions, `--select` patterns matching nothing, unknown
+module names and unknown flags are hard errors. The libtest flags the
+harness accepts are listed explicitly, not ignored wholesale.
+
+### Seeded Reproducibility
+Every run has a concrete `u64` seed, printed in the run header and on
+failure. Each property draws from `Rng::for_property(seed, desc)`, and its
+attempts draw in sequence from that source, so a property's draws depend
+only on the seed and its description.
+
+### Draws Are Pinned
+The random source (xoshiro256**, seeded through SplitMix64) and the hash
+of `(seed, desc)` are implemented in the crate. Never use `rand::StdRng`,
+`std::hash::DefaultHasher` or `RandomState` for anything that decides
+draws, and never let draws follow `HashMap` or `HashSet` iteration order.
+Golden tests pin the outputs. A change to draws is a breaking change: it
+makes every regressions file stale.
+
+### Failures
+A law returns `bool`, `()` or `Result<(), E>`, and a panic is a failure.
+Shrinking keeps the kind of failure: false, `Err`, or a panic at the same
+source location. `assume` and `discard` unwind with `resume_unwind`, which
+skips the panic hook. A build with `panic = "abort"` is refused.
+
+### Threads
+Generators are `Rc`-based and never cross threads. Parallel workers build
+their own specs by calling the modules' `spec()` functions; only `Outcome`
+(plain data, arguments rendered as text) crosses threads. Keep `Outcome`
+serializable, so a process mode stays possible.
+
+## Self-testing
+
+- minigun tests itself with its own harness: one module per library
+  module, plus `algebra` (end-to-end laws) and `examples` (the tutorial
+  examples).
+- A test of a generator draws its inputs from another generator: a
+  mutated generator would also draw the test's own arguments.
+- A law that must see boundary values, or every case of a list, checks
+  them on every attempt instead of drawing one.
+- A test of what `label` and `cover` do outside a search runs them on a
+  fresh thread, since the recorder is thread-local.
+- Every new generator joins the generator-program model of the self-tests
+  (from phase 2), or a shrink leaving its domain goes unnoticed.
+
+## CI and Releasing
+
+- CI runs only when a `v*` tag is pushed (set up in phase 5), not on
+  branch pushes or pull requests: gate on local runs, and check the run's
+  verdict line explicitly before tagging.
+- Versions are managed by hand and never bumped, tagged or published
+  unprompted. `cargo set-version --workspace X.Y.Z` (from cargo-edit)
+  updates both crates and the pinned dependency.
+- Record changes under `## Unreleased` in `CHANGELOG.md` as they land.
+- Publish `minigun-macros` before `minigun`.
+- Commit messages are free-form and do not decide versions.
+- Changes land directly on `main` with a linear history: work on a topic
+  branch, rebase it onto `origin/main`, fast-forward `main` and push. No
+  pull requests, no merge commits.
+
+## Project Configuration
+
+- Edition 2024, `rust-version` 1.88, license MIT OR Apache-2.0.
+- Workspace lints: `unsafe_code` forbidden, `missing_docs` and clippy
+  pedantic warned (denied by the pre-push hook and, from phase 5, CI).
+- Dependencies stay small, since users compile them into their tests:
+  `serde_json` without derive in `minigun`; `syn`, `quote` and
+  `proc-macro2` in `minigun-macros` only; no clap, no color crate.
+- `Cargo.lock` is committed.

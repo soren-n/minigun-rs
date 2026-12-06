@@ -1,0 +1,452 @@
+# Plan: minigun for Rust
+
+Agreed with the maintainer on 2026-12-06. This is the plan for porting
+[minigun-py](https://github.com/soren-n/minigun-py) (at 7.2.0) to Rust, as
+a library and test runner for Rust projects. Keep the status table current
+as work lands, and record a decision here when it changes.
+
+## Status
+
+| Phase | Content                  | Release | Status            |
+|-------|--------------------------|---------|-------------------|
+| 0     | Repository reset         |         | Done (2026-12-06) |
+| 1     | First end-to-end version | 0.0.1   | Not started       |
+| 2     | Generators               |         | Not started       |
+| 3     | Macros                   |         | Not started       |
+| 4     | Runner parity            |         | Not started       |
+| 5     | Docs, CI                 | 0.1.0   | Not started       |
+| 6     | Debugging aids           | 0.2.0   | Not started       |
+| 7     | Stateful testing         | 0.3.0   | Not started       |
+
+## Goals
+
+A pure-Rust property-based testing library and runner with minigun's
+model:
+
+- integrated shrinking over lazy rose trees, with shrinkers that bisect to
+  the exact boundary of a failing region;
+- a spec algebra (`conj`, `neg`) in which every property is evaluated and
+  reported;
+- reproducibility from the run seed, the property description and the
+  attempt index;
+- a run-wide time budget divided into equal shares per property, with
+  declared attempts honoured;
+- `label` and `cover`, the coverage requirement checked with a Wilson
+  bound;
+- regressions files with staleness detection, stateful testing, JSON
+  reports.
+
+## Non-goals
+
+- Draws identical to minigun-py. Regressions files belong to one language.
+- A shared core or bindings between the two. A 2026-12-04 assessment in
+  minigun-py found no case yet for moving its core to native code.
+- Porting Python-specific machinery: `sys.monitoring` footprints, import
+  planning, pickle round-trips, canonical `repr`.
+
+## Decisions
+
+1. **License: MIT OR Apache-2.0.** Test binaries are not distributed, so
+   GPLv3 (minigun-py's license) would rarely bind anyone legally, but
+   organizations' license allowlists (cargo-deny) reject GPL anywhere in a
+   dependency tree. The dual license is the Rust norm and adds Apache's
+   patent grant. The maintainer is the only human author of minigun-py,
+   so relicensing the port was open.
+
+2. **Entry point: a custom harness, plus `check()`.** minigun's distinctive
+   features work at the level of a run (one seed, equal shares of one
+   budget, one report, JSON output, regressions directories, `--jobs`),
+   which needs one process to own the run; libtest does not allow that. A
+   user declares a `[[test]]` target with `harness = false` whose `main`
+   comes from `minigun::main!`, and `cargo test` runs it.
+   - The budget is declared in `main!` and overridden by `--time-budget`,
+     so plain `cargo test` works without flags and the budget is still
+     explicit.
+   - `#[prop] fn foo` expands to a function returning a `Spec`. A property
+     left out of its module's `conj![...]`, or a module left out of
+     `main!`, is unused code: rustc warns and clippy with `-D warnings`
+     fails. minigun-py cannot detect either.
+   - Cargo passes its test filter as a positional argument to every test
+     binary; the harness treats it as a `--select` pattern. It accepts,
+     explicitly, the libtest flags cargo, IDEs and CI pass (`--nocapture`,
+     `--show-output`, `--test-threads N`, `-q`/`--quiet`, `--color`,
+     `--format`, `--exact`, `--ignored`, `--include-ignored`, `--list`).
+     Unknown flags remain errors.
+   - cargo-nextest runs a `harness = false` binary only if it answers
+     `--list --format terse` (and the same with `--ignored`) and
+     `<name> --nocapture --exact`; a harness meant to run as one unit
+     lists exactly one line. minigun lists the whole run as one test, so
+     the shared budget holds under nextest too.
+   - `minigun::check(spec)` evaluates a spec inside a `#[test]` with each
+     property's declared or baseline attempts and no deadline. It prints
+     the report as minigun-py's `check()` does, but panics on failure
+     instead of returning a `bool`, so the `#[test]` fails. It belongs in
+     an ordinary test target or a `#[cfg(test)]` module: inside a
+     `harness = false` target, `#[test]` functions are never run.
+
+3. **Parallelism: threads now, a process mode later.** Python uses
+   processes because of the GIL. Rust does not need them for speed, and
+   threads avoid an inter-process protocol, a worker launch path and
+   worker-exit hangs. Each worker thread calls the modules' `spec()`
+   functions itself, so generators can be `Rc`-based and user closures
+   need not be `Send` or `Sync`; only `Outcome` (plain data, arguments
+   rendered as text) crosses threads. Threads cannot survive a law that
+   aborts the process (stack overflow, `abort`, a segfault in FFI code)
+   or isolate process-global state; libtest has the same limits.
+   Mitigations: every property runs on a thread named after its
+   description (sanitised: thread names cannot contain NUL), so a
+   stack-overflow message names it, and `Outcome` stays
+   serializable, so an opt-in process mode can be added without redesign.
+
+4. **Parity with minigun-py: a shared model, separate APIs and
+   schedules.** Kept identical: shrink orders and bisection, failure
+   kinds, the budget and attempt policies and their constants, the
+   coverage test, the discard ratio, CLI flag names (long and short), and
+   the JSON report schema, so any tool reading one reads the other. Flags
+   that cannot apply are dropped, not renamed: `-d`/`--test-dir` (modules
+   are listed in `main!`), and `-f`/`--footprints`, `--changed`, `--since`
+   while change-based selection is deferred. APIs are idiomatic in
+   each language, and features move across when they make sense. When a
+   shared semantic changes in one, check the other.
+
+5. **0.1.0 is core, runner and docs** (phases 0 to 5). Regressions files
+   follow in 0.2.0, stateful testing in 0.3.0. The crate is usable as a
+   git dependency from phase 1. If 0.1.0 should come sooner, parallel runs
+   are the first thing to postpone.
+
+6. **Tutorial: a rustdoc module.** Chapters are markdown files included
+   into a `tutorial` module of the `minigun` crate (as clap does), hosted
+   by docs.rs for every version. Their code blocks run as doctests, which
+   gives the guarantee minigun-py's `tests/examples.py` gives. Not mdBook.
+
+7. **Crate names: claimed with working releases, no placeholder.**
+   `minigun` and `minigun-macros` were free on crates.io on 2026-12-06.
+   `minigun` 0.0.1 is published once phase 1 works end to end;
+   `minigun-macros` first when phase 3 gives it macros (in phase 1 it is
+   empty and `minigun` does not depend on it). Each with the maintainer's
+   go-ahead.
+
+8. **Design defaults.** Accepted without discussion; revisit if they prove
+   wrong.
+   - **Failures.** A law returns anything implementing `Verdict`: `bool`,
+     `()` or `Result<(), E: Debug>`. A panic is a failure, so `assert!`,
+     `assert_eq!`, `unwrap` and arithmetic overflow work. Shrinking keeps
+     the kind of failure: false, `Err`, or a panic at the same source
+     location (stricter than minigun-py's exception type, and close to
+     Hypothesis's interesting-origin rule). A chained panic hook records
+     the location and message, and prints nothing while a law is being
+     evaluated. `assume` and `discard` unwind with `resume_unwind`, which
+     skips the hook. A build with `panic = "abort"` is refused with an
+     error (`cfg(panic = "abort")`), since its failures cannot be caught.
+   - **Arguments.** A law receives owned values cloned from the dissection
+     head (`T: Clone + Debug + 'static`); the macro passes a reference
+     instead for a parameter declared `&T`.
+   - **Draws are pinned.** The random source is an in-crate xoshiro256**
+     seeded through SplitMix64, and `(seed, desc)` is mixed by an in-crate
+     stable hash. Never `rand::StdRng` (not reproducible across versions),
+     `std::hash::DefaultHasher` (not stable across releases) or
+     `RandomState` (random per process). Draws never follow `HashMap` or
+     `HashSet` iteration order. Golden tests pin outputs; a change to
+     draws is a breaking change, since it makes regressions files stale.
+   - **Generators.** `Generator<T>` is one concrete type holding an
+     `Rc<dyn Fn(&mut Rng) -> Option<Dissection<T>>>` and a cardinality, so
+     signatures stay `fn tree() -> Generator<Tree>` and compile errors
+     stay readable. Combinators are methods (`.map`, `.filter`, `.bind`),
+     constructors free functions. Wide integer types draw small-value
+     tiers plus boundary values (`0`, `1`, `-1`, `MIN`, `MAX`), which find
+     overflow bugs because overflow checks are on in test builds; narrow
+     types draw uniformly, so coverage counts hold. Default strings mix in
+     multi-byte UTF-8, to find byte-index slicing bugs. Maps and sets are
+     drawn from sequences and shrink those sequences.
+   - **Invalid arguments** to a generator or combinator panic at
+     construction with a message naming the argument, documented under
+     `# Panics` (minigun-py raises `ValueError` or `TypeError`). The
+     harness reports a module whose `spec()` panics as broken and fails
+     the run.
+   - **Names.** Rust type names where the type differs (`vecs`,
+     `hash_maps`, `btree_sets`, `options`); minigun-py names where the
+     concept is the same (`int_range`, `float_range`, `strings`, `one_of`,
+     `subset_of`, `choice`, `weighted_choice`, `interleave`). The
+     `Generate` trait gives a type's default generator (minigun-py's
+     `infer`).
+   - **Dependencies.** `serde_json` without serde's derive in `minigun`;
+     `syn`, `quote` and `proc-macro2` in `minigun-macros` only; a
+     hand-written argument parser and ANSI output, no clap or color crate.
+     Users compile all of it into their tests.
+   - **Toolchain.** Edition 2024, `rust-version` 1.88 (checked in CI),
+     clippy pedantic with warnings denied in CI, `forbid(unsafe_code)`,
+     rustfmt width 80, `Cargo.lock` committed.
+
+## Module map
+
+| minigun-py                  | minigun-rs                  | Notes |
+|-----------------------------|-----------------------------|-------|
+| `arbitrary.py`              | `rng.rs`                    | `Rng`, `fork`, draws for every integer width (Lemire's unbiased method), floats, `choice`, `weighted_choice` |
+| `stream.py`                 | `stream.rs`                 | `Stream<T>`: `Rc<dyn Fn() -> Box<dyn Iterator<Item = T>>>`, lazy and re-traversable |
+| `shrink.py`                 | `shrink.rs`                 | Same orders; integer shrinking in offset space, so `MIN`, `MAX` and 128-bit types cannot overflow |
+| `cardinality.py`            | `cardinality.rs`            | Saturating `f64` |
+| `generate.py`               | `generate/`                 | Plus `char`, arrays, `Option`, `Result`, `Box`, std collections; `Generate` trait |
+| `search.py`                 | `search.rs`                 | `Verdict`, panic capture, `assume`, thread-local label recorder |
+| `specify.py`                | `specify.rs`                | `enum Spec { Prop, Neg, Conj }`, `prop()`, `conj!`, `neg`, `evaluate`, `Outcome` |
+| `budget.py`                 | `budget.rs`                 | Same policy and constants |
+| `reporter.py`               | `report/`                   | Plain, quiet, rich (ANSI), JSON with minigun-py's schema |
+| `orchestrator.py`, `cli.py` | `run.rs`, `cli.rs`, `main!` | An explicit module list instead of file discovery |
+| `parallel.py`               | `parallel.rs`               | Threads |
+| `regressions.py`            | `regressions.rs`            | `drawn` from `Debug` text (see open questions) |
+| `canonical.py`              | none                        | `Debug` is deterministic apart from hash collections and user impls that print addresses |
+| `stateful.py`               | `stateful.rs`               | API shape decided in phase 7 |
+| `fixture.py`                | `fixture.rs`                | Later; small |
+| `footprint.py`, `changes.py`| none                        | Deferred |
+
+## API sketch
+
+```toml
+# Cargo.toml of a project under test
+[dev-dependencies]
+minigun = "0.1"
+
+[[test]]
+name = "props"
+harness = false
+```
+
+```rust
+// tests/props/main.rs
+mod lists;
+mod store;
+minigun::main!(time_budget = 30, modules = [lists, store]);
+
+// tests/props/lists.rs
+use minigun::prelude::*;
+
+// Generators inferred from the parameter types through `Generate`.
+#[prop("length distributes over concatenation")]
+fn len_concat(xs: Vec<i64>, ys: Vec<i64>) -> bool {
+    [&xs[..], &ys[..]].concat().len() == xs.len() + ys.len()
+}
+
+// An explicit generator; a panic is a failure, shrunk at its location.
+#[prop("sort is idempotent", xs = vecs(int_range(0u8, 9)))]
+fn sort_idempotent(mut xs: Vec<u8>) {
+    xs.sort();
+    let once = xs.clone();
+    xs.sort();
+    assert_eq!(xs, once);
+}
+
+pub fn spec() -> Spec {
+    conj![len_concat(), sort_idempotent()]
+}
+
+// Templates use the macro-free form.
+pub fn round_trips(desc: &str, codec: Codec) -> Spec {
+    prop(desc, strings(), move |s: String| {
+        codec.decode(&codec.encode(&s)) == Ok(s)
+    })
+}
+```
+
+```rust
+// Without the harness: in an ordinary test target (or a #[cfg(test)]
+// module), not in the harness = false target, where #[test] never runs.
+// Declared or baseline attempts, no deadline; panics on failure.
+#[test]
+fn reverse_is_involutive() {
+    minigun::check(prop("reverse twice is identity", vecs(ints()), |xs| {
+        let mut ys = xs.clone();
+        ys.reverse();
+        ys.reverse();
+        ys == xs
+    }));
+}
+```
+
+```
+cargo test --test props -- --time-budget 60 --seed 42 -k sort
+cargo test sort          # cargo's filter becomes a --select pattern
+```
+
+## Layout
+
+```
+Cargo.toml             workspace: shared version, metadata and lints
+minigun/               the library and runner
+  src/
+  tests/self/main.rs   self-test harness (harness = false): one module per
+                       library module, plus algebra and examples
+minigun-macros/        #[prop], #[derive(Generate)] (phase 3)
+  tests/ui/            trybuild compile-error tests
+PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
+```
+
+## Phases
+
+### Phase 0: repository reset (done)
+
+- A workspace of `minigun` and `minigun-macros`: shared version 0.0.0,
+  edition 2024, `rust-version` 1.88, workspace lints.
+- The 2023 stub removed (`src/main.rs`, the unused `bumpalo` dependency).
+- `LICENSE-MIT` and `LICENSE-APACHE` (copies in both crate directories,
+  so the packages carry them), README, CHANGELOG, rustfmt width 80,
+  `.githooks/` (fmt at commit, clippy at push), CLAUDE.md, this plan.
+
+### Phase 1: first end-to-end version (publish 0.0.1)
+
+- `rng`: SplitMix64, xoshiro256**, `Rng::seed(u64)`,
+  `Rng::for_property(seed, desc)`, `fork`; draws of `bool`, integers of
+  every width in a closed range, `f64` in a closed range (spans that
+  overflow are interpolated, as in minigun-py), `probability`, `choice`,
+  `weighted_choice`. Golden tests.
+- `stream`, `cardinality`.
+- `shrink`: `Dissection`, `singleton`, `prepend`, `append`, `unfold`,
+  `filter`, the round-robin product of tuples, `chunk_removals`,
+  `boolean`, a generic `integer(target)`.
+- `generate`, a first few: `Generator`, `map`, `filter`, `bind`,
+  `constant`, `bools`, `int_range`, `vecs`, `bounded_vecs`, tuples.
+- `search`: `Verdict`, panic capture, `assume` and `discard`; attempts
+  with a deadline (they continue past it until the law has been
+  evaluated once); shrinking with the same-failure rule and a shrink
+  deadline; `on_found`; the shrink path.
+- `specify`: `Spec`, `prop()`, `conj!`, `neg` (De Morgan over `Conj`),
+  `collect`, `leaves`, `combine`, `select`, duplicate descriptions
+  rejected, `evaluate` (every property, no short-circuit), `Outcome`, the
+  discard ratio.
+- `budget`: `attempt_limit`, `baseline_attempts`, `TimeBudget` (equal
+  shares; declared attempts get no deadline; the shrink deadline is the
+  end of the run).
+- A minimal harness: `minigun::main!` (a `macro_rules!` macro, so no proc
+  macro is needed yet) with `--time-budget`, `--seed`, plain output and
+  the exit code; `check()`.
+- The self-test harness `minigun/tests/self/` with modules `rng`,
+  `stream`, `shrink`, `search`, `specify` and `budget`.
+- Done when `cargo test -p minigun --test self -- --time-budget 10`
+  passes with, among others: an integer shrink bisects to the exact
+  boundary within 2·log2 evaluations; a failing list shrinks to exactly
+  `vec![0; k]`; equal seeds give equal draws; a panic shrinks only to a
+  panic at the same location. Then `minigun` 0.0.1 is published, with the
+  maintainer's go-ahead.
+
+### Phase 2: generators
+
+- Integers of every width with tiers and boundary values;
+  `nonzero_int_range`; `f32` and `f64`; `float_range` with its bounds,
+  zero and tiny magnitudes (`edges`); `char`; `strings` with alphabets;
+  `bounded_strings`.
+- `Option`, `Result`, `Box`, arrays `[T; N]`, `VecDeque`, `BTreeMap`,
+  `HashMap`, `BTreeSet`, `HashSet`.
+- `one_of`, `subset_of` (slice order), `choice`, `weighted_choice`,
+  `options`, `lazy`, `with_cardinality`, `rngs`; counterparts of
+  `map_list`, `list_append`, `map_dict`, `dict_insert`, `map_set` and
+  `set_add`; `interleave`; `examples(gen, n, seed)`.
+- The `Generate` trait for std types.
+- A port of minigun-py's `tests/_support.py`: generator programs as an
+  enum, interpreted into generators of a dynamic `Value`, with a `member`
+  check, so universal laws (shrinks stay in the domain, determinism,
+  cardinality bounds) cover every generator. Every new generator joins
+  the model.
+
+### Phase 3: macros
+
+- `minigun-macros`, re-exported by `minigun`: `#[prop("desc")]` with named
+  generator overrides (`xs = vecs(...)`) and `attempts = n`;
+  `#[derive(Generate)]` for structs and enums (variant weights, field
+  overrides, recursion through an explicit `lazy`).
+- trybuild tests for the compile errors: a parameter type without
+  `Generate`, an override naming no parameter.
+- `minigun` depends on `minigun-macros` at the exact version; the first
+  `minigun-macros` release, with the maintainer's go-ahead.
+- The self-tests move to the macro style.
+
+### Phase 4: runner parity
+
+- `label` and `cover` (Wilson bound at z = 6); label distributions in
+  reports.
+- Flags, as in minigun-py: `-t`/`--time-budget`, `-s`/`--seed`,
+  `-m`/`--modules`, `-k`/`--select` and the positional filter,
+  `-o`/`--output rich|quiet|json`, `-v`/`--verbose`,
+  `-l`/`--list-modules`, `-e`/`--examples`, `-j`/`--jobs N|auto`; the
+  libtest flags and the nextest listing.
+- Reporters: rich (ANSI and live; respects `NO_COLOR` and non-terminals),
+  quiet, JSON with minigun-py's schema, and the plain reporter `check()`
+  uses (not an `--output` mode, as in minigun-py); reproduce flags on
+  failures; counterexamples announced before shrinking.
+- Thread-parallel evaluation, reported in sequential order, the budget
+  counted as worker time.
+- `panic = "abort"` refused; one named thread per property.
+
+### Phase 5: docs, CI and 0.1.0
+
+- Rustdoc on every public item. The tutorial module ports minigun-py's
+  tutorial sections, all but "Filesystem fixtures" (deferred); each
+  example is a single file included both by the
+  tutorial (as a doctest) and by the self-test `examples` module. The
+  tutorial recommends `[profile.test] opt-level = 2`, which keeps
+  overflow checks on.
+- GitHub Actions on `v*` tags only: tests with coverage (`cargo llvm-cov`,
+  60% minimum) on Linux and Windows with stable and 1.88; fmt, clippy,
+  docs and `cargo publish --dry-run` on Linux; every job time-limited.
+- A release workflow that refuses a tag not matching the workspace
+  version or lacking a changelog entry, publishes `minigun-macros` and
+  then `minigun`, and creates the GitHub release with the changelog entry
+  as notes. Both crate directories hold copies of the license files
+  (cargo does not package the root ones), added in phase 0.
+- Dependabot, monthly and grouped, for cargo and actions.
+- Release 0.1.0.
+
+### Phase 6: debugging aids (0.2.0)
+
+- Regressions files (format tag and version, strict loading,
+  deduplication, atomic writes), replayed first; stale entries fail their
+  property; `-r`/`--regressions DIR`.
+- Shrink paths (`--verbose`), `redraw`, `first_arguments`.
+
+### Phase 7: stateful testing (0.3.0)
+
+- `machine`, `command`, `programs`, `Program::run`, `ModelMismatch`;
+  programs shrink by chunk removal, then by argument shrinks, filtered to
+  valid programs. Port the key-value store example.
+
+## Deferred
+
+- Change-based selection (footprints, `--since`, `--changed`). Rust has no
+  `sys.monitoring`; the counterpart is per-property coverage counters
+  from `-C instrument-coverage` builds. Needs a spike.
+- A process mode: survive aborts, stack overflows and hangs, and shrink
+  crashes by evaluating candidates in fresh processes.
+- Filesystem fixtures.
+- Async laws; dates behind a `jiff` or `chrono` feature; a `rand_core`
+  feature for the `Rng` given to laws; interop with the `arbitrary` crate.
+- Benchmarks. Mutation testing with cargo-mutants: as with minigun-py's
+  `scripts/mutate.py`, the exit code is computed by the code under test,
+  so a mutant survives only when the JSON report also says every property
+  passed.
+
+## Open questions (decide in their phase)
+
+- **Staleness and hash collections (phase 6).** `Debug` of `HashMap` and
+  `HashSet` follows a per-process random order, so an entry whose
+  arguments contain one could be flagged stale falsely. Start with
+  `Debug` and document it; add a canonical-text trait if it bites.
+- **Stateful API (phase 7).** A closure builder mirroring minigun-py
+  (per-command argument generators, erased internally), or a trait over a
+  user command enum, in the style of proptest-state-machine. Leaning to
+  the builder.
+- **Recursive derives (phase 3).** How `derive(Generate)` keeps recursive
+  enums finite: an explicit `lazy` plus variant weights, or a depth
+  parameter.
+- **Output of laws.** libtest's output capture is unstable API, so a law's
+  `println!` reaches the terminal. Capturing it needs the process mode.
+- **Windows colors.** Enabling VT processing needs a system call, which
+  `forbid(unsafe_code)` rules out in-crate: colors only where the
+  terminal already supports them, or a small crate.
+
+## Risks
+
+- Unwinding costs microseconds per failure and per `assume` discard; a law
+  that discards most of its draws pays it often.
+- The panic hook is process-global: chain to the previous hook and
+  restore it, also under libtest when `check()` is used.
+- Laws are `'static`: template specs move their data into closures. The
+  tutorial should teach this early.
+- The self-test port is the largest piece of work, larger than the
+  library.

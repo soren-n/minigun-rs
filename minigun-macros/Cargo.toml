@@ -1,0 +1,17 @@
+[package]
+name = "minigun-macros"
+description = "Procedural macros for minigun: #[prop] and derive(Generate)"
+keywords = ["property-based", "testing", "quickcheck"]
+categories = ["development-tools::testing"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[lib]
+proc-macro = true
+
+[lints]
+workspace = true

@@ -1,0 +1,14 @@
+[package]
+name = "minigun"
+description = "Property-based testing with integrated shrinking, a run-wide time budget and reproducible runs"
+keywords = ["property-based", "testing", "quickcheck", "shrinking", "generators"]
+categories = ["development-tools::testing"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[lints]
+workspace = true
