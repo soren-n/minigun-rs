@@ -2,9 +2,13 @@
 
 ## Unreleased
 
+## 0.0.1 (2026-12-06)
+
+The first end-to-end version of `minigun`.
+
 - The repository is a Cargo workspace of `minigun` and `minigun-macros`
-  (edition 2024, Rust 1.88 or later), licensed MIT OR Apache-2.0. Nothing
-  is published yet.
+  (edition 2024, Rust 1.88 or later), licensed MIT OR Apache-2.0.
+  `minigun-macros` is empty and stays unpublished until it has macros.
 - `Rng`, the random source: xoshiro256** seeded through SplitMix64, with
   `Rng::for_property(seed, desc)` mixing the run seed and a property's
   description by a stable in-crate hash, `fork`, and draws of booleans,
