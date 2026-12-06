@@ -7,9 +7,18 @@
 //!
 //! - [`rng`]: the random source, [`Rng`], whose draws are pinned.
 //! - [`integer`]: the [`Integer`] trait over the primitive integer types.
+//! - [`stream`]: lazy, re-traversable streams.
+//! - [`cardinality`]: the sizes of generator domains, [`Cardinality`].
+//! - [`shrink`]: shrink trees, [`Dissection`], and minigun's shrink
+//!   orders.
 
+pub mod cardinality;
 pub mod integer;
 pub mod rng;
+pub mod shrink;
+pub mod stream;
 
+pub use cardinality::Cardinality;
 pub use integer::Integer;
 pub use rng::Rng;
+pub use shrink::Dissection;

@@ -1,0 +1,568 @@
+//! Shrinking.
+//!
+//! A [`Dissection<T>`] is a value together with a lazy stream of
+//! dissections of shrunk alternatives: a rose tree whose children are
+//! built only when the search walks into them. Alternatives are ordered
+//! from the most aggressive shrink to the least, so a search that takes
+//! the first failing child behaves as a binary search toward the smallest
+//! failing value.
+//!
+//! The orders here are minigun-py's, and stay identical to them:
+//! [`integer`] bisects toward a target, [`chunk_removals`] is
+//! QuickCheck's sequence order, and [`product`] shrinks one component at
+//! a time, round-robin.
+//!
+//! ```
+//! use minigun::shrink;
+//!
+//! let tree = shrink::integer(0, 100);
+//! assert_eq!(tree.head, 100);
+//! let alternatives: Vec<i32> =
+//!     tree.shrinks.iter().map(|child| child.head).collect();
+//! assert_eq!(alternatives, [0, 50, 75, 87, 93, 96, 98, 99]);
+//! ```
+
+use std::rc::Rc;
+
+use crate::integer::Integer;
+use crate::stream::Stream;
+
+/// A value together with a lazy stream of dissections of shrunk
+/// alternatives, ordered from most to least aggressive.
+#[derive(Debug)]
+pub struct Dissection<T> {
+    /// The value itself.
+    pub head: T,
+    /// Dissections of the shrunk alternatives of `head`, most aggressive
+    /// first.
+    pub shrinks: Stream<Dissection<T>>,
+}
+
+impl<T: Clone> Clone for Dissection<T> {
+    fn clone(&self) -> Self {
+        Dissection {
+            head: self.head.clone(),
+            shrinks: self.shrinks.clone(),
+        }
+    }
+}
+
+impl<T: 'static> Dissection<T> {
+    /// The dissection of `head` with the given alternatives.
+    pub fn new(head: T, shrinks: Stream<Dissection<T>>) -> Dissection<T> {
+        Dissection { head, shrinks }
+    }
+
+    /// The dissection of `func` applied to every node: the head is
+    /// `func(head)`, and the alternatives are the mapped alternatives in
+    /// the same order.
+    pub fn map<R: 'static>(
+        self,
+        func: impl Fn(T) -> R + 'static,
+    ) -> Dissection<R> {
+        let func: Rc<dyn Fn(T) -> R> = Rc::new(func);
+        map_rc(self, &func)
+    }
+}
+
+fn map_rc<T: 'static, R: 'static>(
+    dissection: Dissection<T>,
+    func: &Rc<dyn Fn(T) -> R>,
+) -> Dissection<R> {
+    let child_func = Rc::clone(func);
+    Dissection {
+        head: func(dissection.head),
+        shrinks: dissection
+            .shrinks
+            .map(move |child| map_rc(child, &child_func)),
+    }
+}
+
+/// The dissection of a value that does not shrink.
+pub fn singleton<T: 'static>(value: T) -> Dissection<T> {
+    Dissection::new(value, Stream::empty())
+}
+
+/// The dissection of `value` whose only alternative is `dissection`.
+pub fn prepend<T: Clone + 'static>(
+    value: T,
+    dissection: Dissection<T>,
+) -> Dissection<T> {
+    Dissection::new(value, Stream::singleton(dissection))
+}
+
+/// `dissection`, with an unshrinkable `value` as its last alternative.
+pub fn append<T: Clone + 'static>(
+    dissection: Dissection<T>,
+    value: T,
+) -> Dissection<T> {
+    Dissection::new(
+        dissection.head,
+        dissection.shrinks.append(singleton(value)),
+    )
+}
+
+/// `dissection` restricted to values that satisfy `predicate`: every
+/// node whose value fails it is dropped, with its subtree. `None` when
+/// the head itself fails.
+pub fn filter<T: 'static>(
+    dissection: Dissection<T>,
+    predicate: impl Fn(&T) -> bool + 'static,
+) -> Option<Dissection<T>> {
+    if !predicate(&dissection.head) {
+        return None;
+    }
+    Some(restrict(dissection, Rc::new(predicate)))
+}
+
+fn restrict<T: 'static>(
+    node: Dissection<T>,
+    predicate: Rc<dyn Fn(&T) -> bool>,
+) -> Dissection<T> {
+    let keep = Rc::clone(&predicate);
+    Dissection {
+        head: node.head,
+        shrinks: node
+            .shrinks
+            .filter(move |child| keep(&child.head))
+            .map(move |child| restrict(child, Rc::clone(&predicate))),
+    }
+}
+
+/// A trimmer: the immediate shrunk alternatives of a value.
+pub type Trimmer<T> = Rc<dyn Fn(&T) -> Stream<T>>;
+
+/// The dissection of `value` under `trimmers`.
+///
+/// The alternatives of a node are those of each trimmer in turn, each
+/// unfolded again under all the trimmers. Nothing is computed until the
+/// alternatives are iterated.
+pub fn unfold<T: Clone + 'static>(
+    value: T,
+    trimmers: &[Trimmer<T>],
+) -> Dissection<T> {
+    unfold_rc(value, trimmers.into())
+}
+
+fn unfold_rc<T: Clone + 'static>(
+    value: T,
+    trimmers: Rc<[Trimmer<T>]>,
+) -> Dissection<T> {
+    let parent = value.clone();
+    let shrinks = Stream::new(move || {
+        let parent = parent.clone();
+        let trims = Rc::clone(&trimmers);
+        let children = Rc::clone(&trimmers);
+        (0..trims.len())
+            .flat_map(move |index| trims[index](&parent).iter())
+            .map(move |shrunk| unfold_rc(shrunk, Rc::clone(&children)))
+    });
+    Dissection::new(value, shrinks)
+}
+
+/// The index ranges to delete from a sequence of `length` items, largest
+/// chunks first, removing at most `max_removed` items at once.
+///
+/// Yields half-open `(start, end)` ranges for chunk sizes halving from
+/// `min(length, max_removed)` down to one, at positions aligned to the
+/// chunk size: QuickCheck's sequence shrinking order.
+///
+/// ```
+/// use minigun::shrink::chunk_removals;
+///
+/// let ranges: Vec<_> = chunk_removals(5, 5).collect();
+/// assert_eq!(
+///     ranges,
+///     [(0, 5), (0, 2), (2, 4), (0, 1), (1, 2), (2, 3), (3, 4), (4, 5)]
+/// );
+/// ```
+pub fn chunk_removals(
+    length: usize,
+    max_removed: usize,
+) -> impl Iterator<Item = (usize, usize)> {
+    let mut size = length.min(max_removed);
+    let mut start = 0;
+    std::iter::from_fn(move || {
+        while size >= 1 {
+            if start + size <= length {
+                let range = (start, start + size);
+                start += size;
+                return Some(range);
+            }
+            size /= 2;
+            start = 0;
+        }
+        None
+    })
+}
+
+/// The dissection of a boolean: `true` shrinks to `false`, and `false`
+/// does not shrink.
+#[must_use]
+pub fn boolean(value: bool) -> Dissection<bool> {
+    if value {
+        prepend(true, singleton(false))
+    } else {
+        singleton(false)
+    }
+}
+
+/// The dissection of an integer `value` shrinking toward `target`.
+///
+/// The alternatives of a value are the target, then the midpoints between
+/// the target and the value, each closer to the value than the last. An
+/// alternative is offered knowing that the one before it did not fail,
+/// so its own alternatives lie between that one and itself. A search that
+/// takes the first failing child is therefore a bisection: it finds the
+/// exact boundary of a monotone failing region in a logarithmic number of
+/// evaluations.
+///
+/// The arithmetic works in [offset space](crate::integer), so any
+/// target and value of any width, `MIN` and `MAX` included, shrink
+/// without overflow.
+pub fn integer<T: Integer>(target: T, value: T) -> Dissection<T> {
+    let target = target.to_offset();
+    integer_node(target, target, value.to_offset(), true)
+}
+
+/// The midpoint from `previous` toward `value`, truncated toward
+/// `previous`.
+fn halfway(previous: u128, value: u128) -> u128 {
+    if value >= previous {
+        previous + (value - previous) / 2
+    } else {
+        previous - (previous - value) / 2
+    }
+}
+
+/// A node of an integer shrink tree, in offsets. `bound` is the
+/// alternative offered before `value`, or the target at the root; the
+/// alternatives of `value` lie strictly between the two.
+fn integer_node<T: Integer>(
+    target: u128,
+    bound: u128,
+    value: u128,
+    from_target: bool,
+) -> Dissection<T> {
+    let shrinks = Stream::new(move || {
+        let mut target_pending = from_target && value != target;
+        let mut previous = bound;
+        std::iter::from_fn(move || {
+            if target_pending {
+                target_pending = false;
+                return Some(singleton(T::from_offset(target)));
+            }
+            let candidate = halfway(previous, value);
+            if candidate == previous {
+                return None;
+            }
+            let child = integer_node(target, previous, candidate, false);
+            previous = candidate;
+            Some(child)
+        })
+    });
+    Dissection::new(T::from_offset(value), shrinks)
+}
+
+/// Tuples of dissections, which [`product`] combines.
+///
+/// Implemented for tuples of one to twelve dissections.
+pub trait Product {
+    /// The tuple of the components' values.
+    type Output;
+
+    /// The round-robin product; see [`product`].
+    fn product(self) -> Dissection<Self::Output>;
+}
+
+/// The dissection of a tuple from a tuple of dissections.
+///
+/// The product shrinks one component at a time, interleaving the
+/// components round-robin (the first alternative of each component in
+/// order, then the second of each, and so on), so no component starves
+/// the others.
+///
+/// ```
+/// use minigun::shrink;
+///
+/// let pair = shrink::product((shrink::boolean(true), shrink::integer(0, 2)));
+/// let alternatives: Vec<(bool, i8)> =
+///     pair.shrinks.iter().map(|child| child.head).collect();
+/// assert_eq!(alternatives, [(false, 2), (true, 0), (true, 1)]);
+/// ```
+pub fn product<P: Product>(dissections: P) -> Dissection<P::Output> {
+    dissections.product()
+}
+
+macro_rules! product_impls {
+    ($( ($($T:ident $index:tt),+) )+) => {$(
+        impl<$($T: Clone + 'static),+> Product for ($(Dissection<$T>,)+) {
+            type Output = ($($T,)+);
+
+            fn product(self) -> Dissection<Self::Output> {
+                fn combine<$($T: Clone + 'static),+>(
+                    current: Rc<($(Dissection<$T>,)+)>,
+                ) -> Dissection<($($T,)+)> {
+                    let head = ($(current.$index.head.clone(),)+);
+                    let dimensions = vec![$({
+                        let current = Rc::clone(&current);
+                        Stream::new(move || {
+                            let children = current.$index.shrinks.iter();
+                            let current = Rc::clone(&current);
+                            children.map(move |child| {
+                                let mut replaced = (*current).clone();
+                                replaced.$index = child;
+                                combine(Rc::new(replaced))
+                            })
+                        })
+                    }),+];
+                    Dissection::new(head, Stream::braid(dimensions))
+                }
+                combine(Rc::new(self))
+            }
+        }
+    )+};
+}
+
+product_impls! {
+    (A 0)
+    (A 0, B 1)
+    (A 0, B 1, C 2)
+    (A 0, B 1, C 2, D 3)
+    (A 0, B 1, C 2, D 3, E 4)
+    (A 0, B 1, C 2, D 3, E 4, F 5)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10)
+    (A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7, I 8, J 9, K 10, L 11)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Dissection, Trimmer, append, boolean, chunk_removals, filter, integer,
+        prepend, product, singleton, unfold,
+    };
+    use crate::stream::Stream;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn heads<T: 'static>(dissection: &Dissection<T>) -> Vec<T> {
+        dissection.shrinks.iter().map(|child| child.head).collect()
+    }
+
+    /// The first-failing-child search: from a failing root, move to the
+    /// first alternative that fails until none does. Returns the minimum
+    /// and the number of evaluations.
+    fn shrink<T: Clone + 'static>(
+        root: Dissection<T>,
+        fails: impl Fn(&T) -> bool,
+    ) -> (T, usize) {
+        let mut node = root;
+        let mut evaluations = 0;
+        'descend: loop {
+            for child in &node.shrinks {
+                evaluations += 1;
+                if fails(&child.head) {
+                    node = child;
+                    continue 'descend;
+                }
+            }
+            return (node.head, evaluations);
+        }
+    }
+
+    #[test]
+    fn integer_alternatives_start_at_the_target_and_approach_the_value() {
+        assert_eq!(heads(&integer(0, 100)), [0, 50, 75, 87, 93, 96, 98, 99]);
+        assert_eq!(
+            heads(&integer(0, -100)),
+            [0, -50, -75, -87, -93, -96, -98, -99]
+        );
+        assert_eq!(heads(&integer(10u8, 13)), [10, 11, 12]);
+        assert_eq!(heads(&integer(5, 5)), Vec::<i32>::new());
+        assert_eq!(heads(&integer(0, 1)), [0]);
+    }
+
+    /// The tree to `depth` levels: a node as `(head, [children])`, a
+    /// leaf at the depth limit as its head alone.
+    fn tree<T: std::fmt::Debug + 'static>(
+        node: &Dissection<T>,
+        depth: u32,
+    ) -> String {
+        if depth == 0 {
+            return format!("{:?}", node.head);
+        }
+        let children: Vec<String> = node
+            .shrinks
+            .iter()
+            .map(|child| tree(&child, depth - 1))
+            .collect();
+        format!("({:?}, [{}])", node.head, children.join(", "))
+    }
+
+    /// Two levels of trees, taken from minigun-py: an alternative's own
+    /// alternatives lie between the one before it and itself.
+    #[test]
+    fn integer_trees_match_minigun_py_to_depth_two() {
+        assert_eq!(
+            tree(&integer(0, 10), 2),
+            "(10, [(0, []), (5, [2, 3, 4]), (7, [6]), (8, []), (9, [])])"
+        );
+        assert_eq!(
+            tree(&integer(3, -4), 2),
+            "(-4, [(3, []), (0, [2, 1]), (-2, [-1]), (-3, [])])"
+        );
+        assert_eq!(heads(&integer(10, 3)), [10, 7, 5, 4]);
+        assert_eq!(heads(&integer(i64::MIN, i64::MIN)), Vec::<i64>::new());
+    }
+
+    #[test]
+    fn integer_shrinks_bisect_to_the_exact_boundary() {
+        for (threshold, upper) in
+            [(1i64, 1000), (37, 1000), (500, 10_000), (999, 1000), (1, 1)]
+        {
+            let (minimum, evaluations) =
+                shrink(integer(0, upper), |&x| x >= threshold);
+            assert_eq!(minimum, threshold);
+            // Each evaluation halves the interval, and the final node's
+            // alternatives are walked once more to confirm the minimum.
+            // In whole numbers: ilog2(upper) + 3 >= log2(upper) + 2.
+            let bound = 2 * (upper.ilog2() + 3);
+            assert!(
+                u32::try_from(evaluations).unwrap() <= bound,
+                "{evaluations}"
+            );
+        }
+    }
+
+    #[test]
+    fn integer_shrinks_cross_the_whole_range_without_overflow() {
+        let (minimum, _) = shrink(integer(i128::MIN, i128::MAX), |&x| x > 7);
+        assert_eq!(minimum, 8);
+        let (minimum, _) = shrink(integer(u128::MAX, 0), |&x| x < 3);
+        assert_eq!(minimum, 2);
+        let (minimum, _) = shrink(integer(0i8, i8::MIN), |&x| x <= -100);
+        assert_eq!(minimum, -100);
+        let (minimum, evaluations) =
+            shrink(integer(0i64, i64::MAX), |&x| x >= i64::MAX / 3);
+        assert_eq!(minimum, i64::MAX / 3);
+        assert!(evaluations <= 2 * 65, "{evaluations}");
+    }
+
+    #[test]
+    fn every_node_of_an_integer_tree_lies_between_target_and_root() {
+        fn walk(node: &Dissection<i32>, low: i32, high: i32, depth: u32) {
+            assert!((low..=high).contains(&node.head));
+            if depth > 0 {
+                for child in &node.shrinks {
+                    walk(&child, low, high, depth - 1);
+                }
+            }
+        }
+        walk(&integer(-3, 40), -3, 40, 4);
+    }
+
+    #[test]
+    fn booleans_shrink_only_from_true_to_false() {
+        assert_eq!(heads(&boolean(true)), [false]);
+        assert_eq!(heads(&boolean(false)), Vec::<bool>::new());
+        assert!(!boolean(false).head);
+    }
+
+    #[test]
+    fn chunk_removals_halve_from_the_largest_chunk() {
+        let ranges: Vec<_> = chunk_removals(4, 2).collect();
+        assert_eq!(ranges, [(0, 2), (2, 4), (0, 1), (1, 2), (2, 3), (3, 4)]);
+        assert_eq!(chunk_removals(0, 5).count(), 0);
+        assert_eq!(chunk_removals(5, 0).count(), 0);
+    }
+
+    fn removals() -> Trimmer<Vec<i32>> {
+        Rc::new(|xs: &Vec<i32>| {
+            let xs = xs.clone();
+            Stream::new(move || {
+                let xs = xs.clone();
+                chunk_removals(xs.len(), xs.len()).map(move |(start, end)| {
+                    let mut shorter = xs.clone();
+                    shorter.drain(start..end);
+                    shorter
+                })
+            })
+        })
+    }
+
+    #[test]
+    fn unfold_applies_every_trimmer_recursively() {
+        let tree = unfold(vec![1, 2, 3], &[removals()]);
+        assert_eq!(heads(&tree), [vec![], vec![2, 3], vec![1, 3], vec![1, 2]]);
+        let (minimum, _) = shrink(tree, |xs| xs.contains(&3));
+        assert_eq!(minimum, [3]);
+    }
+
+    #[test]
+    fn unfold_computes_nothing_until_its_children_are_iterated() {
+        let calls = Rc::new(Cell::new(0));
+        let counter = Rc::clone(&calls);
+        let counting: Trimmer<u8> = Rc::new(move |&x| {
+            counter.set(counter.get() + 1);
+            Stream::from_vec((0..x).collect())
+        });
+        let tree = unfold(3, &[counting]);
+        assert_eq!(calls.get(), 0);
+        assert_eq!(heads(&tree), [0, 1, 2]);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn product_shrinks_one_component_at_a_time_round_robin() {
+        let triple = product((integer(0, 2), boolean(true), integer(10u8, 12)));
+        assert_eq!(triple.head, (2, true, 12));
+        assert_eq!(
+            heads(&triple),
+            [
+                (0, true, 12),
+                (2, false, 12),
+                (2, true, 10),
+                (1, true, 12),
+                (2, true, 11)
+            ]
+        );
+        let (minimum, _) =
+            shrink(triple, |&(x, b, y)| x + i32::from(y) > 10 && b);
+        assert_eq!(minimum, (0, true, 11));
+    }
+
+    #[test]
+    fn product_trees_match_minigun_py_to_depth_two() {
+        assert_eq!(
+            tree(&product((integer(0, 2), boolean(true))), 2),
+            "((2, true), [((0, true), [(0, false)]), \
+             ((2, false), [(0, false), (1, false)]), \
+             ((1, true), [(1, false)])])"
+        );
+    }
+
+    #[test]
+    fn filter_keeps_only_nodes_satisfying_the_predicate() {
+        assert!(filter(integer(0, 7), |x| x % 2 == 0).is_none());
+        let evens = filter(integer(0, 8), |x| x % 2 == 0).unwrap();
+        assert_eq!(heads(&evens), [0, 4, 6]);
+        let (minimum, _) = shrink(evens, |&x| x >= 3);
+        assert_eq!(minimum, 4);
+    }
+
+    #[test]
+    fn map_prepend_append_and_singleton_shape_dissections() {
+        let doubled = integer(0, 4).map(|x| x * 2);
+        assert_eq!(doubled.head, 8);
+        assert_eq!(heads(&doubled), [0, 4, 6]);
+        assert_eq!(heads(&singleton(1)), Vec::<i32>::new());
+        assert_eq!(heads(&prepend(5, singleton(3))), [3]);
+        let appended = append(integer(0, 2), 9);
+        assert_eq!(appended.head, 2);
+        assert_eq!(heads(&appended), [0, 1, 9]);
+    }
+}

@@ -14,3 +14,12 @@
   draws.
 - The sealed `Integer` trait over the primitive integer types, mapping
   each into an order-preserving `u128` offset space.
+- `Stream`, a lazy, re-traversable stream, with `map`, `filter`,
+  `prepend`, `append`, `concat`, `braid` and `unfold`.
+- `Cardinality`, the saturating size of a generator domain, rendered as
+  minigun-py renders it.
+- Shrinking: `Dissection`, `singleton`, `prepend`, `append`, `filter`,
+  `unfold` over trimmers, `chunk_removals`, `boolean`, `integer` (a
+  bisection toward a target for every integer width, with no overflow at
+  `MIN`/`MAX`) and the round-robin `product` of up to twelve
+  dissections, in minigun-py's shrink orders.

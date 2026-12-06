@@ -1,2 +1,2 @@
 # Names that clippy's doc_markdown lint would otherwise ask to backtick.
-doc-valid-idents = ["SplitMix64", ".."]
+doc-valid-idents = ["SplitMix64", "QuickCheck", ".."]

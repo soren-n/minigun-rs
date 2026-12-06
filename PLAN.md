@@ -300,7 +300,8 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
 - `stream`, `cardinality`.
 - `shrink`: `Dissection`, `singleton`, `prepend`, `append`, `unfold`,
   `filter`, the round-robin product of tuples, `chunk_removals`,
-  `boolean`, a generic `integer(target)`.
+  `boolean(value)`, a generic `integer(target, value)` (functions of the
+  value rather than minigun-py's shrinker factories).
 - `generate`, a first few: `Generator`, `map`, `filter`, `bind`,
   `constant`, `bools`, `int_range`, `vecs`, `bounded_vecs`, tuples.
 - `search`: `Verdict`, panic capture, `assume` and `discard`; attempts
