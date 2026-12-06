@@ -264,34 +264,128 @@ fn integer_node<T: Integer>(
     Dissection::new(T::from_offset(value), shrinks)
 }
 
-/// Tuples of dissections, which [`product`] combines.
+/// The dissection of a vector from the dissections of its elements.
+///
+/// The alternatives remove chunks of elements first, largest chunks
+/// first, while the length stays at or above `min_length` (see
+/// [`chunk_removals`]); then they shrink the elements one at a time, in
+/// order, each through all of its alternatives before the next. This is
+/// minigun-py's sequence order.
+///
+/// ```
+/// use minigun::shrink;
+///
+/// let xs = shrink::sequence(vec![shrink::integer(0, 2), shrink::integer(0, 1)], 1);
+/// let alternatives: Vec<Vec<i32>> =
+///     xs.shrinks.iter().map(|child| child.head).collect();
+/// assert_eq!(alternatives, [vec![1], vec![2], vec![0, 1], vec![1, 1], vec![2, 0]]);
+/// ```
+#[must_use]
+pub fn sequence<T: Clone + 'static>(
+    elements: Vec<Dissection<T>>,
+    min_length: usize,
+) -> Dissection<Vec<T>> {
+    sequence_node(Rc::new(elements), min_length)
+}
+
+fn sequence_node<T: Clone + 'static>(
+    elements: Rc<Vec<Dissection<T>>>,
+    min_length: usize,
+) -> Dissection<Vec<T>> {
+    let head = elements
+        .iter()
+        .map(|element| element.head.clone())
+        .collect();
+    let shrinks = Stream::new(move || {
+        let length = elements.len();
+        let removable = length.saturating_sub(min_length);
+        let removing = Rc::clone(&elements);
+        let removals =
+            chunk_removals(length, removable).map(move |(start, end)| {
+                let mut shorter = (*removing).clone();
+                shorter.drain(start..end);
+                sequence_node(Rc::new(shorter), min_length)
+            });
+        let replacing = Rc::clone(&elements);
+        let replacements = (0..length).flat_map(move |index| {
+            let children = replacing[index].shrinks.iter();
+            let current = Rc::clone(&replacing);
+            children.map(move |child| {
+                let mut replaced = (*current).clone();
+                replaced[index] = child;
+                sequence_node(Rc::new(replaced), min_length)
+            })
+        });
+        removals.chain(replacements)
+    });
+    Dissection::new(head, shrinks)
+}
+
+/// Tuples of dissections, which [`tuple()`] and [`product`] combine.
 ///
 /// Implemented for tuples of one to twelve dissections.
 pub trait Product {
     /// The tuple of the components' values.
     type Output;
 
+    /// The product in sequence order; see [`tuple()`].
+    fn tuple(self) -> Dissection<Self::Output>;
+
     /// The round-robin product; see [`product`].
     fn product(self) -> Dissection<Self::Output>;
 }
 
-/// The dissection of a tuple from a tuple of dissections.
-///
-/// The product shrinks one component at a time, interleaving the
-/// components round-robin (the first alternative of each component in
-/// order, then the second of each, and so on), so no component starves
-/// the others.
+/// The dissection of a tuple from a tuple of dissections, shrinking the
+/// components one at a time in order, each through all of its
+/// alternatives before the next: minigun-py's order for tuples and for a
+/// law's arguments.
 ///
 /// ```
 /// use minigun::shrink;
 ///
-/// let pair = shrink::product((shrink::boolean(true), shrink::integer(0, 2)));
+/// let pair = shrink::tuple((shrink::boolean(true), shrink::integer(0, 2)));
 /// let alternatives: Vec<(bool, i8)> =
 ///     pair.shrinks.iter().map(|child| child.head).collect();
 /// assert_eq!(alternatives, [(false, 2), (true, 0), (true, 1)]);
 /// ```
+pub fn tuple<P: Product>(dissections: P) -> Dissection<P::Output> {
+    dissections.tuple()
+}
+
+/// The dissection of a tuple from a tuple of dissections, shrinking the
+/// components one at a time, interleaved round-robin (the first
+/// alternative of each component in order, then the second of each, and
+/// so on), so no component starves the others: minigun-py's order for a
+/// value mapped from several generators.
+///
+/// ```
+/// use minigun::shrink;
+///
+/// let pair = shrink::product((shrink::integer(0, 4), shrink::integer(0, 2)));
+/// let alternatives: Vec<(i8, i8)> =
+///     pair.shrinks.iter().map(|child| child.head).collect();
+/// assert_eq!(alternatives, [(0, 2), (4, 0), (2, 2), (4, 1), (3, 2)]);
+/// ```
 pub fn product<P: Product>(dissections: P) -> Dissection<P::Output> {
     dissections.product()
+}
+
+/// How the alternatives of a tuple's components are combined.
+#[derive(Clone, Copy)]
+enum Weave {
+    /// In order, one component after another.
+    Concat,
+    /// Round-robin.
+    Braid,
+}
+
+impl Weave {
+    fn apply<T: 'static>(self, dimensions: Vec<Stream<T>>) -> Stream<T> {
+        match self {
+            Weave::Concat => Stream::concat(dimensions),
+            Weave::Braid => Stream::braid(dimensions),
+        }
+    }
 }
 
 macro_rules! product_impls {
@@ -299,29 +393,53 @@ macro_rules! product_impls {
         impl<$($T: Clone + 'static),+> Product for ($(Dissection<$T>,)+) {
             type Output = ($($T,)+);
 
+            fn tuple(self) -> Dissection<Self::Output> {
+                combine_tuple(Rc::new(self), Weave::Concat)
+            }
+
             fn product(self) -> Dissection<Self::Output> {
-                fn combine<$($T: Clone + 'static),+>(
-                    current: Rc<($(Dissection<$T>,)+)>,
-                ) -> Dissection<($($T,)+)> {
-                    let head = ($(current.$index.head.clone(),)+);
-                    let dimensions = vec![$({
+                combine_tuple(Rc::new(self), Weave::Braid)
+            }
+        }
+
+        impl<$($T: Clone + 'static),+> CombineTuple for ($(Dissection<$T>,)+) {
+            type Output = ($($T,)+);
+
+            fn combine(
+                current: Rc<Self>,
+                weave: Weave,
+            ) -> Dissection<Self::Output> {
+                let head = ($(current.$index.head.clone(),)+);
+                let dimensions = vec![$({
+                    let current = Rc::clone(&current);
+                    Stream::new(move || {
+                        let children = current.$index.shrinks.iter();
                         let current = Rc::clone(&current);
-                        Stream::new(move || {
-                            let children = current.$index.shrinks.iter();
-                            let current = Rc::clone(&current);
-                            children.map(move |child| {
-                                let mut replaced = (*current).clone();
-                                replaced.$index = child;
-                                combine(Rc::new(replaced))
-                            })
+                        children.map(move |child| {
+                            let mut replaced = (*current).clone();
+                            replaced.$index = child;
+                            combine_tuple(Rc::new(replaced), weave)
                         })
-                    }),+];
-                    Dissection::new(head, Stream::braid(dimensions))
-                }
-                combine(Rc::new(self))
+                    })
+                }),+];
+                Dissection::new(head, weave.apply(dimensions))
             }
         }
     )+};
+}
+
+/// The recursive step of [`tuple()`] and [`product`], per tuple type.
+trait CombineTuple: Clone + Sized + 'static {
+    type Output: 'static;
+
+    fn combine(current: Rc<Self>, weave: Weave) -> Dissection<Self::Output>;
+}
+
+fn combine_tuple<P: CombineTuple>(
+    current: Rc<P>,
+    weave: Weave,
+) -> Dissection<P::Output> {
+    P::combine(current, weave)
 }
 
 product_impls! {
@@ -343,36 +461,12 @@ product_impls! {
 mod tests {
     use super::{
         Dissection, Trimmer, append, boolean, chunk_removals, filter, integer,
-        prepend, product, singleton, unfold,
+        prepend, product, sequence, singleton, tuple, unfold,
     };
     use crate::stream::Stream;
+    use crate::testing::{first_failing, heads};
     use std::cell::Cell;
     use std::rc::Rc;
-
-    fn heads<T: 'static>(dissection: &Dissection<T>) -> Vec<T> {
-        dissection.shrinks.iter().map(|child| child.head).collect()
-    }
-
-    /// The first-failing-child search: from a failing root, move to the
-    /// first alternative that fails until none does. Returns the minimum
-    /// and the number of evaluations.
-    fn shrink<T: Clone + 'static>(
-        root: Dissection<T>,
-        fails: impl Fn(&T) -> bool,
-    ) -> (T, usize) {
-        let mut node = root;
-        let mut evaluations = 0;
-        'descend: loop {
-            for child in &node.shrinks {
-                evaluations += 1;
-                if fails(&child.head) {
-                    node = child;
-                    continue 'descend;
-                }
-            }
-            return (node.head, evaluations);
-        }
-    }
 
     #[test]
     fn integer_alternatives_start_at_the_target_and_approach_the_value() {
@@ -425,7 +519,7 @@ mod tests {
             [(1i64, 1000), (37, 1000), (500, 10_000), (999, 1000), (1, 1)]
         {
             let (minimum, evaluations) =
-                shrink(integer(0, upper), |&x| x >= threshold);
+                first_failing(integer(0, upper), |&x| x >= threshold);
             assert_eq!(minimum, threshold);
             // Each evaluation halves the interval, and the final node's
             // alternatives are walked once more to confirm the minimum.
@@ -440,14 +534,15 @@ mod tests {
 
     #[test]
     fn integer_shrinks_cross_the_whole_range_without_overflow() {
-        let (minimum, _) = shrink(integer(i128::MIN, i128::MAX), |&x| x > 7);
+        let (minimum, _) =
+            first_failing(integer(i128::MIN, i128::MAX), |&x| x > 7);
         assert_eq!(minimum, 8);
-        let (minimum, _) = shrink(integer(u128::MAX, 0), |&x| x < 3);
+        let (minimum, _) = first_failing(integer(u128::MAX, 0), |&x| x < 3);
         assert_eq!(minimum, 2);
-        let (minimum, _) = shrink(integer(0i8, i8::MIN), |&x| x <= -100);
+        let (minimum, _) = first_failing(integer(0i8, i8::MIN), |&x| x <= -100);
         assert_eq!(minimum, -100);
         let (minimum, evaluations) =
-            shrink(integer(0i64, i64::MAX), |&x| x >= i64::MAX / 3);
+            first_failing(integer(0i64, i64::MAX), |&x| x >= i64::MAX / 3);
         assert_eq!(minimum, i64::MAX / 3);
         assert!(evaluations <= 2 * 65, "{evaluations}");
     }
@@ -498,7 +593,7 @@ mod tests {
     fn unfold_applies_every_trimmer_recursively() {
         let tree = unfold(vec![1, 2, 3], &[removals()]);
         assert_eq!(heads(&tree), [vec![], vec![2, 3], vec![1, 3], vec![1, 2]]);
-        let (minimum, _) = shrink(tree, |xs| xs.contains(&3));
+        let (minimum, _) = first_failing(tree, |xs| xs.contains(&3));
         assert_eq!(minimum, [3]);
     }
 
@@ -531,7 +626,7 @@ mod tests {
             ]
         );
         let (minimum, _) =
-            shrink(triple, |&(x, b, y)| x + i32::from(y) > 10 && b);
+            first_failing(triple, |&(x, b, y)| x + i32::from(y) > 10 && b);
         assert_eq!(minimum, (0, true, 11));
     }
 
@@ -545,12 +640,53 @@ mod tests {
         );
     }
 
+    /// Two levels of trees, taken from minigun-py: removals first, then
+    /// the elements in order.
+    #[test]
+    fn sequence_trees_match_minigun_py_to_depth_two() {
+        let three =
+            sequence(vec![integer(0, 2), integer(0, 1), integer(0, 1)], 1);
+        assert_eq!(
+            tree(&three, 2),
+            "([2, 1, 1], [([1], [[0]]), \
+             ([1, 1], [[1], [1], [0, 1], [1, 0]]), \
+             ([2, 1], [[1], [2], [0, 1], [1, 1], [2, 0]]), \
+             ([2, 1], [[1], [2], [0, 1], [1, 1], [2, 0]]), \
+             ([0, 1, 1], [[1], [1, 1], [0, 1], [0, 1], [0, 0, 1], [0, 1, 0]]), \
+             ([1, 1, 1], [[1], [1, 1], [1, 1], [1, 1], [1, 0, 1], [1, 1, 0]]), \
+             ([2, 0, 1], [[1], [0, 1], [2, 1], [2, 0], [0, 0, 1], [1, 0, 1], \
+             [2, 0, 0]]), \
+             ([2, 1, 0], [[0], [1, 0], [2, 0], [2, 1], [0, 1, 0], [1, 1, 0], \
+             [2, 0, 0]])])"
+        );
+        // At the minimum length nothing is removed, nor below it.
+        let full = sequence(vec![integer(0, 1), integer(0, 2)], 2);
+        assert_eq!(
+            tree(&full, 2),
+            "([1, 2], [([0, 2], [[0, 0], [0, 1]]), ([1, 0], [[0, 0]]), \
+             ([1, 1], [[0, 1]])])"
+        );
+        assert_eq!(
+            tree(&sequence(vec![integer(0, 1)], 5), 2),
+            "([1], [([0], [])])"
+        );
+    }
+
+    #[test]
+    fn tuple_trees_match_minigun_py_to_depth_two() {
+        assert_eq!(
+            tree(&tuple((integer(0, 2), boolean(true))), 2),
+            "((2, true), [((0, true), [(0, false)]), ((1, true), [(1, false)]), \
+             ((2, false), [(0, false), (1, false)])])"
+        );
+    }
+
     #[test]
     fn filter_keeps_only_nodes_satisfying_the_predicate() {
         assert!(filter(integer(0, 7), |x| x % 2 == 0).is_none());
         let evens = filter(integer(0, 8), |x| x % 2 == 0).unwrap();
         assert_eq!(heads(&evens), [0, 4, 6]);
-        let (minimum, _) = shrink(evens, |&x| x >= 3);
+        let (minimum, _) = first_failing(evens, |&x| x >= 3);
         assert_eq!(minimum, 4);
     }
 

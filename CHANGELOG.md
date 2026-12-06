@@ -23,3 +23,9 @@
   bisection toward a target for every integer width, with no overflow at
   `MIN`/`MAX`) and the round-robin `product` of up to twelve
   dissections, in minigun-py's shrink orders.
+- `shrink::sequence` and `shrink::tuple`: minigun-py's sequence order
+  for vectors (chunk removals, then elements in order) and tuples.
+- Generators: `Generator` with `map`, `filter`, `bind` and
+  `with_cardinality`; `constant`, `bools`, `int_range` for every integer
+  type, `vecs`, `bounded_vecs` and `tuples` of up to twelve generators,
+  with minigun-py's cardinalities.
