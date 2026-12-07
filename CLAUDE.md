@@ -176,9 +176,9 @@ change, or the fixed data does, regenerate them and look at the diff.
 - Dependabot opens weekly grouped PRs for cargo and GitHub Actions;
   `dependabot-auto-merge.yml` squash-merges them once CI passes. They are
   the one exception to landing without pull requests.
-- A release is a pushed `v*` tag: `release.yml` refuses a tag that does
-  not match the workspace version or has no `## X.Y.Z` section in
-  `CHANGELOG.md`, tests, publishes with the `CRATES_API_TOKEN` secret and
+- A release is a pushed `v*` tag: `release.yml` refuses a tag not on
+  `main`, or one that does not match the workspace version or has no
+  `## X.Y.Z` section in `CHANGELOG.md`, tests, publishes with the `CRATES_API_TOKEN` secret and
   creates the GitHub release with that section as its notes. It publishes
   both crates with `cargo publish --workspace`, `minigun-macros` first.
   The token needs the `publish-new` scope for the first `minigun-macros`

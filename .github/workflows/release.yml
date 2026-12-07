@@ -6,8 +6,8 @@ name: Release
 #   # move CHANGELOG.md's Unreleased entries under "## 0.1.0 (date)", commit
 #   git tag -a v0.1.0 -m "minigun 0.1.0" && git push origin main v0.1.0
 #
-# This workflow then verifies the tag matches the workspace version and
-# has a changelog section, tests, publishes to crates.io and creates the
+# This workflow then verifies the tag is on main, matches the workspace
+# version and has a changelog section, tests, publishes to crates.io and creates the
 # GitHub Release with the changelog section as its notes.
 on:
   push:
@@ -45,6 +45,16 @@ jobs:
         echo "Cargo.toml version: $CARGO_VERSION"
         if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
           echo "::error::Tag $GITHUB_REF_NAME does not match workspace version $CARGO_VERSION in Cargo.toml. Bump the version (cargo set-version --workspace) and retag."
+          exit 1
+        fi
+
+    # Changes land on main, so a release is a commit on it: a tag on a
+    # topic branch or an unpushed commit is refused. Push main with the
+    # tag, as above.
+    - name: Verify the tagged commit is on main
+      run: |
+        if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+          echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main. Push main, then tag a commit on it."
           exit 1
         fi
 
