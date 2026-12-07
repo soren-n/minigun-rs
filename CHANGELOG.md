@@ -24,6 +24,18 @@
   their order) is stale (`Outcome::stale`): it is not replayed, and the
   property fails, naming it. `Observer::recorded` gives `evaluate` the
   draws to replay, none by default.
+- `-r`/`--regressions DIR`, as minigun-py's: each module's recorded
+  counterexamples in `DIR/<module>.json` are replayed before its
+  properties' own attempts, and the counterexample of every new failure
+  is recorded there, drawn again on the main thread. Files are read and
+  checked against every property of the modules run before any runs: an
+  unreadable file or an entry of an undefined property fails the run.
+  The reports say where a failure was recorded ("Recorded in"), how many
+  draws a property replayed, and that a counterexample replays a
+  recorded failure; the JSON report fills `replayed`, `stale`,
+  `recorded` and a counterexample's `seed`. A file that cannot be
+  written is reported as an error before the verdict. `--examples` refuses
+  `--regressions`.
 
 ## 0.1.0 (2026-12-07)
 

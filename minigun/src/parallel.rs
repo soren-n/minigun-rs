@@ -21,17 +21,18 @@ use std::thread;
 use std::time::Duration;
 
 use crate::search::CounterExample;
-use crate::specify::{self, Allowance, Outcome, Spec};
+use crate::specify::{self, Allowance, Outcome, Recorded, Spec};
 
 /// A property to evaluate: its module, by index, the function that
-/// builds the module's specification, its description, and whether it is
-/// negated there.
+/// builds the module's specification, its description, whether it is
+/// negated there, and the recorded draws it replays first.
 #[derive(Clone)]
 pub(crate) struct Entry {
     pub(crate) module: usize,
     pub(crate) build: fn() -> Spec,
     pub(crate) desc: String,
     pub(crate) negated: bool,
+    pub(crate) recorded: Vec<Recorded>,
 }
 
 /// What [`evaluate`] reports, in sequential order, by index of entry.
@@ -117,12 +118,13 @@ fn run_task(
         let _ = events.send(Event::Found(task.index, example.clone()));
     };
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
-        specify::evaluate_property(
+        specify::evaluate_recorded(
             seed,
             prop,
             entry.negated,
             &task.allowance,
             Some(&mut on_found),
+            &entry.recorded,
         )
     }));
     outcome.unwrap_or_else(|payload| {
@@ -297,6 +299,7 @@ mod tests {
         ["holds", "fails", "thread name"]
             .into_iter()
             .map(|desc| Entry {
+                recorded: Vec::new(),
                 module: 0,
                 build: spec,
                 desc: desc.into(),
@@ -396,6 +399,7 @@ mod tests {
         let entries: Vec<Entry> = ["slow head", "quick failure"]
             .into_iter()
             .map(|desc| Entry {
+                recorded: Vec::new(),
                 module: 0,
                 build: late,
                 desc: desc.into(),

@@ -40,6 +40,7 @@
 //! code), set `NO_COLOR` or pass `--color never`; Windows Terminal shows
 //! colours.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -311,6 +312,13 @@ pub fn describe_outcome(outcome: &Outcome) -> String {
                 example.shrinks
             );
         }
+        if let Some(seed) = example.seed {
+            let _ = write!(
+                text,
+                "\nIt replays a recorded failure: attempt {} of seed {seed}.",
+                example.attempt + 1
+            );
+        }
         paragraphs.push(text);
     }
     if paragraphs.is_empty() {
@@ -465,12 +473,17 @@ pub(crate) struct Report {
     /// The modules run, broken ones included, in their declared order.
     pub(crate) modules: Vec<ModuleReport>,
     pub(crate) started: Instant,
+    /// The regressions file each property's new counterexample was
+    /// recorded in, by description.
+    pub(crate) recorded: BTreeMap<String, String>,
+    /// Regressions files that could not be written; they fail the run.
+    pub(crate) errors: Vec<String>,
 }
 
 impl Report {
     /// Whether the run holds: every module built and held.
     pub(crate) fn holds(&self) -> bool {
-        self.modules.iter().all(ModuleReport::holds)
+        self.errors.is_empty() && self.modules.iter().all(ModuleReport::holds)
     }
 
     /// The shrink path of an outcome's counterexample when verbose.
@@ -508,6 +521,9 @@ impl Report {
                 );
                 if let Some(path) = self.shrink_path(outcome) {
                     let _ = write!(text, "\n{}", indent(&path));
+                }
+                if let Some(file) = self.recorded.get(&outcome.desc) {
+                    let _ = write!(text, "\n  Recorded in {file}");
                 }
                 let _ = write!(
                     text,
@@ -659,11 +675,28 @@ impl Report {
                         .collect(),
                 ),
             ),
-            // Regressions files are not read yet: no counterexample is
-            // replayed.
-            ("replayed".into(), Json::Int(0)),
-            ("stale".into(), Json::Array(Vec::new())),
-            ("recorded".into(), Json::Null),
+            ("replayed".into(), Json::count(outcome.replayed)),
+            (
+                "stale".into(),
+                Json::Array(
+                    outcome
+                        .stale
+                        .iter()
+                        .map(|entry| {
+                            Json::Object(vec![
+                                ("seed".into(), Json::Int(entry.seed)),
+                                ("attempt".into(), Json::count(entry.attempt)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "recorded".into(),
+                self.recorded
+                    .get(&outcome.desc)
+                    .map_or(Json::Null, |file| Json::Str(file.clone())),
+            ),
             (
                 "reproduce".into(),
                 if outcome.holds {
@@ -690,18 +723,40 @@ impl Report {
 /// empty for no arguments, and keyed `_0`, as one value, for a property
 /// that does not name them, as `#[prop]` names a wildcard parameter.
 fn arguments_json(arguments: &[Argument], args: &str) -> Json {
-    Json::Object(if no_arguments(args, arguments) {
+    Json::Object(
+        arguments_text(arguments, args)
+            .into_iter()
+            .map(|(name, text)| (name, Json::Str(text)))
+            .collect(),
+    )
+}
+
+/// Drawn arguments as their texts by parameter name, as the JSON report
+/// and a regressions file write them: none for no arguments, and `_0`,
+/// as one value, for a property that does not name them.
+pub(crate) fn arguments_text(
+    arguments: &[Argument],
+    args: &str,
+) -> Vec<(String, String)> {
+    if no_arguments(args, arguments) {
         Vec::new()
     } else if arguments.is_empty() {
-        vec![("_0".to_string(), Json::Str(args.to_string()))]
+        vec![("_0".to_string(), args.to_string())]
     } else {
         arguments
             .iter()
-            .map(|argument| {
-                (argument.name.clone(), Json::Str(argument.value.clone()))
-            })
+            .map(|argument| (argument.name.clone(), argument.value.clone()))
             .collect()
-    })
+    }
+}
+
+/// The text of a failure other than returning `false`, as the JSON
+/// report and a regressions file write it.
+pub(crate) fn exception_text(failure: &Failure) -> Option<String> {
+    match failure {
+        Failure::False => None,
+        failure => Some(describe_failure_kind(failure)),
+    }
 }
 
 /// A counterexample in the JSON report, its arguments as
@@ -713,16 +768,12 @@ fn counter_example_json(example: &CounterExample, verbose: bool) -> Json {
             arguments_json(&example.arguments, &example.args),
         ),
         ("attempt".into(), Json::count(example.attempt)),
-        // The seed of a replayed counterexample; none is replayed yet.
-        ("seed".into(), Json::Null),
+        ("seed".into(), example.seed.map_or(Json::Null, Json::Int)),
         ("shrinks".into(), Json::count(example.shrinks)),
         ("minimal".into(), Json::Bool(example.minimal)),
         (
             "exception".into(),
-            match &example.failure {
-                Failure::False => Json::Null,
-                failure => Json::Str(describe_failure_kind(failure)),
-            },
+            exception_text(&example.failure).map_or(Json::Null, Json::Str),
         ),
     ];
     if verbose {
@@ -801,7 +852,7 @@ mod tests {
     use crate::cardinality::Cardinality;
     use crate::json::{float_text, write_string};
     use crate::search::{Argument, CounterExample, Coverage, Failure};
-    use crate::specify::Outcome;
+    use crate::specify::{Outcome, Recorded};
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -846,6 +897,21 @@ mod tests {
 
     /// The outcomes and plans minigun-py's reporters wrote the files in
     /// `src/golden/` from.
+    /// A failure replayed from a regressions file, of the golden data.
+    fn replays() -> Outcome {
+        Outcome {
+            replayed: 2,
+            counter_example: Some(CounterExample {
+                seed: Some(11),
+                args: "3".into(),
+                path: vec!["3".into()],
+                path_arguments: vec![example(&[("x", "3")], 0).arguments],
+                ..example(&[("x", "3")], 8)
+            }),
+            ..outcome("replays", false, 0.25)
+        }
+    }
+
     pub(crate) fn golden_report() -> Report {
         let plan = |desc: &str, cardinality, attempt_limit| PropertyPlan {
             desc: desc.into(),
@@ -889,9 +955,13 @@ mod tests {
             }),
             ..outcome("fails 'x'", false, 0.5)
         };
+        let drawn = |x: &str| vec![("x".to_string(), x.to_string())];
         let errs = Outcome {
             replayed: 0,
-            stale: Vec::new(),
+            stale: vec![
+                Recorded::new(5, 3, drawn("1")),
+                Recorded::new(6, 0, drawn("2")),
+            ],
             attempts: 10,
             error: Some("Property \"errs\" did not reach its coverage".into()),
             ..outcome("errs", false, 2.5e-7)
@@ -912,6 +982,7 @@ mod tests {
             }),
             ..outcome("negated", true, 1.0)
         };
+        let replays = replays();
         Report {
             seed: 42,
             time_budget: Duration::from_secs(30),
@@ -923,10 +994,15 @@ mod tests {
             verbose: false,
             modules: vec![ModuleReport {
                 name: "m".into(),
-                outcomes: vec![holds, fails, errs, negated],
+                outcomes: vec![holds, fails, errs, negated, replays],
                 broken: false,
             }],
             started: Instant::now(),
+            recorded: BTreeMap::from([(
+                "fails 'x'".to_string(),
+                "regressions/m.json".to_string(),
+            )]),
+            errors: Vec::new(),
         }
     }
 

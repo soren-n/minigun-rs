@@ -10,11 +10,11 @@
     "changes": null
   },
   "summary": {
-    "total_tests": 4,
+    "total_tests": 5,
     "total_passed": 2,
-    "total_failed": 2,
+    "total_failed": 3,
     "total_duration": 1.235,
-    "execution_duration": 1.512,
+    "execution_duration": 1.762,
     "overall_success": false
   },
   "modules": [
@@ -81,7 +81,7 @@
           "coverage": {},
           "replayed": 0,
           "stale": [],
-          "recorded": null,
+          "recorded": "regressions/m.json",
           "reproduce": "--seed 42 --modules=m --select='fails '\"'\"'x'\"'\"''",
           "domain_size": "inf",
           "attempt_limit": 10000
@@ -98,7 +98,16 @@
           "labels": {},
           "coverage": {},
           "replayed": 0,
-          "stale": [],
+          "stale": [
+            {
+              "seed": 5,
+              "attempt": 3
+            },
+            {
+              "seed": 6,
+              "attempt": 0
+            }
+          ],
           "recorded": null,
           "reproduce": "--seed 42 --modules=m --select=errs",
           "domain_size": "1.0e+07",
@@ -135,12 +144,44 @@
           "reproduce": null,
           "domain_size": null,
           "attempt_limit": null
+        },
+        {
+          "name": "replays",
+          "negated": false,
+          "success": false,
+          "duration": 0.25,
+          "attempts": 0,
+          "discards": 0,
+          "counter_example": {
+            "arguments": {
+              "x": "3"
+            },
+            "attempt": 8,
+            "seed": 11,
+            "shrinks": 0,
+            "minimal": true,
+            "exception": null,
+            "path": [
+              {
+                "x": "3"
+              }
+            ]
+          },
+          "error": null,
+          "labels": {},
+          "coverage": {},
+          "replayed": 2,
+          "stale": [],
+          "recorded": null,
+          "reproduce": "--seed 42 --modules=m --select=replays",
+          "domain_size": null,
+          "attempt_limit": null
         }
       ],
       "passed": 2,
-      "failed": 2,
-      "total": 4,
-      "duration": 1.512,
+      "failed": 3,
+      "total": 5,
+      "duration": 1.762,
       "success": false
     }
   ]

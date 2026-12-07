@@ -15,7 +15,7 @@ as work lands, and record a decision here when it changes.
 | 3     | Macros                   | 0.0.2   | Done (2026-12-07) |
 | 4     | Runner parity            |         | Done (2026-12-07) |
 | 5     | Docs, CI                 | 0.1.0   | Done (2026-12-07) |
-| 6     | Debugging aids           | 0.2.0   | Not started       |
+| 6     | Debugging aids           | 0.2.0   | In progress       |
 | 7     | Stateful testing         | 0.3.0   | Not started       |
 
 ## Goals
@@ -708,6 +708,26 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   thread through the same `drawn_text`, as minigun-py does, so a
   property without parameters records `[]`; skip a counterexample whose
   `seed` is set.
+- Done in phase 6: the runner's `-r`/`--regressions DIR`. Files are
+  loaded and checked (`check_properties`) for every module run, before
+  `--select` prunes, as minigun-py's run does; a broken module's file is
+  not read. Each worker gets its properties' recorded draws with their
+  entries (plain data); a new failure is recorded by `RunSink` on the
+  main thread as its outcome is reported, its attempt drawn again with
+  `Prop::drawn_at`, so files are never written by two threads. Report
+  goldens regenerated from minigun-py with a stale entry, a replayed
+  failure and a recording added to the fixed data. A file that cannot be
+  written is reported as `ERROR` before the verdict (the run has failed
+  already, since only failures are recorded), where minigun-py's run
+  stops with `Error:`; the run goes on, so its other outcomes are
+  reported. A `prop()` over `()` records no drawn arguments, as it
+  records no arguments. The plain report (`check`) has no recorded line
+  until the `check` options item.
+- Open, minigun-py: `_Regressions.record` draws the attempt again
+  before `from_outcome` filters the outcome, so for a replayed
+  counterexample it draws the other run's attempt index under this
+  run's seed, and can raise "not deterministic" when that draw is
+  discarded. Filter first, as minigun-rs does.
 - Open, both versions: a recorded attempt index is drawn up to with no
   bound, so a hand-edited huge index runs for as long. A cap at load, or
   the deadline checked while redrawing, would bound it.

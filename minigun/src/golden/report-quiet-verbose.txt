@@ -11,8 +11,14 @@ FAIL [m] fails 'x'
     x = 3
   step 2:
     xs = [1, 2]
+  Recorded in regressions/m.json
   Reproduce with: --seed 42 --modules=m --select='fails '"'"'x'"'"''
 FAIL [m] errs
   Property "errs" did not reach its coverage
   Reproduce with: --seed 42 --modules=m --select=errs
+FAIL [m] replays
+  A test case of "replays" failed with the following counter example:
+  x = 3
+  It replays a recorded failure: attempt 9 of seed 11.
+  Reproduce with: --seed 42 --modules=m --select=replays
 Reproduce with: --seed 42

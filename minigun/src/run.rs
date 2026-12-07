@@ -32,8 +32,17 @@
 //!   property's first COUNT attempts, the ones a run with the same seed
 //!   tests it with ([`first_arguments`](crate::specify::first_arguments)),
 //!   without evaluating any law, as text or, under `-o json`, a JSON
-//!   document; `--time-budget`, `--jobs` and `--verbose` are refused
-//!   with it, as they are about running tests;
+//!   document; `--time-budget`, `--jobs`, `--regressions` and
+//!   `--verbose` are refused with it, as they are about running tests;
+//! - `-r`, `--regressions DIR`: replay the counterexamples recorded in
+//!   `DIR/<module>.json` (see [`regressions`])
+//!   before each property's own attempts, and record the counterexample
+//!   of every new failure there, as each property's outcome is
+//!   reported. Each module run has its file read and checked against
+//!   all its properties, selected or not, before any runs; one that
+//!   cannot be read, or records a property its module does not define,
+//!   fails the run. A file that cannot be written is reported as an
+//!   `ERROR` before the verdict;
 //! - `-l`, `--list-modules`: list the modules and exit;
 //! - `-v`, `--version`: print minigun's version, `Minigun X.Y.Z`, as
 //!   minigun-py's, and exit.
@@ -83,21 +92,25 @@
 //! before it starts are printed as text whatever the report.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::budget::{PropertyPlan, TimeBudget, baseline_attempts, plan};
 use crate::parallel;
+use crate::regressions::{self, Regression, RegressionsError};
 use crate::report::{
-    Color, ModuleReport, Output, Painter, Report, describe_found,
-    describe_outcome, examples_json, examples_text, format_distribution,
-    indent, short_of_limit,
+    Color, ModuleReport, Output, Painter, Report, arguments_text,
+    describe_found, describe_outcome, examples_json, examples_text,
+    exception_text, format_distribution, indent, short_of_limit,
 };
 use crate::search::CounterExample;
 use crate::specify::{
-    self, Allowance, Observer, Outcome, Prop, Spec, SpecificationError,
+    self, Allowance, Observer, Outcome, Prop, Recorded, Spec,
+    SpecificationError,
 };
 
 /// A module of a run: its name and the function that builds its
@@ -138,6 +151,8 @@ struct Settings {
     /// `--examples`: show the arguments of each property's first attempts
     /// instead of running.
     examples: Option<usize>,
+    /// `--regressions`: the directory of the modules' regressions files.
+    regressions: Option<PathBuf>,
 }
 
 /// The harness's usage, printed for `--help` and after an argument
@@ -161,6 +176,10 @@ Options:
                              COUNT attempts with the seed, run nothing
   -j, --jobs N|auto          run N properties at once, or one per CPU
                              (default 1); the budget is worker time
+  -r, --regressions DIR      replay the counterexamples recorded in
+                             DIR/<module>.json before each property's
+                             own attempts, and record every new failure
+                             there; keep DIR in version control
   -l, --list-modules         list the modules and exit
   -v, --version              print minigun's version and exit
   -h, --help                 print this help
@@ -246,6 +265,15 @@ fn parse(
             "-m" | "--modules" => settings.modules.push(value("--modules")?),
             "-k" | "--select" => settings.select.push(value("--select")?),
             "--skip" => settings.skip.push(value("--skip")?),
+            "-r" | "--regressions" => {
+                let text = value("--regressions")?;
+                if text.is_empty() {
+                    return Err(
+                        "--regressions expects a directory, got ''".to_string()
+                    );
+                }
+                settings.regressions = Some(PathBuf::from(text));
+            }
             "-o" | "--output" | "-j" | "--jobs" | "-e" | "--examples"
             | "--color" => {
                 let name = match flag.as_str() {
@@ -331,6 +359,7 @@ fn check_examples(
     let conflicting: Vec<&str> = [
         ("--time-budget", budget_given),
         ("--jobs", settings.jobs.is_some_and(|jobs| jobs != 1)),
+        ("--regressions", settings.regressions.is_some()),
         ("--verbose", settings.verbose),
     ]
     .into_iter()
@@ -585,6 +614,122 @@ impl Reporter<'_> {
     }
 }
 
+impl Reporter<'_> {
+    /// The new counterexample of the property that just ended was
+    /// recorded in the regressions file `file`. Quiet and JSON reports
+    /// say so at the end; a check keeps no regressions yet.
+    fn recorded(&mut self, file: &str) {
+        if self.output == Output::Rich {
+            self.out.line(&self.painter.recorded(file));
+        }
+    }
+}
+
+/// The regressions of a run: what each property replays, and the file a
+/// new counterexample of each is recorded in, as minigun-py's
+/// `_Regressions`.
+struct Regressions {
+    seed: u64,
+    /// The regressions file of each property by description.
+    files: BTreeMap<String, PathBuf>,
+    /// The recorded draws of each property by description.
+    recorded: BTreeMap<String, Vec<Recorded>>,
+    /// Where each property's new counterexample was recorded.
+    recorded_in: BTreeMap<String, String>,
+    /// Files that could not be written.
+    errors: Vec<String>,
+}
+
+impl Regressions {
+    /// Load the regressions file of each module of `specs` from
+    /// `directory`, refusing one that cannot be read or records a
+    /// property its module does not define.
+    fn load(
+        seed: u64,
+        directory: &Path,
+        specs: &[(&str, Spec)],
+    ) -> Result<Regressions, RegressionsError> {
+        let mut kept = Regressions {
+            seed,
+            files: BTreeMap::new(),
+            recorded: BTreeMap::new(),
+            recorded_in: BTreeMap::new(),
+            errors: Vec::new(),
+        };
+        for (name, spec) in specs {
+            let path = regressions::module_file(directory, name);
+            let entries = regressions::load(&path)?;
+            let props = specify::collect(spec);
+            regressions::check_properties(
+                &path,
+                &entries,
+                props.iter().map(|prop| prop.desc()),
+            )?;
+            for prop in props {
+                kept.files.insert(prop.desc().to_string(), path.clone());
+            }
+            for entry in entries {
+                kept.recorded.entry(entry.desc.clone()).or_default().push(
+                    Recorded::new(entry.seed, entry.attempt, entry.drawn),
+                );
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Record the counterexample of `prop`'s reported outcome, when it is
+    /// a new one the run drew, and tell `reporter` where.
+    ///
+    /// # Panics
+    ///
+    /// When the failing attempt is discarded when drawn again: the
+    /// property's generators are not deterministic.
+    fn record(
+        &mut self,
+        prop: &Prop,
+        outcome: &Outcome,
+        reporter: &mut Reporter<'_>,
+    ) {
+        let Some(path) = self.files.get(&outcome.desc) else {
+            return;
+        };
+        let Some(example) = &outcome.counter_example else {
+            return;
+        };
+        if outcome.holds || outcome.negated || example.seed.is_some() {
+            return;
+        }
+        // The law may have changed the arguments it was given, so what
+        // the attempt drew is drawn again.
+        let drawn = prop.drawn_at(self.seed, example.attempt).unwrap_or_else(
+            || {
+                panic!(
+                    "The failing attempt {} of \"{}\" is discarded when drawn \
+                 again; its generators are not deterministic",
+                    example.attempt, outcome.desc
+                )
+            },
+        );
+        let regression = Regression::new(
+            outcome.desc.clone(),
+            self.seed,
+            example.attempt,
+            drawn,
+            arguments_text(&example.arguments, &example.args),
+            exception_text(&example.failure),
+        );
+        match regressions::record(path, &regression) {
+            Ok(true) => {
+                let file = path.display().to_string();
+                reporter.recorded(&file);
+                self.recorded_in.insert(outcome.desc.clone(), file);
+            }
+            Ok(false) => {}
+            Err(error) => self.errors.push(error.message().to_string()),
+        }
+    }
+}
+
 /// The observer of a check: its allowances and its reporter.
 struct Checker<'a> {
     allowance: &'a mut dyn FnMut(&Prop) -> Allowance,
@@ -620,6 +765,10 @@ struct RunSink<'a> {
     /// The number of modules opened so far.
     opened: usize,
     modules: Vec<ModuleReport>,
+    /// The run's properties by description, to record their failures.
+    props: BTreeMap<&'a str, &'a Prop>,
+    /// The run's regressions, when it keeps them.
+    regressions: Option<Regressions>,
 }
 
 impl RunSink<'_> {
@@ -672,6 +821,12 @@ impl parallel::Sink for RunSink<'_> {
 
     fn outcome(&mut self, _: usize, outcome: Outcome) {
         self.reporter.outcome(&outcome);
+        // Recorded here, on the main thread, as each outcome is reported:
+        // a file is loaded and saved whole, so workers must not race.
+        if let Some(regressions) = &mut self.regressions {
+            let prop = self.props[outcome.desc.as_str()];
+            regressions.record(prop, &outcome, &mut self.reporter);
+        }
     }
 }
 
@@ -1050,6 +1205,19 @@ fn run_to(
         report_broken(out);
         return refuse((vec![error.to_string()], None), out);
     }
+    // Every module's file is read and checked against all its
+    // properties, selected or not, before any property runs.
+    let loaded = settings
+        .regressions
+        .as_deref()
+        .map(|directory| Regressions::load(seed, directory, &specs));
+    let regressions = match loaded.transpose() {
+        Ok(regressions) => regressions,
+        Err(error) => {
+            report_broken(out);
+            return refuse((vec![error.message().to_string()], None), out);
+        }
+    };
     let specs = match select_properties(specs, settings) {
         Ok(specs) => specs,
         Err(errors) => {
@@ -1057,28 +1225,13 @@ fn run_to(
             return refuse((errors, None), out);
         }
     };
-    // The modules run, broken ones included, in their declared order.
-    let report = |modules: Vec<ModuleReport>, plans| {
-        let mut modules = modules.into_iter().peekable();
-        let modules = built
-            .iter()
-            .filter_map(|(name, spec)| match spec {
-                Err(_) => Some(ModuleReport {
-                    name: (*name).to_string(),
-                    outcomes: Vec::new(),
-                    broken: true,
-                }),
-                Ok(_) => modules.next_if(|module| module.name == *name),
-            })
-            .collect();
-        Report {
-            seed,
-            time_budget: settings.time_budget,
-            plans,
-            verbose: settings.verbose,
-            modules,
-            started,
-        }
+    let report = |modules, plans, regressions| Report {
+        seed,
+        time_budget: settings.time_budget,
+        plans,
+        verbose: settings.verbose,
+        started,
+        ..assemble(&built, modules, regressions)
     };
     if settings.ignored {
         // A broken module fails the run whatever runs.
@@ -1086,7 +1239,12 @@ fn run_to(
         if output == Output::Rich {
             out.line("minigun: no property is ignored, so --ignored runs none");
         }
-        return finish(&report(Vec::new(), Vec::new()), output, painter, out);
+        return finish(
+            &report(Vec::new(), Vec::new(), None),
+            output,
+            painter,
+            out,
+        );
     }
     let props: Vec<Prop> = specs
         .iter()
@@ -1098,10 +1256,52 @@ fn run_to(
         out.line(&painter.header(seed, settings.time_budget, &plans));
     }
     report_broken(out);
-    let modules = evaluate_modules(
-        &modules, &specs, seed, settings, &plans, painter, out,
+    let (modules, regressions) = evaluate_modules(
+        &modules,
+        (&specs, &props),
+        seed,
+        settings,
+        &plans,
+        painter,
+        out,
+        regressions,
     );
-    finish(&report(modules, plans), output, painter, out)
+    finish(&report(modules, plans, regressions), output, painter, out)
+}
+
+/// The report of a run's `modules` and `regressions`, broken modules
+/// included in their declared order, as `built`; its other fields to be
+/// filled.
+fn assemble(
+    built: &[(&'static str, Result<Spec, String>)],
+    modules: Vec<ModuleReport>,
+    regressions: Option<Regressions>,
+) -> Report {
+    let mut modules = modules.into_iter().peekable();
+    let modules = built
+        .iter()
+        .filter_map(|(name, spec)| match spec {
+            Err(_) => Some(ModuleReport {
+                name: (*name).to_string(),
+                outcomes: Vec::new(),
+                broken: true,
+            }),
+            Ok(_) => modules.next_if(|module| module.name == *name),
+        })
+        .collect();
+    let (recorded, errors) = regressions
+        .map(|kept| (kept.recorded_in, kept.errors))
+        .unwrap_or_default();
+    Report {
+        seed: 0,
+        time_budget: Duration::ZERO,
+        plans: Vec::new(),
+        verbose: false,
+        modules,
+        started: Instant::now(),
+        recorded,
+        errors,
+    }
 }
 
 /// Print the end of a run's report; whether the run holds.
@@ -1111,6 +1311,14 @@ fn finish(
     painter: Painter,
     out: &mut Out,
 ) -> bool {
+    for error in &report.errors {
+        let line = format!("ERROR {error}");
+        if output == Output::Json {
+            eprintln!("{line}");
+        } else {
+            out.line(&line);
+        }
+    }
     match output {
         Output::Rich => {
             out.line(&painter.summary(report, report.started.elapsed()));
@@ -1136,13 +1344,14 @@ fn finish(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_modules(
     modules: &[Module],
-    specs: &[(&str, Spec)],
+    (specs, props): (&[(&str, Spec)], &[Prop]),
     seed: u64,
     settings: &Settings,
     plans: &[PropertyPlan],
     painter: Painter,
     out: &mut Out,
-) -> Vec<ModuleReport> {
+    regressions: Option<Regressions>,
+) -> (Vec<ModuleReport>, Option<Regressions>) {
     let jobs = settings.jobs.unwrap_or(1);
     let mut entries = Vec::new();
     let mut owners = Vec::new();
@@ -1153,11 +1362,17 @@ fn evaluate_modules(
             .expect("each specification was built by a module")
             .1;
         for (prop, negated) in specify::leaves(spec) {
+            let recorded = regressions
+                .as_ref()
+                .and_then(|kept| kept.recorded.get(prop.desc()))
+                .cloned()
+                .unwrap_or_default();
             entries.push(parallel::Entry {
                 module: index,
                 build,
                 desc: prop.desc().to_string(),
                 negated,
+                recorded,
             });
             owners.push((index, prop.desc().to_string()));
         }
@@ -1179,6 +1394,8 @@ fn evaluate_modules(
         entries: owners,
         opened: 0,
         modules: Vec::new(),
+        props: props.iter().map(|prop| (prop.desc(), prop)).collect(),
+        regressions,
     };
     parallel::evaluate(
         seed,
@@ -1192,7 +1409,7 @@ fn evaluate_modules(
         sink.enter(specs.len() - 1);
     }
     sink.close();
-    sink.modules
+    (sink.modules, sink.regressions)
 }
 
 /// Check a specification inside an ordinary `#[test]`, with a fresh seed.
@@ -1321,6 +1538,28 @@ mod tests {
 
     fn parsed(args: &[&str]) -> Result<Parsed, String> {
         parse(args.iter().map(ToString::to_string), 30.0)
+    }
+
+    #[test]
+    fn regressions_take_a_directory() {
+        for args in [
+            &["-r", "dir"][..],
+            &["--regressions", "dir"],
+            &["--regressions=dir"],
+        ] {
+            let Ok(Parsed::Run(settings)) = parsed(args) else {
+                panic!("{args:?} parse as a run");
+            };
+            assert_eq!(settings.regressions, Some("dir".into()));
+        }
+        assert_eq!(
+            parsed(&["-r"]),
+            Err("--regressions requires a value".to_string())
+        );
+        assert_eq!(
+            parsed(&["--regressions="]),
+            Err("--regressions expects a directory, got ''".to_string())
+        );
     }
 
     #[test]
@@ -1797,6 +2036,179 @@ mod tests {
         panic!("no spec")
     }
 
+    /// A fresh directory for a test's regressions files.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir()
+            .join("minigun-unit")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        path
+    }
+
+    #[test]
+    fn failures_are_recorded_then_replayed() {
+        use crate::regressions::load;
+        let dir = scratch("replayed");
+        let d = dir.to_str().unwrap();
+        let modules: [Module; 2] = [("a", holding), ("c", failing)];
+        let (holds, text) =
+            rich_run(&modules, &["--seed", "1", "-t", "1", "-r", d]);
+        assert!(!holds);
+        let file = dir.join("c.json");
+        let recorded = format!("  Recorded in {}", file.display());
+        assert!(
+            in_order(&text, &["Failure", &recorded, "1 FAILED"]),
+            "{text}"
+        );
+        let entries = load(&file).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!((entries[0].desc.as_str(), entries[0].seed), ("fails", 1));
+        assert_eq!(entries[0].drawn[0].0, "_0");
+        assert_eq!(entries[0].arguments, [("_0".into(), "50".into())]);
+        assert_eq!(entries[0].exception, None);
+        // A module without failures gets no file.
+        assert!(!dir.join("a.json").exists());
+        // Other seeds replay it first, with one job or several, and record
+        // nothing new.
+        for jobs in ["1", "2"] {
+            let (holds, text) = rich_run(
+                &modules,
+                &["--seed", "2", "-t", "1", "-r", d, "-j", jobs],
+            );
+            assert!(!holds);
+            let replays = format!(
+                "It replays a recorded failure: attempt {} of seed 1.",
+                entries[0].attempt + 1
+            );
+            assert!(
+                in_order(&text, &["(1 replayed, 0 attempts", &replays]),
+                "{text}"
+            );
+            assert!(!text.contains("Recorded in"), "{text}");
+            assert_eq!(load(&file).unwrap(), entries);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_is_reported() {
+        let dir = scratch("unwritable");
+        // A directory where the file is written first.
+        std::fs::create_dir_all(dir.join("c.json.tmp")).unwrap();
+        let d = dir.to_str().unwrap();
+        let modules: [Module; 1] = [("c", failing)];
+        let (holds, text) =
+            rich_run(&modules, &["--seed", "1", "-r", d, "-o", "quiet"]);
+        assert!(!holds);
+        let error = format!(
+            "ERROR Cannot write the regressions file {}: ",
+            dir.join("c.json").display()
+        );
+        assert!(
+            text.starts_with(&error) && text.contains("\nTests: FAIL\n"),
+            "{text}"
+        );
+        // Under JSON the error goes to stderr: stdout stays a document.
+        let (holds, text) =
+            rich_run(&modules, &["--seed", "1", "-r", d, "-o", "json"]);
+        assert!(!holds);
+        assert!(crate::json::parse(&text).is_ok(), "{text}");
+        assert!(text.contains("\"recorded\": null"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn negated_failing() -> Spec {
+        crate::neg(failing())
+    }
+
+    #[test]
+    fn a_negated_property_records_nothing() {
+        use crate::regressions::{Regression, load, record};
+        let dir = scratch("negated");
+        let file = dir.join("n.json");
+        // A stale entry fails the property, which finds the counterexample
+        // it expects: nothing new to record.
+        let stale = Regression::new(
+            "fails",
+            5,
+            0,
+            vec![("_0".into(), "not drawn".into())],
+            Vec::new(),
+            None,
+        );
+        assert_eq!(record(&file, &stale), Ok(true));
+        let d = dir.to_str().unwrap();
+        let modules: [Module; 1] = [("n", negated_failing)];
+        let (holds, text) =
+            rich_run(&modules, &["--seed", "1", "-t", "1", "-r", d]);
+        assert!(!holds);
+        assert!(!text.contains("Recorded in"), "{text}");
+        assert_eq!(load(&file).unwrap(), [stale]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stale_regression_fails_its_property() {
+        use crate::regressions::{Regression, record};
+        let dir = scratch("stale");
+        let modules: [Module; 1] = [("a", holding)];
+        let stale = Regression::new(
+            "holds",
+            5,
+            2,
+            vec![("_0".into(), "not drawn".into())],
+            vec![("_0".into(), "1".into())],
+            None,
+        );
+        assert_eq!(record(&dir.join("a.json"), &stale), Ok(true));
+        let d = dir.to_str().unwrap();
+        let (holds, text) =
+            rich_run(&modules, &["--seed", "1", "-t", "1", "-r", d]);
+        assert!(!holds);
+        // The panel wraps the error's lines at its width.
+        let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains(
+                "Property \"holds\" has recorded counter examples that no \
+                 longer draw the arguments they drew when recorded"
+            ),
+            "{text}"
+        );
+        assert!(flat.contains("attempt 3 of seed 5."), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regressions_of_undefined_properties_are_refused_before_running() {
+        use crate::regressions::{Regression, record};
+        let dir = scratch("undefined");
+        let modules: [Module; 2] = [("a", holding), ("c", failing)];
+        let gone = Regression::new("gone", 1, 0, Vec::new(), Vec::new(), None);
+        let file = dir.join("c.json");
+        assert_eq!(record(&file, &gone), Ok(true));
+        let d = dir.to_str().unwrap();
+        let error = format!(
+            "ERROR The regressions file {} records counterexamples of \
+             properties the specification does not define: \"gone\"; \
+             rename or remove their entries",
+            file.display()
+        );
+        // Selected or not, the properties of every module run are checked;
+        // a module not run is not.
+        for select in ["fails", "holds"] {
+            let (holds, text) = rich_run(
+                &modules,
+                &["--seed", "1", "-t", "1", "-r", d, "-k", select],
+            );
+            assert!(!holds);
+            assert_eq!(text, format!("{error}\nTests: FAIL\n"));
+        }
+        let (holds, _) =
+            rich_run(&modules, &["--seed", "1", "-t", "1", "-r", d, "-m", "a"]);
+        assert!(holds);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_rich_report_prints_its_pieces_in_order() {
         let modules: [Module; 3] =
@@ -1966,6 +2378,12 @@ mod tests {
             examples(&["-e", "1", "-t", "5", "-j", "2", "--verbose"]),
             Err("--examples runs no tests and takes no --time-budget, \
                  --jobs, --verbose"
+                .to_string())
+        );
+        assert_eq!(
+            examples(&["-e", "1", "--verbose", "-r", "dir"]),
+            Err("--examples runs no tests and takes no --regressions, \
+                 --verbose"
                 .to_string())
         );
         // A listing shows no examples: refused, not dropped.

@@ -93,6 +93,15 @@ trait Law {
     /// The arguments of one draw from `rng`, or `None` when the
     /// generator discards it.
     fn draw(&self, rng: &mut Rng) -> Option<Example>;
+
+    /// The text of what attempt `attempt` of a run seeded with `seed`
+    /// drew, by parameter name, or `None` when it was discarded.
+    fn drawn_at(
+        &self,
+        desc: &str,
+        seed: u64,
+        attempt: usize,
+    ) -> Option<Vec<(String, String)>>;
 }
 
 struct TypedLaw<A, F> {
@@ -118,15 +127,7 @@ where
         let mut replays = Vec::new();
         let mut stale = Vec::new();
         for entry in recorded {
-            // The attempts of a run draw in sequence from the property's
-            // source, and the law never draws from it: the attempts
-            // before the recorded one are drawn and dropped.
-            let mut source = property_rng(entry.seed, desc);
-            let mut drawn = None;
-            for _ in 0..=entry.attempt {
-                drawn = self.generator.sample(&mut source);
-            }
-            match drawn {
+            match self.redraw(desc, entry.seed, entry.attempt) {
                 Some(dissection)
                     if same_drawn(
                         &self.drawn_text(&dissection.head),
@@ -154,6 +155,16 @@ where
         (search, stale)
     }
 
+    fn drawn_at(
+        &self,
+        desc: &str,
+        seed: u64,
+        attempt: usize,
+    ) -> Option<Vec<(String, String)>> {
+        self.redraw(desc, seed, attempt)
+            .map(|dissection| self.drawn_text(&dissection.head))
+    }
+
     fn draw(&self, rng: &mut Rng) -> Option<Example> {
         let value = self.generator.sample(rng)?.head;
         Some(Example {
@@ -179,17 +190,42 @@ fn same_drawn(a: &[(String, String)], b: &[(String, String)]) -> bool {
         })
 }
 
+impl<A: Clone + Debug + 'static, F> TypedLaw<A, F> {
+    /// What attempt `attempt` of a run seeded with `seed` drew, or `None`
+    /// when it was discarded. The attempts of a run draw in sequence from
+    /// the property's source, and the law never draws from it: the
+    /// attempts before it are drawn and dropped.
+    fn redraw(
+        &self,
+        desc: &str,
+        seed: u64,
+        attempt: usize,
+    ) -> Option<crate::shrink::Dissection<A>> {
+        let mut source = property_rng(seed, desc);
+        let mut drawn = None;
+        for _ in 0..=attempt {
+            drawn = self.generator.sample(&mut source);
+        }
+        drawn
+    }
+}
+
 impl<A: Debug, F> TypedLaw<A, F> {
     /// The text of drawn arguments by parameter name, as a regressions
     /// file records them: `_0` for the one value of a property that does
-    /// not name its arguments.
+    /// not name its arguments, none for the unit value.
     fn drawn_text(&self, value: &A) -> Vec<(String, String)> {
         match &self.render {
             Some(render) => render(value)
                 .into_iter()
                 .map(|argument| (argument.name, argument.value))
                 .collect(),
-            None => vec![("_0".to_string(), format!("{value:?}"))],
+            // No arguments, as the reports and the recorded arguments
+            // show the unit value.
+            None => match format!("{value:?}") {
+                text if text == "()" => Vec::new(),
+                text => vec![("_0".to_string(), text)],
+            },
         }
     }
 }
@@ -214,6 +250,17 @@ impl Debug for Prop {
 }
 
 impl Prop {
+    /// The text of what attempt `attempt` of a run seeded with `seed`
+    /// drew, by parameter name, as a regressions file records it; `None`
+    /// when the attempt was discarded.
+    pub(crate) fn drawn_at(
+        &self,
+        seed: u64,
+        attempt: usize,
+    ) -> Option<Vec<(String, String)>> {
+        self.law.drawn_at(&self.desc, seed, attempt)
+    }
+
     /// The description; unique within a specification, and within a run.
     #[must_use]
     pub fn desc(&self) -> &str {
@@ -1021,6 +1068,38 @@ mod tests {
     };
     use crate::generate::{bools, int_range};
     use crate::search::{CounterExample, discard};
+
+    #[test]
+    fn drawn_at_is_what_a_replay_accepts() {
+        use super::{Recorded, evaluate_recorded};
+        use crate::generate::{constant, tuples};
+        let unnamed = prop("unnamed", int_range(0, 99), |x: i32| x < 50);
+        let unit = prop("unit", constant(()), |()| false);
+        let pairs = prop(
+            "pairs",
+            tuples((int_range(0, 9), int_range(0, 9))),
+            |(a, b): (i32, i32)| a + b < 9,
+        );
+        // Named arguments are the self-tests' (recorded_replays), since
+        // only #[prop] names them.
+        for prop in [&unnamed, &unit, &pairs] {
+            for attempt in 0..20 {
+                let drawn = prop.drawn_at(7, attempt).unwrap();
+                if prop.desc == "unit" {
+                    assert_eq!(drawn, []);
+                }
+                let outcome = evaluate_recorded(
+                    8,
+                    prop,
+                    false,
+                    &Allowance::new(10),
+                    None,
+                    &[Recorded::new(7, attempt, drawn)],
+                );
+                assert!(outcome.stale.is_empty(), "{} {attempt}", prop.desc);
+            }
+        }
+    }
 
     fn named(desc: &str) -> Prop {
         prop(desc, bools(), |_| true)

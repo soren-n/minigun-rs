@@ -416,6 +416,12 @@ impl Painter {
         )
     }
 
+    /// The line telling where a property's new counterexample was
+    /// recorded, as minigun-py's rich reporter prints it.
+    pub(crate) fn recorded(&self, file: &str) -> String {
+        self.paint(&format!("  Recorded in {file}"), sgr::DIM)
+    }
+
     /// The end of a property's progress line: its verdict, attempts
     /// (out of `limit` when it stopped short of its attempt limit),
     /// discards and duration; then its label distribution and, when it
@@ -429,7 +435,11 @@ impl Painter {
         seed: u64,
         verbose: bool,
     ) -> String {
-        let mut detail = outcome.attempts.to_string();
+        let mut detail = String::new();
+        if outcome.replayed > 0 {
+            let _ = write!(detail, "{} replayed, ", outcome.replayed);
+        }
+        let _ = write!(detail, "{}", outcome.attempts);
         if let Some(limit) = limit {
             let _ = write!(detail, "/{limit}");
         }
@@ -692,6 +702,10 @@ mod tests {
                 verbose,
             ));
             out.push('\n');
+            if let Some(file) = report.recorded.get(&outcome.desc) {
+                out.push_str(&painter.recorded(file));
+                out.push('\n');
+            }
         }
         out.push_str(&painter.module_end(module));
         out.push('\n');

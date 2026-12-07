@@ -18,7 +18,7 @@ from minigun.budget import PropertyPlan
 from minigun.cardinality import INFINITE, Cardinality, finite
 from minigun.reporter import JSONReporter, QuietReporter, RichReporter
 from minigun.search import CounterExample
-from minigun.specify import Outcome
+from minigun.specify import Outcome, Recorded
 
 out_dir = Path(sys.argv[1])
 
@@ -54,20 +54,26 @@ fails = outcome("fails 'x'", False, 0.5, attempts=5,
                 counter_example=CounterExample({"x": 3, "xs": [1, 2]}, 4,
                                                shrinks=2, path=path))
 errs = outcome("errs", False, 2.5e-7, attempts=10,
-               error='Property "errs" did not reach its coverage')
+               error='Property "errs" did not reach its coverage',
+               stale=(Recorded(5, 3, {"x": "1"}), Recorded(6, 0, {"x": "2"})))
 negated = outcome("negated", True, 1.0, negated=True, attempts=7, discards=1,
                   counter_example=CounterExample({"y": 0}, 6, minimal=False,
                                                  path=({"y": 0},)))
+replays = outcome("replays", False, 0.25, replayed=2,
+                  counter_example=CounterExample({"x": 3}, 8, seed=11,
+                                                 path=({"x": 3},)))
 
 
 def drive(reporter):
     reporter.start_run(["m"], plans)
     reporter.start_module("m")
-    for o in (holds, fails, errs, negated):
+    for o in (holds, fails, errs, negated, replays):
         reporter.start_property(o.desc)
         if o is fails:
             reporter.found_counter_example(o.desc, found)
         reporter.end_property(o)
+        if o is fails:
+            reporter.recorded(o.desc, "regressions/m.json")
     reporter.end_module()
     reporter.finish()
 
