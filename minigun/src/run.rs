@@ -7,12 +7,49 @@
 //! - `-t`, `--time-budget SECONDS`: the budget, overriding the one
 //!   declared in `main!`;
 //! - `-s`, `--seed SEED`: the run seed, a `u64`; drawn fresh and printed
-//!   when omitted.
+//!   when omitted;
+//! - `-m`, `--modules NAME`: run only the named modules; repeatable;
+//! - `-k`, `--select PATTERN`: run only the properties whose descriptions
+//!   contain one of the patterns; repeatable. With `--seed`, a selected
+//!   property draws the same values as in the full run;
+//! - `-l`, `--list-modules`: list the modules and exit.
 //!
-//! Any other argument is an error, a test-name filter included (libtest's
-//! flags and filters come in phase 4), so `cargo test -p <crate> <filter>`
-//! fails on a harness target: add `--lib` or `--test <name>` to run one
-//! libtest target. Counterexamples are announced on stderr as they are
+//! `-m` and `-k` take one value each time they are given, where
+//! minigun-py's take several: `-m lists maps` selects the module `lists`
+//! and makes `maps` a filter.
+//!
+//! A positional argument is a filter, as cargo passes it (`cargo test
+//! sort`): a `--select` pattern. Options end at `--`. An unknown module
+//! name, and a pattern or filter matching no property, are errors that
+//! fail the run, so `cargo test <filter>` fails on a harness target none
+//! of whose properties match it: add `--lib` or `--test <name>` to run
+//! one target. An empty pattern is refused.
+//!
+//! The libtest flags cargo and CI pass are accepted explicitly:
+//!
+//! - `--skip FILTER`, repeatable: leave out the properties whose
+//!   descriptions contain it (equal it, with `--exact`); one that matches
+//!   none skips nothing, as libtest's;
+//! - `--nocapture`, `--show-output` and `--include-ignored` change
+//!   nothing, and `--test-threads N` (a positive integer) neither;
+//! - `--color auto|always|never` is checked;
+//! - `--format pretty|terse` sets the format of `--list`, and `-q` or
+//!   `--quiet` is the terse format. `json` and `junit` are refused, so a
+//!   test window that asks for libtest's JSON (as some IDEs' do) gets an
+//!   error, not output it cannot read.
+//!
+//! `--list` lists the whole run as the one test `minigun`, so a shared
+//! budget holds under cargo-nextest, which runs it as `minigun
+//! --nocapture --exact`; with `--exact` a filter naming `minigun` selects
+//! the whole run (so a property described exactly `minigun` cannot be
+//! selected alone), and any other filter selects the property it names
+//! exactly. cargo-nextest does not pass on the selection flags: to select
+//! properties, use `cargo test`. No property is ignored: `--list
+//! --ignored` lists nothing, and `--ignored` runs nothing. `--list` and
+//! `--list-modules` refuse filters and selections, and any other flag
+//! is an error.
+//!
+//! Counterexamples are announced on stderr as they are
 //! found; failures, and the label distributions of properties that
 //! label their attempts, are printed on stdout when their property ends;
 //! the last line is the verdict, `Tests: PASS` or `Tests: FAIL`, and the
@@ -33,23 +70,53 @@ use crate::specify::{
 /// specification.
 pub type Module = (&'static str, fn() -> Spec);
 
+/// The name under which `--list` lists the whole run, as one test.
+const RUN_NAME: &str = "minigun";
+
 /// The settings a command line gives.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 struct Settings {
     time_budget: Duration,
     seed: Option<u64>,
+    /// `--modules`: the modules to run, all when empty.
+    modules: Vec<String>,
+    /// `--select` patterns and, unless `exact`, the positional filters.
+    select: Vec<String>,
+    /// With `--exact`, the positional filters: whole descriptions, or
+    /// [`RUN_NAME`].
+    exact: Vec<String>,
+    /// `--skip` filters: properties whose descriptions contain one, or
+    /// with `--exact` equal one, are not run.
+    skip: Vec<String>,
+    /// `--exact` was given.
+    exact_mode: bool,
+    /// `--ignored`: run only the ignored properties, of which there are
+    /// none.
+    ignored: bool,
 }
 
 /// The harness's usage, printed for `--help` and after an argument
 /// error.
 const USAGE: &str = "\
-Usage: <test binary> [-t SECONDS] [-s SEED]
+Usage: <test binary> [OPTIONS] [FILTER...]
+
+A FILTER selects the properties whose descriptions contain it, as
+--select does.
 
 Options:
   -t, --time-budget SECONDS  the run's time budget, shared equally by its
                              properties
   -s, --seed SEED            the run seed, a u64; drawn fresh when omitted
-  -h, --help                 print this help";
+  -m, --modules NAME         run only this module; repeatable
+  -k, --select PATTERN       run only the properties whose descriptions
+                             contain PATTERN; repeatable
+  -l, --list-modules         list the modules and exit
+  -h, --help                 print this help
+
+Accepted for libtest compatibility: --skip FILTER, --exact, --list,
+--format pretty|terse and -q/--quiet (the listing's format), --ignored,
+--include-ignored, --nocapture, --show-output, --test-threads N,
+--color auto|always|never. Options end at --.";
 
 /// What parsing a command line gave: settings to run with, a request
 /// for help, or an error.
@@ -57,6 +124,13 @@ Options:
 enum Parsed {
     Run(Settings),
     Help,
+    /// `--list`: list the run as one test, or with `ignored` nothing.
+    List {
+        ignored: bool,
+        terse: bool,
+    },
+    /// `--list-modules`.
+    ListModules,
 }
 
 /// Parse the harness's arguments, `default_budget` seconds unless
@@ -68,9 +142,17 @@ fn parse(
     let mut time_budget = default_budget;
     // As given, for messages: the flag's text, or the declared budget.
     let mut budget_text = default_budget.to_string();
-    let mut seed = None;
+    let mut settings = Settings::default();
+    let mut filters = Vec::new();
+    let (mut list, mut list_modules, mut terse, mut include_ignored) =
+        (false, false, false, false);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
+        // As libtest's, options end at `--`; what follows is filters.
+        if arg == "--" {
+            filters.extend(args.by_ref());
+            break;
+        }
         let (flag, attached) = match arg.split_once('=') {
             Some((flag, value)) if flag.starts_with("--") => {
                 (flag.to_string(), Some(value.to_string()))
@@ -84,7 +166,6 @@ fn parse(
                 .ok_or_else(|| format!("{name} requires a value"))
         };
         match flag.as_str() {
-            "-h" | "--help" => return Ok(Parsed::Help),
             "-t" | "--time-budget" => {
                 let text = value("--time-budget")?;
                 budget_text.clone_from(&text);
@@ -94,27 +175,129 @@ fn parse(
             }
             "-s" | "--seed" => {
                 let text = value("--seed")?;
-                seed = Some(text.parse().map_err(|_| {
+                settings.seed = Some(text.parse().map_err(|_| {
                     format!("--seed expects an unsigned 64-bit integer, got '{text}'")
                 })?);
             }
+            "-m" | "--modules" => settings.modules.push(value("--modules")?),
+            "-k" | "--select" => settings.select.push(value("--select")?),
+            "--skip" => settings.skip.push(value("--skip")?),
+            "--format" | "--color" | "--test-threads" => {
+                let text = value(&flag)?;
+                if let Some(format) = libtest_value(&flag, &text)? {
+                    terse = format;
+                }
+            }
+            // The flags without a value refuse one rather than drop it.
+            _ if attached.is_some() => {
+                return Err(format!("unrecognized argument '{arg}'"));
+            }
+            "-h" | "--help" => return Ok(Parsed::Help),
+            "-l" | "--list-modules" => list_modules = true,
+            "--list" => list = true,
+            "--exact" => settings.exact_mode = true,
+            "--ignored" => settings.ignored = true,
+            "--include-ignored" => include_ignored = true,
+            // As libtest's, an alias of the terse format.
+            "-q" | "--quiet" => terse = true,
+            "--nocapture" | "--show-output" => {}
+            _ if arg == "-" || !arg.starts_with('-') => filters.push(arg),
             _ => return Err(format!("unrecognized argument '{arg}'")),
         }
     }
-    if !(time_budget.is_finite() && time_budget > 0.0) {
-        return Err(format!(
-            "--time-budget must be a positive number of seconds, got {budget_text}"
-        ));
+    let listing = if list_modules {
+        Some("--list-modules")
+    } else {
+        list.then_some("--list")
+    };
+    check_combination(&settings, &filters, listing, include_ignored)?;
+    settings.time_budget = budget(time_budget, &budget_text)?;
+    if settings.exact_mode {
+        settings.exact = filters;
+    } else {
+        settings.select.extend(filters);
     }
-    let time_budget = Duration::try_from_secs_f64(time_budget)
-        .map_err(|_| format!("--time-budget is too long, got {budget_text}"))?;
+    Ok(if list_modules {
+        Parsed::ListModules
+    } else if list {
+        Parsed::List {
+            ignored: settings.ignored,
+            terse,
+        }
+    } else {
+        Parsed::Run(settings)
+    })
+}
+
+/// Refuse combinations of flags that contradict each other, or that
+/// would select every property silently. `listing` is the listing flag
+/// given, if any.
+fn check_combination(
+    settings: &Settings,
+    filters: &[String],
+    listing: Option<&str>,
+    include_ignored: bool,
+) -> Result<(), String> {
+    if settings.ignored && include_ignored {
+        return Err("--ignored and --include-ignored cannot be given together"
+            .to_string());
+    }
+    let patterns = settings.select.iter().chain(filters).chain(&settings.skip);
+    if patterns.into_iter().any(String::is_empty) {
+        return Err("an empty pattern or filter would select every property"
+            .to_string());
+    }
+    let selecting = !(filters.is_empty()
+        && settings.select.is_empty()
+        && settings.skip.is_empty()
+        && settings.modules.is_empty());
+    match listing {
+        Some(flag) if selecting => Err(format!(
+            "{flag} lists everything: it takes no filter, --modules, \
+             --select or --skip"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Check the value of a libtest flag that takes one: for `--format`,
+/// whether the listing is terse.
+fn libtest_value(flag: &str, text: &str) -> Result<Option<bool>, String> {
+    let expected = match flag {
+        "--format" => match text {
+            "pretty" => return Ok(Some(false)),
+            "terse" => return Ok(Some(true)),
+            _ => "pretty or terse",
+        },
+        "--color" if matches!(text, "auto" | "always" | "never") => {
+            return Ok(None);
+        }
+        "--color" => "auto, always or never",
+        _ if text.parse::<usize>().is_ok_and(|threads| threads > 0) => {
+            return Ok(None);
+        }
+        _ => "a positive integer",
+    };
+    Err(format!("{flag} expects {expected}, got '{text}'"))
+}
+
+/// The time budget of `seconds`, given as `text`.
+fn budget(seconds: f64, text: &str) -> Result<Duration, String> {
+    let positive = || {
+        format!(
+            "--time-budget must be a positive number of seconds, got {text}"
+        )
+    };
+    if !(seconds.is_finite() && seconds > 0.0) {
+        return Err(positive());
+    }
+    let budget = Duration::try_from_secs_f64(seconds)
+        .map_err(|_| format!("--time-budget is too long, got {text}"))?;
     // A budget below a nanosecond rounds to zero.
-    if time_budget.is_zero() {
-        return Err(format!(
-            "--time-budget must be a positive number of seconds, got {budget_text}"
-        ));
+    if budget.is_zero() {
+        return Err(positive());
     }
-    Ok(Parsed::Run(Settings { time_budget, seed }))
+    Ok(budget)
 }
 
 /// A fresh run seed, from the clock and the process id. It is printed
@@ -329,7 +512,7 @@ fn check_run_unique(specs: &[Spec]) -> Result<(), SpecificationError> {
 /// `default_budget` seconds unless `--time-budget` overrides it; the
 /// `main` of [`main!`](crate::main!).
 ///
-/// Every property of every module is evaluated, in order, with an equal
+/// Every selected property is evaluated, in order, with an equal
 /// share of the budget. A module whose specification panics is reported
 /// as broken and fails the run; so do duplicate descriptions, before any
 /// property runs. Argument errors exit with code 2.
@@ -339,13 +522,12 @@ pub fn main(modules: &[Module], default_budget: f64) -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Ok(Parsed::Run(settings)) => {
-            if run(modules, &settings) {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
+        Ok(Parsed::List { ignored, terse }) => {
+            print!("{}", list(ignored, terse));
+            ExitCode::SUCCESS
         }
+        Ok(Parsed::ListModules) => exit_code(list_modules(modules)),
+        Ok(Parsed::Run(settings)) => exit_code(run(modules, &settings)),
         Err(message) => {
             eprintln!("error: {message}\n\n{USAGE}");
             ExitCode::from(2)
@@ -353,36 +535,240 @@ pub fn main(modules: &[Module], default_budget: f64) -> ExitCode {
     }
 }
 
+/// The exit code of a run that held or not.
+fn exit_code(holds: bool) -> ExitCode {
+    if holds {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+/// `--list`: the whole run as the one test [`RUN_NAME`], as libtest lists
+/// tests; nothing with `--ignored`, since no property is ignored.
+fn list(ignored: bool, terse: bool) -> String {
+    let tests = usize::from(!ignored);
+    let mut text = String::new();
+    if tests == 1 {
+        let _ = writeln!(text, "{RUN_NAME}: test");
+    }
+    if !terse {
+        if tests == 1 {
+            text.push('\n');
+        }
+        let _ =
+            writeln!(text, "{}, 0 benchmarks", plural(tests, "test", "tests"));
+    }
+    text
+}
+
+/// `--list-modules`: the modules by name, and those whose `spec()`
+/// panics; whether none does.
+fn list_modules(modules: &[Module]) -> bool {
+    let mut built = build(modules);
+    built.sort_by_key(|(name, _)| *name);
+    if built.is_empty() {
+        println!("No test modules.");
+    }
+    if built.iter().any(|(_, spec)| spec.is_ok()) {
+        println!("Test modules:");
+        for (name, _) in built.iter().filter(|(_, spec)| spec.is_ok()) {
+            println!("  - {name}");
+        }
+    }
+    let broken: Vec<_> = built
+        .iter()
+        .filter_map(|(name, spec)| Some((name, spec.as_ref().err()?)))
+        .collect();
+    if !broken.is_empty() {
+        println!("Broken test modules:");
+        for (name, message) in &broken {
+            println!("  - {name}: its spec() panicked: {message}");
+        }
+    }
+    broken.is_empty()
+}
+
+/// Errors that stop a run before it starts, and a note after them.
+type Refusal = (Vec<String>, Option<String>);
+
+/// The modules `--modules` names, in the order named and each once, or
+/// all; errors naming the unknown names, noting the modules there are.
+fn select_modules(
+    modules: &[Module],
+    names: &[String],
+) -> Result<Vec<Module>, Refusal> {
+    if names.is_empty() {
+        return Ok(modules.to_vec());
+    }
+    let find = |name: &str| modules.iter().find(|(known, _)| *known == name);
+    let unknown: Vec<String> = names
+        .iter()
+        .filter(|name| find(name).is_none())
+        .map(|name| format!("Module '{name}' not found."))
+        .collect();
+    if !unknown.is_empty() {
+        let mut available: Vec<&str> =
+            modules.iter().map(|(name, _)| *name).collect();
+        available.sort_unstable();
+        return Err((
+            unknown,
+            Some(format!("Available modules: {}", available.join(", "))),
+        ));
+    }
+    let mut selected: Vec<Module> = Vec::new();
+    for name in names {
+        let module = *find(name).expect("every name is known");
+        if !selected.iter().any(|(known, _)| *known == module.0) {
+            selected.push(module);
+        }
+    }
+    Ok(selected)
+}
+
+/// The specifications pruned to the properties the settings' patterns
+/// and exact filters select, less those its `--skip` filters skip,
+/// without modules none of whose properties is kept. Without patterns
+/// and filters, or with the exact filter [`RUN_NAME`], every property is
+/// selected. An error names the patterns and filters that match no
+/// property; a `--skip` filter that matches none skips nothing, as
+/// libtest's.
+fn select_properties<'a>(
+    specs: Vec<(&'a str, Spec)>,
+    settings: &Settings,
+) -> Result<Vec<(&'a str, Spec)>, Vec<String>> {
+    let (patterns, exact) = (&settings.select, &settings.exact);
+    let whole = exact.iter().any(|filter| filter == RUN_NAME);
+    let names: Vec<&String> =
+        exact.iter().filter(|filter| *filter != RUN_NAME).collect();
+    let skipped = |prop: &Prop| {
+        settings.skip.iter().any(|skip| {
+            if settings.exact_mode {
+                prop.desc() == skip.as_str()
+            } else {
+                prop.desc().contains(skip.as_str())
+            }
+        })
+    };
+    let prune = |specs: Vec<(&'a str, Spec)>, keep: &dyn Fn(&Prop) -> bool| {
+        specs
+            .into_iter()
+            .filter_map(|(name, spec)| {
+                Some((name, specify::select(&spec, &|prop| keep(prop))?))
+            })
+            .collect()
+    };
+    if patterns.is_empty() && names.is_empty() {
+        return Ok(prune(specs, &|prop| !skipped(prop)));
+    }
+    let descs: Vec<&str> = specs
+        .iter()
+        .flat_map(|(_, spec)| specify::collect(spec))
+        .map(Prop::desc)
+        .collect();
+    let mut errors = Vec::new();
+    let quoted = |unmatched: Vec<&String>| {
+        unmatched
+            .iter()
+            .map(|text| format!("'{text}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let uncontained: Vec<&String> = patterns
+        .iter()
+        .filter(|pattern| !descs.iter().any(|desc| desc.contains(*pattern)))
+        .collect();
+    if !uncontained.is_empty() {
+        errors.push(format!(
+            "No property description contains {}",
+            quoted(uncontained)
+        ));
+    }
+    let unnamed: Vec<&String> = names
+        .iter()
+        .copied()
+        .filter(|name| !descs.contains(&name.as_str()))
+        .collect();
+    if !unnamed.is_empty() {
+        errors.push(format!("No property description is {}", quoted(unnamed)));
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let selected = |prop: &Prop| {
+        whole
+            || patterns
+                .iter()
+                .any(|pattern| prop.desc().contains(pattern.as_str()))
+            || names.iter().any(|name| prop.desc() == name.as_str())
+    };
+    Ok(prune(specs, &|prop| selected(prop) && !skipped(prop)))
+}
+
+/// Print errors that stop a run before it starts, a note, and the
+/// verdict.
+fn refuse((errors, note): Refusal) -> bool {
+    for error in errors {
+        println!("ERROR {error}");
+    }
+    if let Some(note) = note {
+        println!("{note}");
+    }
+    println!("Tests: FAIL");
+    false
+}
+
 /// Run `modules` with `settings`; whether every module holds.
 fn run(modules: &[Module], settings: &Settings) -> bool {
     let seed = settings.seed.unwrap_or_else(fresh_seed);
-    let built = build(modules);
+    let modules = match select_modules(modules, &settings.modules) {
+        Ok(modules) => modules,
+        Err(refusal) => return refuse(refusal),
+    };
+    let built = build(&modules);
+    let broken: Vec<(&str, &String)> = built
+        .iter()
+        .filter_map(|(name, spec)| Some((*name, spec.as_ref().err()?)))
+        .collect();
     let specs: Vec<(&str, Spec)> = built
         .iter()
         .filter_map(|(name, spec)| Some((*name, spec.as_ref().ok()?.clone())))
         .collect();
+    let report_broken = || {
+        for (name, message) in &broken {
+            println!("BROKEN [{name}] its spec() panicked: {message}");
+        }
+    };
     let all: Vec<Spec> = specs.iter().map(|(_, spec)| spec.clone()).collect();
-    let props: Vec<Prop> = all
+    if let Err(error) = check_run_unique(&all) {
+        report_broken();
+        return refuse((vec![error.to_string()], None));
+    }
+    let specs = match select_properties(specs, settings) {
+        Ok(specs) => specs,
+        Err(errors) => {
+            report_broken();
+            return refuse((errors, None));
+        }
+    };
+    if settings.ignored {
+        // A broken module fails the run whatever runs.
+        report_broken();
+        println!("minigun: no property is ignored, so --ignored runs none");
+        return verdict(broken.is_empty(), seed);
+    }
+    let props: Vec<Prop> = specs
         .iter()
-        .flat_map(|spec| specify::collect(spec).into_iter().cloned())
+        .flat_map(|(_, spec)| specify::collect(spec).into_iter().cloned())
         .collect();
     println!(
         "minigun: seed {seed}, time budget {:.1}s, {} in {}",
         settings.time_budget.as_secs_f64(),
         plural(props.len(), "property", "properties"),
-        plural(modules.len(), "module", "modules"),
+        plural(specs.len() + broken.len(), "module", "modules"),
     );
-    let mut broken = 0;
-    for (name, spec) in &built {
-        if let Err(message) = spec {
-            broken += 1;
-            println!("BROKEN [{name}] its spec() panicked: {message}");
-        }
-    }
-    if let Err(error) = check_run_unique(&all) {
-        println!("ERROR {error}");
-        return verdict(false, seed);
-    }
+    report_broken();
+    let broken = broken.len();
     let prop_refs: Vec<&Prop> = props.iter().collect();
     let mut budget =
         TimeBudget::new(settings.time_budget, &plan(&prop_refs), 1);
@@ -476,10 +862,12 @@ pub fn check_with_seed(spec: impl Into<Spec>, seed: u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Parsed, Settings, describe_outcome, format_distribution, parse,
+        Module, Parsed, Settings, describe_outcome, format_distribution, parse,
+        select_modules, select_properties,
     };
     use crate::search::{CounterExample, Coverage, Failure};
     use crate::specify::Outcome;
+    use crate::specify::{self, Spec};
     use std::collections::BTreeMap;
     use std::time::Duration;
 
@@ -492,6 +880,7 @@ mod tests {
         let expected = Parsed::Run(Settings {
             time_budget: Duration::from_secs(5),
             seed: Some(42),
+            ..Settings::default()
         });
         assert_eq!(
             parsed(&["--time-budget", "5", "--seed", "42"]),
@@ -500,21 +889,251 @@ mod tests {
         let expected = Parsed::Run(Settings {
             time_budget: Duration::from_millis(2500),
             seed: Some(7),
+            ..Settings::default()
         });
         assert_eq!(parsed(&["-t", "2.5", "-s", "7"]), Ok(expected));
         let expected = Parsed::Run(Settings {
             time_budget: Duration::from_secs(1),
             seed: None,
+            ..Settings::default()
         });
         assert_eq!(parsed(&["--time-budget=1"]), Ok(expected));
         assert_eq!(
             parsed(&[]),
             Ok(Parsed::Run(Settings {
                 time_budget: Duration::from_secs(30),
-                seed: None
+                ..Settings::default()
             }))
         );
         assert_eq!(parsed(&["--help"]), Ok(Parsed::Help));
+    }
+
+    #[test]
+    fn selection_flags_and_filters_are_parsed() {
+        let run = |args: &[&str]| match parsed(args) {
+            Ok(Parsed::Run(settings)) => settings,
+            other => panic!("expected a run, got {other:?}"),
+        };
+        let settings = run(&[
+            "-m",
+            "a",
+            "--modules=b",
+            "-k",
+            "x",
+            "sort",
+            "--select",
+            "y",
+        ]);
+        assert_eq!(settings.modules, ["a", "b"]);
+        assert_eq!(settings.select, ["x", "y", "sort"]);
+        assert_eq!(settings.exact, Vec::<String>::new());
+        let settings = run(&["minigun", "--nocapture", "--exact", "-k", "x"]);
+        assert_eq!(settings.select, ["x"]);
+        assert_eq!(settings.exact, ["minigun"]);
+        // The libtest flags that change nothing.
+        let settings = run(&[
+            "--nocapture",
+            "--show-output",
+            "--include-ignored",
+            "-q",
+            "--quiet",
+            "--test-threads",
+            "4",
+            "--color=never",
+            "--format",
+            "pretty",
+        ]);
+        assert_eq!(
+            settings,
+            Settings {
+                time_budget: Duration::from_secs(30),
+                ..Settings::default()
+            }
+        );
+        assert!(run(&["--ignored"]).ignored);
+        // Options end at --; a lone - is a filter.
+        let settings = run(&["-k", "a", "--", "-m", "--seed", "-"]);
+        assert_eq!(settings.select, ["a", "-m", "--seed", "-"]);
+        assert_eq!(run(&["-"]).select, ["-"]);
+        // -q is libtest's alias of the terse format.
+        assert_eq!(
+            parsed(&["--list", "-q"]),
+            Ok(Parsed::List {
+                ignored: false,
+                terse: true
+            })
+        );
+        assert_eq!(
+            parsed(&["--list", "--format", "terse"]),
+            Ok(Parsed::List {
+                ignored: false,
+                terse: true
+            })
+        );
+        assert_eq!(
+            parsed(&["--format=terse", "--ignored", "--list"]),
+            Ok(Parsed::List {
+                ignored: true,
+                terse: true
+            })
+        );
+        assert_eq!(
+            parsed(&["--list"]),
+            Ok(Parsed::List {
+                ignored: false,
+                terse: false
+            })
+        );
+        assert_eq!(parsed(&["-l", "--list"]), Ok(Parsed::ListModules));
+        assert_eq!(parsed(&["--list-modules"]), Ok(Parsed::ListModules));
+    }
+
+    fn spec_a() -> Spec {
+        crate::conj![
+            crate::prop("sorts a list", crate::generate::bools(), |_| true),
+            crate::neg(crate::prop(
+                "reverses",
+                crate::generate::bools(),
+                |_| false
+            )),
+        ]
+    }
+
+    fn spec_b() -> Spec {
+        crate::prop("sorts a map", crate::generate::bools(), |_| true).into()
+    }
+
+    const MODULES: [Module; 2] = [("a", spec_a), ("b", spec_b)];
+
+    #[test]
+    fn modules_are_selected_by_name() {
+        let names = |selected: Vec<Module>| -> Vec<&str> {
+            selected.into_iter().map(|(name, _)| name).collect()
+        };
+        assert_eq!(names(select_modules(&MODULES, &[]).unwrap()), ["a", "b"]);
+        let given = ["b".to_string(), "a".to_string(), "b".to_string()];
+        assert_eq!(
+            names(select_modules(&MODULES, &given).unwrap()),
+            ["b", "a"]
+        );
+        let given = ["c".to_string(), "a".to_string(), "d".to_string()];
+        assert_eq!(
+            select_modules(&MODULES, &given).err().unwrap(),
+            (
+                vec![
+                    "Module 'c' not found.".to_string(),
+                    "Module 'd' not found.".to_string()
+                ],
+                Some("Available modules: a, b".to_string())
+            )
+        );
+    }
+
+    /// The selection the arguments make from modules a and b, each module
+    /// as `name: desc, desc`.
+    fn selected(args: &[&str]) -> Result<Vec<String>, Vec<String>> {
+        let Ok(Parsed::Run(settings)) = parsed(args) else {
+            panic!("expected a run from {args:?}");
+        };
+        let modules = select_modules(&MODULES, &settings.modules)
+            .map_err(|(errors, _)| errors)?;
+        let specs =
+            modules.iter().map(|&(name, spec)| (name, spec())).collect();
+        select_properties(specs, &settings).map(|specs| {
+            specs
+                .iter()
+                .map(|(name, spec)| {
+                    let descs: Vec<String> = specify::leaves(spec)
+                        .iter()
+                        .map(|(prop, negated)| {
+                            let neg = if *negated { "not " } else { "" };
+                            format!("{neg}{}", prop.desc())
+                        })
+                        .collect();
+                    format!("{name}: {}", descs.join(", "))
+                })
+                .collect()
+        })
+    }
+
+    #[test]
+    fn properties_are_selected_by_pattern_and_exact_filter() {
+        let everything = ["a: sorts a list, not reverses", "b: sorts a map"];
+        assert_eq!(selected(&[]).unwrap(), everything);
+        assert_eq!(selected(&["--exact", "minigun"]).unwrap(), everything);
+        assert_eq!(
+            selected(&["sorts"]).unwrap(),
+            ["a: sorts a list", "b: sorts a map"]
+        );
+        // A negation is kept around the property it selects.
+        assert_eq!(selected(&["-k", "rev"]).unwrap(), ["a: not reverses"]);
+        assert_eq!(
+            selected(&["--exact", "-k", "map", "reverses"]).unwrap(),
+            ["a: not reverses", "b: sorts a map"]
+        );
+        // With the whole run named, -k adds nothing.
+        assert_eq!(
+            selected(&["--exact", "minigun", "-k", "map"]).unwrap(),
+            everything
+        );
+        assert_eq!(
+            selected(&["sort", "x", "y"]).unwrap_err(),
+            ["No property description contains 'x', 'y'"]
+        );
+        assert_eq!(
+            selected(&["--exact", "sorts", "minigun"]).unwrap_err(),
+            ["No property description is 'sorts'"]
+        );
+        assert_eq!(
+            selected(&["-k", "x", "--exact", "sorts"]).unwrap_err(),
+            [
+                "No property description contains 'x'",
+                "No property description is 'sorts'"
+            ]
+        );
+        // Patterns match only the modules selected.
+        assert_eq!(
+            selected(&["-m", "b", "-k", "list"]).unwrap_err(),
+            ["No property description contains 'list'"]
+        );
+        assert_eq!(
+            selected(&["-m", "b", "-m", "a", "-k", "sorts"]).unwrap(),
+            ["b: sorts a map", "a: sorts a list"]
+        );
+    }
+
+    #[test]
+    fn skipped_properties_are_left_out() {
+        assert_eq!(
+            selected(&["--skip", "sorts"]).unwrap(),
+            ["a: not reverses"]
+        );
+        assert_eq!(
+            selected(&["--skip", "map", "sorts"]).unwrap(),
+            ["a: sorts a list"]
+        );
+        // Under --exact a skip names a whole description.
+        assert_eq!(
+            selected(&["--exact", "--skip", "sorts"]).unwrap(),
+            ["a: sorts a list, not reverses", "b: sorts a map"]
+        );
+        assert_eq!(
+            selected(&["--exact", "--skip", "sorts a map"]).unwrap(),
+            ["a: sorts a list, not reverses"]
+        );
+        // Skipping nothing is not an error.
+        assert_eq!(selected(&["--skip", "x"]).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_run_lists_as_one_test() {
+        assert_eq!(super::list(false, true), "minigun: test\n");
+        assert_eq!(super::list(true, true), "");
+        assert_eq!(
+            super::list(false, false),
+            "minigun: test\n\n1 test, 0 benchmarks\n"
+        );
+        assert_eq!(super::list(true, false), "0 tests, 0 benchmarks\n");
     }
 
     #[test]
@@ -542,8 +1161,54 @@ mod tests {
                 &["-t", "1e-10"][..],
                 "--time-budget must be a positive number of seconds, got 1e-10",
             ),
-            (&["sort"][..], "unrecognized argument 'sort'"),
-            (&["--nocapture"][..], "unrecognized argument '--nocapture'"),
+            (&["--sort"][..], "unrecognized argument '--sort'"),
+            (
+                &["--nocapture=yes"][..],
+                "unrecognized argument '--nocapture=yes'",
+            ),
+            (
+                &["--format", "json"][..],
+                "--format expects pretty or terse, got 'json'",
+            ),
+            (
+                &["--color", "red"][..],
+                "--color expects auto, always or never, got 'red'",
+            ),
+            (
+                &["--test-threads", "0"][..],
+                "--test-threads expects a positive integer, got '0'",
+            ),
+            (&["-m"][..], "--modules requires a value"),
+            (
+                &["--ignored=false"][..],
+                "unrecognized argument '--ignored=false'",
+            ),
+            (&["--list=no"][..], "unrecognized argument '--list=no'"),
+            (&["--exact=x"][..], "unrecognized argument '--exact=x'"),
+            (&["--help=1"][..], "unrecognized argument '--help=1'"),
+            (
+                &["--ignored", "--include-ignored"][..],
+                "--ignored and --include-ignored cannot be given together",
+            ),
+            (
+                &["--select="][..],
+                "an empty pattern or filter would select every property",
+            ),
+            (
+                &["--", ""][..],
+                "an empty pattern or filter would select every property",
+            ),
+            (
+                &["--list", "sort"][..],
+                "--list lists everything: it takes no filter, --modules, \
+                 --select or --skip",
+            ),
+            (
+                &["-l", "-m", "a"][..],
+                "--list-modules lists everything: it takes no filter, \
+                 --modules, --select or --skip",
+            ),
+            (&["-k"][..], "--select requires a value"),
         ] {
             assert_eq!(parsed(args), Err(message.to_string()), "{args:?}");
         }

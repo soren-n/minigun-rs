@@ -78,7 +78,10 @@ minigun::main!(time_budget = 10, modules = [arithmetic]);
 
 `cargo test --test props` runs every property within the time budget,
 prints the seed, and shrinks each counterexample it finds;
-`-- --seed N` repeats a run and `-- --time-budget S` changes the budget.
+`-- --seed N` repeats a run and `-- --time-budget S` changes the budget;
+`-- -m arithmetic` runs one module and `-- -k commutes` (or `cargo test
+--test props commutes`) the properties whose descriptions contain
+`commutes`, drawing what they draw in the whole run.
 A property left out of its module's `conj![...]` is reported as unused
 code. The `prop()` function builds the same property from a generator and
 a closure, for properties built from data. Inside an ordinary `#[test]`,

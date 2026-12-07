@@ -51,7 +51,9 @@
 //! ```
 //!
 //! `cargo test --test props -- --time-budget 60 --seed 42` overrides the
-//! budget and fixes the seed.
+//! budget and fixes the seed; `cargo test --test props sort` runs only
+//! the properties whose descriptions contain `sort`. The [`run`] module
+//! lists every flag.
 
 // A failing law is caught by unwinding; under panic = "abort" it would
 // end the process instead of being reported and shrunk.

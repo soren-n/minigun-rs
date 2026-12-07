@@ -40,11 +40,13 @@ From phase 1, minigun tests itself through its own harness:
 ```bash
 cargo test -p minigun --test self -- --time-budget 30
 cargo test -p minigun --test self -- --time-budget 30 --seed 42
+cargo test -p minigun --test self -- -m search -k label --seed 42
 ```
 
-The `self` target accepts no test-name filter until phase 4 brings the
-libtest flags, so `cargo test -p minigun <filter>` fails on it: add
-`--lib` to filter the unit tests.
+The `self` target takes a test-name filter as a `--select` pattern, and
+a pattern matching no property fails the run, so `cargo test -p minigun
+<filter>` fails on it unless a property's description contains the
+filter: add `--lib` to filter only the unit tests.
 
 The macros' compile errors are trybuild cases in `minigun/tests/ui/`,
 each with the compiler's expected output beside it (`cargo test

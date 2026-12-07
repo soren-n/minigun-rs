@@ -430,6 +430,19 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   property, in minigun-py's distribution format. The JSON report must
   write `coverage` as an object in first-made order, as minigun-py's
   dict, and `labels` as an object.
+- Decided in phase 4: `-m` and `-k` take one value per occurrence and
+  repeat (minigun-py's `nargs="+"` would make `-m a sort` ambiguous next
+  to cargo's positional filter). A positional filter is a `--select`
+  pattern; with `--exact` it selects the property it names exactly, or
+  the whole run when it is `minigun`, the one test `--list` lists.
+  `--format` takes `pretty` or `terse`: `json` and `junit` are refused
+  rather than ignored, since the output would not be theirs. `--skip`
+  is libtest's exclusion, and one matching nothing is not an error
+  (`cargo test --workspace -- --skip slow` must not fail minigun
+  targets). Flags without a value refuse `=value`; `--list` and
+  `--list-modules` refuse filters and selections. Errors that
+  stop a run (unknown modules, unmatched patterns, duplicate
+  descriptions) print `ERROR` lines and `Tests: FAIL` without a header.
 
 ### Phase 5: docs, CI and 0.1.0
 

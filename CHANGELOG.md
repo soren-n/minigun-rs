@@ -10,6 +10,25 @@
   Wilson score interval at `specify::COVERAGE_Z` (6) lies below it. The
   runner and `check` print each labelled property's distribution
   (`run::format_distribution`), most frequent label first.
+- The harness's selection flags, named as minigun-py's:
+  `-m`/`--modules NAME` and `-k`/`--select PATTERN`, each taking one
+  value and repeatable (minigun-py's take several), and
+  `-l`/`--list-modules`. A positional filter, as `cargo test <filter>`
+  passes it, is a `--select` pattern; options end at `--`. An unknown
+  module, or a pattern matching no property, fails the run before it
+  starts; an empty pattern is refused.
+- The libtest flags cargo, CI and cargo-nextest pass are accepted:
+  `--skip FILTER` leaves properties out; `--list` lists the whole run as
+  the one test `minigun` (with `--format terse` or `-q`, and nothing
+  with `--ignored`), so cargo-nextest runs it as one unit within its
+  budget; `--exact` with that name selects the whole run.
+  `--nocapture`, `--show-output`, `--include-ignored`,
+  `--test-threads N` and `--color` change nothing. `--format json` and
+  `junit` are refused, so IntelliJ's test window gets an error.
+  `--ignored` runs nothing, but still fails on a broken module.
+- A duplicate description now fails the run before its header is
+  printed, like the other errors that stop a run; broken modules are
+  reported before such errors.
 
 ## 0.0.2 (2026-12-07)
 
