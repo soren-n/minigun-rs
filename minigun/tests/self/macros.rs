@@ -91,11 +91,7 @@ fn only(spec: &Spec) -> &Prop {
 /// apart from its duration.
 fn alike(seed: u64, written: &Spec, by_hand: &Prop) -> bool {
     let written = only(written);
-    let allowance = Allowance {
-        max_attempts: 100,
-        deadline: None,
-        shrink_deadline: None,
-    };
+    let allowance = Allowance::new(100);
     let a = evaluate_property(seed, written, false, &allowance, None);
     let b = evaluate_property(seed, by_hand, false, &allowance, None);
     // Panic locations differ between the two laws' source lines.
@@ -186,11 +182,7 @@ fn found(
     seed: u64,
     spec: &Spec,
 ) -> (Option<CounterExample>, Vec<CounterExample>) {
-    let allowance = Allowance {
-        max_attempts: 1000,
-        deadline: None,
-        shrink_deadline: None,
-    };
+    let allowance = Allowance::new(1000);
     let mut announced = Vec::new();
     let mut on_found =
         |example: &CounterExample| announced.push(example.clone());

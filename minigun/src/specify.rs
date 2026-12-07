@@ -280,6 +280,9 @@ pub fn collect(spec: &Spec) -> Vec<&Prop> {
 
 /// The properties of a specification in evaluation order, each with
 /// whether it is evaluated under negation.
+///
+/// One of the runner's internals, public for tools built on minigun:
+/// it may change in any 0.x release.
 #[must_use]
 pub fn leaves(spec: &Spec) -> Vec<(&Prop, bool)> {
     fn visit<'a>(
@@ -307,6 +310,9 @@ pub fn leaves(spec: &Spec) -> Vec<(&Prop, bool)> {
 ///
 /// Under negation a conjunction holds when any of its terms holds (De
 /// Morgan), every term's outcome having already applied the negation.
+///
+/// One of the runner's internals, public for tools built on minigun:
+/// it may change in any 0.x release.
 pub fn combine(spec: &Spec, holds: &impl Fn(&str) -> bool) -> bool {
     fn visit(
         spec: &Spec,
@@ -339,6 +345,9 @@ pub fn combine(spec: &Spec, holds: &impl Fn(&str) -> bool) -> bool {
 /// each is evaluated under the same negation as in the whole
 /// specification; a conjunction holds or fails over its kept terms only.
 /// `None` when no property is kept.
+///
+/// One of the runner's internals, public for tools built on minigun:
+/// it may change in any 0.x release.
 #[must_use]
 pub fn select(spec: &Spec, keep: &impl Fn(&Prop) -> bool) -> Option<Spec> {
     match spec {
@@ -372,6 +381,9 @@ impl std::error::Error for SpecificationError {}
 /// # Errors
 ///
 /// A [`SpecificationError`] naming the first duplicate description.
+///
+/// One of the runner's internals, public for tools built on minigun:
+/// it may change in any 0.x release.
 pub fn check_unique(spec: &Spec) -> Result<(), SpecificationError> {
     let mut seen = BTreeSet::new();
     for prop in collect(spec) {
@@ -390,8 +402,12 @@ pub fn check_unique(spec: &Spec) -> Result<(), SpecificationError> {
 /// not being tested.
 pub const MAX_DISCARD_RATIO: f64 = 0.9;
 
-/// What a property may spend.
+/// What a property may spend: build it with [`Allowance::new`].
+///
+/// Fields may be added in any 0.x release, so it cannot be built field
+/// by field outside minigun.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Allowance {
     /// The most attempts to make.
     pub max_attempts: usize,
@@ -406,8 +422,11 @@ pub struct Allowance {
 
 /// The outcome of evaluating one property.
 ///
-/// Plain data, so it can cross threads and be serialized.
+/// Plain data, so it can cross threads and be serialized. Fields may be
+/// added in any 0.x release, so outside minigun it cannot be built field
+/// by field: start from [`Outcome::new`] and set the fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Outcome {
     /// The property's description.
     pub desc: String,
@@ -436,7 +455,56 @@ pub struct Outcome {
     pub coverage: Vec<Coverage>,
 }
 
+impl Allowance {
+    /// At most `max_attempts` attempts, with no deadlines.
+    #[must_use]
+    pub fn new(max_attempts: usize) -> Allowance {
+        Allowance {
+            max_attempts,
+            deadline: None,
+            shrink_deadline: None,
+        }
+    }
+
+    /// This allowance with `deadline` as its deadline.
+    #[must_use]
+    pub fn with_deadline(self, deadline: Instant) -> Allowance {
+        Allowance {
+            deadline: Some(deadline),
+            ..self
+        }
+    }
+
+    /// This allowance with `shrink_deadline` as its shrink deadline.
+    #[must_use]
+    pub fn with_shrink_deadline(self, shrink_deadline: Instant) -> Allowance {
+        Allowance {
+            shrink_deadline: Some(shrink_deadline),
+            ..self
+        }
+    }
+}
+
 impl Outcome {
+    /// The outcome of the property `desc`, holding or not: not negated,
+    /// with no attempts, time, counterexample, error, labels or
+    /// requirements: for a tool or a test that fills in the rest.
+    #[must_use]
+    pub fn new(desc: impl Into<String>, holds: bool) -> Outcome {
+        Outcome {
+            desc: desc.into(),
+            negated: false,
+            holds,
+            duration: Duration::ZERO,
+            attempts: 0,
+            discards: 0,
+            counter_example: None,
+            error: None,
+            labels: BTreeMap::new(),
+            coverage: Vec::new(),
+        }
+    }
+
     /// Attempts on which the law was evaluated.
     #[must_use]
     pub fn evaluations(&self) -> usize {
@@ -447,6 +515,7 @@ impl Outcome {
 /// The arguments of one attempt of a property, as text: what
 /// [`first_arguments`] shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Example {
     /// The arguments as one value, rendered with `Debug` on one line.
     pub args: String,
@@ -505,7 +574,10 @@ pub fn first_arguments(
 }
 
 /// The random source of the property described by `desc` in a run seeded
-/// with `seed`.
+/// with `seed`: [`Rng::for_property`], which is stable.
+///
+/// One of the runner's internals, public for tools built on minigun:
+/// it may change in any 0.x release.
 #[must_use]
 pub fn property_rng(seed: u64, desc: &str) -> Rng {
     Rng::for_property(seed, desc)
@@ -549,6 +621,9 @@ pub fn coverage_upper_bound(hits: usize, evaluations: usize) -> f64 {
 /// # Panics
 ///
 /// When a covered label's count in `labels` exceeds `evaluations`.
+///
+/// One of the runner's internals, public for tools built on minigun:
+/// it may change in any 0.x release.
 #[must_use]
 pub fn coverage_shortfalls<'a>(
     labels: &BTreeMap<String, usize>,
@@ -670,6 +745,9 @@ fn judge(desc: &str, search: &Search, negated: bool) -> (bool, Option<String>) {
 /// `on_found` is called when a counterexample is found that makes the
 /// property fail, before it is shrunk; never under negation, where a
 /// counterexample is what the property expects.
+///
+/// One of the runner's internals, public for tools built on minigun:
+/// it may change in any 0.x release.
 #[must_use]
 pub fn evaluate_property(
     seed: u64,

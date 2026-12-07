@@ -15,11 +15,13 @@ fn plans(declared: &[bool]) -> Vec<PropertyPlan> {
     declared
         .iter()
         .enumerate()
-        .map(|(index, &declared)| PropertyPlan {
-            desc: format!("p{index}"),
-            cardinality: Cardinality::INFINITE,
-            attempt_limit: 100,
-            declared,
+        .map(|(index, &declared)| {
+            PropertyPlan::new(
+                format!("p{index}"),
+                Cardinality::INFINITE,
+                100,
+                declared,
+            )
         })
         .collect()
 }

@@ -106,6 +106,9 @@ pub fn baseline_attempts(cardinality: Cardinality) -> usize {
 /// The time share of a property about to start: an equal part of the
 /// `remaining` time among `properties` not yet started, this one
 /// included. Zero when no time or no property remains.
+///
+/// One of the runner's internals, public for tools built on minigun:
+/// it may change in any 0.x release.
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
 pub fn share(remaining: Duration, properties: usize) -> Duration {
@@ -116,7 +119,14 @@ pub fn share(remaining: Duration, properties: usize) -> Duration {
 }
 
 /// What is known about a property before the run.
+///
+/// Fields may be added in any 0.x release: outside minigun, build one
+/// with [`PropertyPlan::new`].
+///
+/// One of the runner's internals, public for tools built on minigun:
+/// it may change in any 0.x release.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct PropertyPlan {
     /// The property's description.
     pub desc: String,
@@ -129,8 +139,31 @@ pub struct PropertyPlan {
     pub declared: bool,
 }
 
+impl PropertyPlan {
+    /// The plan of the property `desc`, of a domain of `cardinality`,
+    /// making at most `attempt_limit` attempts, or exactly that many when
+    /// `declared`.
+    #[must_use]
+    pub fn new(
+        desc: impl Into<String>,
+        cardinality: Cardinality,
+        attempt_limit: usize,
+        declared: bool,
+    ) -> PropertyPlan {
+        PropertyPlan {
+            desc: desc.into(),
+            cardinality,
+            attempt_limit,
+            declared,
+        }
+    }
+}
+
 /// The plan for a list of properties: each one's attempt limit is the
 /// number of attempts it declares, or else the limit of its domain.
+///
+/// One of the runner's internals, public for tools built on minigun:
+/// it may change in any 0.x release.
 #[must_use]
 pub fn plan(props: &[&Prop]) -> Vec<PropertyPlan> {
     props
@@ -153,6 +186,9 @@ pub fn plan(props: &[&Prop]) -> Vec<PropertyPlan> {
 /// others still hold. A property reports that it ended with
 /// [`finished`](TimeBudget::finished), which returns what it held to the
 /// others.
+///
+/// One of the runner's internals, public for tools built on minigun:
+/// it may change in any 0.x release.
 #[derive(Debug)]
 pub struct TimeBudget {
     total: Duration,

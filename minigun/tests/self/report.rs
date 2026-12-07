@@ -20,28 +20,19 @@ fn labelled(
     labels: BTreeMap<String, usize>,
     covered: BTreeSet<String>,
 ) -> Outcome {
-    Outcome {
-        desc: "labelled".to_string(),
-        negated: false,
-        holds: true,
-        duration: Duration::from_millis(10),
-        attempts: evaluations,
-        discards: 0,
-        counter_example: None,
-        error: None,
-        labels: labels
-            .into_iter()
-            .map(|(name, count)| (name, count % (evaluations + 1)))
-            .filter(|&(_, count)| count > 0)
-            .collect(),
-        coverage: covered
-            .into_iter()
-            .map(|name| Coverage {
-                name,
-                fraction: 0.25,
-            })
-            .collect(),
-    }
+    let mut outcome = Outcome::new("labelled", true);
+    outcome.duration = Duration::from_millis(10);
+    outcome.attempts = evaluations;
+    outcome.labels = labels
+        .into_iter()
+        .map(|(name, count)| (name, count % (evaluations + 1)))
+        .filter(|&(_, count)| count > 0)
+        .collect();
+    outcome.coverage = covered
+        .into_iter()
+        .map(|name| Coverage::new(name, 0.25))
+        .collect();
+    outcome
 }
 
 #[prop(
@@ -162,11 +153,7 @@ fn large_and_long_unnamed() -> Prop {
 
 /// The counterexample `prop` finds from `seed`.
 fn shrunk(seed: u64, prop: &Prop) -> Option<CounterExample> {
-    let allowance = Allowance {
-        max_attempts: 1000,
-        deadline: None,
-        shrink_deadline: None,
-    };
+    let allowance = Allowance::new(1000);
     evaluate_property(seed, prop, false, &allowance, None).counter_example
 }
 

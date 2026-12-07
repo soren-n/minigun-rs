@@ -65,6 +65,7 @@ use crate::shrink::Dissection;
 
 /// How a law failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Failure {
     /// The law returned `false`.
     False,
@@ -161,6 +162,7 @@ pub fn discard() -> ! {
 /// compare as equal values: `Eq` holds for those, not for one built by
 /// hand with a NaN fraction.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Coverage {
     /// The label.
     pub name: String,
@@ -169,6 +171,19 @@ pub struct Coverage {
 }
 
 impl Eq for Coverage {}
+
+impl Coverage {
+    /// The requirement that `fraction` of the tested attempts give the
+    /// label `name`, as plain data for a tool or a test: unlike
+    /// [`cover`], it does not check the fraction.
+    #[must_use]
+    pub fn new(name: impl Into<String>, fraction: f64) -> Coverage {
+        Coverage {
+            name: name.into(),
+            fraction,
+        }
+    }
+}
 
 /// The labels and requirements of a search's attempts.
 #[derive(Default)]
@@ -486,6 +501,7 @@ fn evaluate<A, V: Verdict>(law: &impl Fn(A) -> V, args: A) -> Evaluation {
 ///
 /// Plain data, so it can cross threads and be serialized.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CounterExample {
     /// The counterexample's arguments, rendered with `Debug`.
     pub args: String,
@@ -513,6 +529,7 @@ pub struct CounterExample {
 
 /// An argument of a counterexample, by its parameter's name.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Argument {
     /// The parameter's name.
     pub name: String,
@@ -546,6 +563,7 @@ pub(crate) type Render<A> = dyn Fn(&A) -> Vec<Argument>;
 
 /// The outcome of a counterexample search.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Search {
     /// Attempts performed, discarded ones included.
     pub attempts: usize,
@@ -590,6 +608,9 @@ impl Search {
 /// or `filter`, or `Clone` of a drawn value): such a panic is not a
 /// failure of the law, and it propagates, with any recorder of an outer
 /// search restored.
+///
+/// One of the runner's internals, public for tools built on minigun:
+/// it may change in any 0.x release.
 pub fn find_counter_example<A, V>(
     rng: &mut Rng,
     law: impl Fn(A) -> V,

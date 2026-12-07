@@ -84,11 +84,7 @@ struct Attempts(usize);
 
 impl Observer for Attempts {
     fn allowance(&mut self, prop: &Prop) -> Allowance {
-        Allowance {
-            max_attempts: prop.declared_attempts().unwrap_or(self.0),
-            deadline: None,
-            shrink_deadline: None,
-        }
+        Allowance::new(prop.declared_attempts().unwrap_or(self.0))
     }
 }
 
@@ -130,11 +126,7 @@ fn outcome_of(spec: &Spec, seed: u64) -> minigun::Outcome {
     struct Keep(Option<minigun::Outcome>);
     impl Observer for Keep {
         fn allowance(&mut self, _prop: &Prop) -> Allowance {
-            Allowance {
-                max_attempts: 1000,
-                deadline: None,
-                shrink_deadline: None,
-            }
+            Allowance::new(1000)
         }
         fn on_outcome(&mut self, outcome: &minigun::Outcome) {
             self.0 = Some(outcome.clone());

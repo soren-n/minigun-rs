@@ -27,11 +27,7 @@ struct Record {
 
 impl Observer for Record {
     fn allowance(&mut self, _prop: &Prop) -> Allowance {
-        Allowance {
-            max_attempts: 50,
-            deadline: None,
-            shrink_deadline: None,
-        }
+        Allowance::new(50)
     }
 
     fn on_start(&mut self, prop: &Prop) {
@@ -289,7 +285,7 @@ fn coverage_shortfalls_law(
         .collect();
     let coverage: Vec<Coverage> = required
         .into_iter()
-        .map(|(name, fraction)| Coverage { name, fraction })
+        .map(|(name, fraction)| Coverage::new(name, fraction))
         .collect();
     let expected: Vec<&Coverage> = coverage
         .iter()
@@ -300,10 +296,7 @@ fn coverage_shortfalls_law(
         .collect();
     // A single evaluation without the label is short of requiring it on
     // every attempt, checked on every attempt.
-    let all = [Coverage {
-        name: "all".to_string(),
-        fraction: 1.0,
-    }];
+    let all = [Coverage::new("all", 1.0)];
     // A requirement at the bound itself is met, one just above it is
     // not: the comparison is strict, as in minigun-py.
     let hits = counts.get("a").copied().unwrap_or(0);
@@ -311,10 +304,7 @@ fn coverage_shortfalls_law(
     let edge = |fraction: f64| {
         coverage_shortfalls(
             &counts,
-            &[Coverage {
-                name: "a".to_string(),
-                fraction,
-            }],
+            &[Coverage::new("a", fraction)],
             evaluations,
         )
         .len()
@@ -340,11 +330,7 @@ fn covered(required: f64, below: u32, never: bool) -> Prop {
 
 /// An allowance of `attempts` attempts without deadlines.
 fn attempts(max_attempts: usize) -> Allowance {
-    Allowance {
-        max_attempts,
-        deadline: None,
-        shrink_deadline: None,
-    }
+    Allowance::new(max_attempts)
 }
 
 // Over 1000 attempts the bound is at most about 0.1 above the observed
@@ -414,11 +400,7 @@ fn coverage_counterexample(seed: u64, negated: bool) -> bool {
     );
     outcome.holds == negated
         && outcome.error.is_none()
-        && outcome.coverage
-            == [Coverage {
-                name: "never".to_string(),
-                fraction: 1.0,
-            }]
+        && outcome.coverage == [Coverage::new("never", 1.0)]
 }
 
 // Each of the three verdicts is checked on every attempt; every law
@@ -470,11 +452,7 @@ fn first_arguments_drawn(seed: u64, count: usize, filtered: bool) -> bool {
         record.borrow_mut().push(format!("{xs:?}"));
         assume(xs.first() != Some(&0));
     });
-    let allowance = Allowance {
-        max_attempts: EXAMPLE_DRAWS_PER_VALUE * count,
-        deadline: None,
-        shrink_deadline: None,
-    };
+    let allowance = Allowance::new(EXAMPLE_DRAWS_PER_VALUE * count);
     let _ = evaluate_property(seed, &property, false, &allowance, None);
     let Ok(examples) = first_arguments(&property, seed, count) else {
         return false;
@@ -504,11 +482,7 @@ fn never_holds(x: u32, xs: Vec<u8>) -> bool {
 fn first_arguments_named(seed: u64) -> bool {
     let spec = never_holds();
     let property = specify::collect(&spec)[0];
-    let allowance = Allowance {
-        max_attempts: 1,
-        deadline: None,
-        shrink_deadline: None,
-    };
+    let allowance = Allowance::new(1);
     // The first attempt fails, and is announced before shrinking.
     let mut announced = None;
     let mut on_found = |example: &minigun::search::CounterExample| {

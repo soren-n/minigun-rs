@@ -35,11 +35,7 @@ struct Collect(Vec<Outcome>);
 
 impl Observer for Collect {
     fn allowance(&mut self, _prop: &Prop) -> Allowance {
-        Allowance {
-            max_attempts: 200,
-            deadline: None,
-            shrink_deadline: None,
-        }
+        Allowance::new(200)
     }
 
     fn on_outcome(&mut self, outcome: &Outcome) {

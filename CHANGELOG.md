@@ -68,6 +68,20 @@
   `junit` are refused, so IntelliJ's test window gets an error.
   `--ignored` runs nothing, but still fails on a broken module.
 - `-v`/`--version` prints `Minigun X.Y.Z`, as minigun-py's, and exits.
+- Breaking: the public plain-data types (`Outcome`, `CounterExample`,
+  `Argument`, `Example`, `Coverage`, `Search`, `Allowance`,
+  `PropertyPlan`) are `#[non_exhaustive]`, so later releases can add
+  fields, and `Failure` is, so they can add failure kinds. Code that
+  built an `Allowance` field by field (in an `Observer`) uses
+  `Allowance::new(n)`, with `with_deadline` and `with_shrink_deadline`;
+  a `match` on `Failure` needs a `_` arm. `Outcome::new`,
+  `Coverage::new` and `PropertyPlan::new` build the others.
+- The runner's internals that are public for tools built on minigun
+  (`budget::{plan, share, TimeBudget, PropertyPlan}`,
+  `specify::{leaves, combine, select, check_unique, property_rng,
+  coverage_shortfalls, evaluate_property}`,
+  `search::find_counter_example`) say they may change in any 0.x
+  release.
 - The harness accepts `--no-capture`, as libtest's help now spells
   `--nocapture`, and a filter matching no property says how to run one
   target (`--lib`, `--test NAME`), since `cargo test <filter>` passes it

@@ -438,11 +438,7 @@ fn cover_records(seed: u64, fraction: f64, below: u32, count: usize) -> bool {
     } else {
         BTreeMap::new()
     };
-    result.coverage
-        == [Coverage {
-            name: "low".to_string(),
-            fraction,
-        }]
+    result.coverage == [Coverage::new("low", fraction)]
         && result.labels == expected
 }
 
@@ -492,11 +488,7 @@ fn labels_deadline(seed: u64, discarded: usize) -> bool {
     expected.insert("tested".to_string(), 1);
     result.attempts == discarded + 1
         && result.labels == expected
-        && result.coverage
-            == [Coverage {
-                name: "tested".to_string(),
-                fraction: 0.5,
-            }]
+        && result.coverage == [Coverage::new("tested", 0.5)]
 }
 
 /// A long value's rows: numbers, strings holding brackets, commas and

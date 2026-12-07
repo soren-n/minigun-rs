@@ -46,7 +46,8 @@ discards, the counterexample with the attempt that found it and its
 arguments by name, and the reason when the failure is not a
 counterexample. The observer's `on_found` receives each counterexample
 that makes a property fail as soon as it is found, before it is shrunk,
-and an [`Allowance`](crate::specify::Allowance)'s `shrink_deadline`
+and an [`Allowance`](crate::specify::Allowance)'s shrink deadline
+([`with_shrink_deadline`](crate::specify::Allowance::with_shrink_deadline))
 bounds the shrinking. `evaluate` returns a
 [`SpecificationError`](crate::specify::SpecificationError) for a
 description used twice, before anything runs.
