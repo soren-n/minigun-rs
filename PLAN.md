@@ -814,6 +814,13 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   machine over integers, so both languages write the same text, with
   steps of no arguments, one and a pair, two programs and both mismatch
   sentences, compared by a unit test of `stateful.rs`.
+- Done in phase 7: a regressions self-test with a program property,
+  minigun-py's bag of word sets: its failing draw recorded by seed and
+  attempt replays under another seed, unstale although its steps' hash
+  sets show in another order, and a changed text is stale. In-process,
+  where minigun-py runs processes with different hash seeds: Rust's
+  `RandomState` differs between set instances in one process, so the
+  canonical comparison is exercised (a mutant without it fails).
 
 ## Deferred
 

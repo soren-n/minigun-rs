@@ -3,7 +3,7 @@
 //! property is refused. The file's layout is compared with minigun-py's
 //! by the golden test in the module's unit tests.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,10 +12,14 @@ use minigun::generate::{
     Generator, PRINTABLE, bounded_btree_sets, bounded_vecs, int_range, options,
     strings, tuples,
 };
+use minigun::generate::{constant, hash_sets};
 use minigun::regressions::{
     self, Regression, check_properties, load, module_file, record,
 };
-use minigun::specify::first_arguments;
+use minigun::specify::{
+    Allowance, Recorded, evaluate_property, evaluate_recorded, first_arguments,
+};
+use minigun::stateful::{Machine, Program, command, machine, programs};
 use minigun::{CheckOptions, Spec, check_with, conj, prop};
 
 use crate::support::panic_message;
@@ -413,6 +417,88 @@ fn check_refuses_undefined() -> bool {
         ))
 }
 
+/// minigun-py's bag of word sets: a program property whose steps' arguments
+/// are hash sets, whose `Debug` order differs between instances.
+fn bags() -> minigun::Prop {
+    let bag: Machine<usize, Vec<HashSet<String>>> = machine(0)
+        .command(
+            command(
+                "add",
+                hash_sets(strings("abc")),
+                |system: &mut Vec<HashSet<String>>, words| {
+                    system.push(words.clone());
+                },
+            )
+            .next_state(|count: &usize, _| count + 1),
+        )
+        .command(
+            command(
+                "count",
+                constant(()),
+                |system: &mut Vec<HashSet<String>>, ()| system.len(),
+            )
+            .postcondition(|count: &usize, (), result| {
+                result == count && *count < 3
+            }),
+        );
+    prop(
+        "bags of word sets stay small",
+        programs(&bag, 30),
+        |program: Program<usize, Vec<HashSet<String>>>| {
+            program.run(&mut Vec::new())
+        },
+    )
+}
+
+#[minigun::prop(
+    "a recorded program replays under another seed, its sets in any order",
+    seed = int_range(0u64, u64::MAX - 1)
+)]
+fn programs_replay(seed: u64) -> bool {
+    let bags = bags();
+    let found =
+        evaluate_property(seed, &bags, false, &Allowance::new(2000), None);
+    let Some(example) = found.counter_example else {
+        return false;
+    };
+    // The draw as recorded: the attempt's arguments before shrinking.
+    let drawn = first_arguments(&bags, seed, example.attempt + 1)
+        .expect("programs never discard");
+    let recorded = Recorded::new(
+        seed,
+        example.attempt,
+        vec![("_0".to_string(), drawn[example.attempt].args.clone())],
+    );
+    let replay = evaluate_recorded(
+        seed + 1,
+        &bags,
+        false,
+        &Allowance::new(0),
+        None,
+        std::slice::from_ref(&recorded),
+    );
+    // A text the attempt does not draw is stale.
+    let changed = Recorded::new(
+        seed,
+        example.attempt,
+        vec![("_0".to_string(), "[count()]".to_string())],
+    );
+    let stale = evaluate_recorded(
+        seed + 1,
+        &bags,
+        false,
+        &Allowance::new(0),
+        None,
+        std::slice::from_ref(&changed),
+    );
+    replay.replayed == 1
+        && replay.stale.is_empty()
+        && replay
+            .counter_example
+            .is_some_and(|replayed| replayed.seed == Some(seed))
+        && stale.stale == [changed]
+}
+
 #[minigun::prop("the format tag and version are minigun-py's")]
 fn format_and_version() -> bool {
     regressions::FORMAT == "minigun-regressions" && regressions::VERSION == 2
@@ -430,5 +516,6 @@ pub fn spec() -> Spec {
         format_and_version(),
         check_replays(),
         check_refuses_undefined(),
+        programs_replay(),
     ]
 }
