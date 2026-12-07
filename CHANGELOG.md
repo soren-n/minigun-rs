@@ -55,6 +55,13 @@
   (`xs = vecs(..)`); `attempts = n` declares attempts; `&str`, `&[T]`
   and `&T` parameters draw owned values and pass borrows. Unsupported
   functions and unknown or repeated names are compile errors.
+- `#[derive(Generate)]` for structs and enums, re-exported as
+  `minigun::Generate` beside the trait: a struct draws its fields as a
+  tuple, an enum a variant by `choice` (or `weighted_choice`, with
+  `#[generate(weight = n)]` on variants), and `#[generate(with = expr)]`
+  names a field's generator. A type that contains itself gets a finite
+  generator that refers to itself; other types keep their exact
+  cardinality. `Generate` for `PhantomData`.
 - `minigun` depends on `minigun-macros` at the exact same version; the
   release workflow publishes both, `minigun-macros` first.
 

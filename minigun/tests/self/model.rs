@@ -11,6 +11,7 @@
 //! model.
 
 use std::collections::BTreeSet;
+use std::marker::PhantomData;
 
 use minigun::generate::{
     DEFAULT_ALPHABET, EXAMPLE_DRAWS_PER_VALUE, PRINTABLE, arrays, bools,
@@ -471,14 +472,51 @@ fn inferred(index: usize) -> Generator<Value> {
         2 => String::generator().map(Value::Str),
         3 => Option::<u8>::generator()
             .map(move |x| Value::Opt(x.map(|x| Box::new(int(x.into()))))),
-        _ => <[i16; 2]>::generator().map(move |array| {
+        4 => <[i16; 2]>::generator().map(move |array| {
             Value::List(array.iter().map(|&x| int(x.into())).collect())
+        }),
+        5 => PhantomData::<u8>::generator()
+            .map(|PhantomData| Value::Tuple(Vec::new())),
+        6 => Pick::generator().map(move |pick| match pick {
+            Pick::Flag(flag) => Value::Tuple(vec![int(0), Value::Bool(flag)]),
+            Pick::Pair { a, b } => {
+                Value::Tuple(vec![int(1), int(a.into()), int(b.into())])
+            }
+            Pick::Nothing => Value::Tuple(vec![int(2)]),
+        }),
+        _ => Chain::generator().map(move |mut chain| {
+            let mut links = Vec::new();
+            while let Chain::Link(x, rest) = chain {
+                links.push(int(x.into()));
+                chain = *rest;
+            }
+            Value::List(links)
         }),
     }
 }
 
+/// A derived enum of every variant shape, with declared weights.
+#[derive(Clone, Generate)]
+enum Pick {
+    Flag(bool),
+    #[generate(weight = 2)]
+    Pair {
+        a: u8,
+        b: i16,
+    },
+    Nothing,
+}
+
+/// A derived recursive type: a list of bytes.
+#[derive(Clone, Generate)]
+enum Chain {
+    #[generate(weight = 2)]
+    End,
+    Link(u8, Box<Chain>),
+}
+
 /// The number of `Program::Inferred` generators.
-const INFERRED: usize = 5;
+const INFERRED: usize = 8;
 
 /// Whether the values split into one subsequence per program, each in
 /// its program's domain: the reachable counts of steps per program.
@@ -551,6 +589,16 @@ pub fn member(program: &Program, value: &Value) -> bool {
             (4, V::List(items)) => {
                 items.len() == 2 && all_in(&P::Ints(Width::I16), items)
             }
+            (5, V::Tuple(items)) => items.is_empty(),
+            (6, V::Tuple(items)) => match &items[..] {
+                [V::Int(0), V::Bool(_)] | [V::Int(2)] => true,
+                [V::Int(1), a, b] => {
+                    member(&P::Ints(Width::U8), a)
+                        && member(&P::Ints(Width::I16), b)
+                }
+                _ => false,
+            },
+            (7, V::List(items)) => all_in(&P::Ints(Width::U8), items),
             _ => false,
         },
         (P::Floats64, V::Float(bits)) => f64::from_bits(*bits).is_finite(),

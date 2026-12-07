@@ -61,6 +61,8 @@ pub use combinators::{
     rngs, subset_of, vec_push, weighted_choice,
 };
 pub use inferred::Generate;
+#[doc(hidden)]
+pub use inferred::derived;
 pub use numbers::{
     float_range, floats, ints, nonzero_int_range, uniform_float_range,
 };

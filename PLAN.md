@@ -368,7 +368,8 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
 - `minigun-macros`, re-exported by `minigun`: `#[prop("desc")]` with named
   generator overrides (`xs = vecs(...)`) and `attempts = n`;
   `#[derive(Generate)]` for structs and enums (variant weights, field
-  overrides, recursion through an explicit `lazy`).
+  overrides, recursion tied by the derive itself; see the decision
+  below).
 - trybuild tests for the compile errors: a parameter type without
   `Generate`, an override naming no parameter.
 - `minigun` depends on `minigun-macros` at the exact version; the first
@@ -384,6 +385,20 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   report work of phase 4. The description is a string literal; more than
   twelve parameters (the largest `tuples`) is a compile error. CI's
   packaging check and the release run `cargo publish --workspace`.
+- Decided in phase 3: `#[derive(Generate)]` draws a struct's fields as
+  a tuple (nested past twelve fields) and an enum's variant by `choice`,
+  or by `weighted_choice` once any variant declares
+  `#[generate(weight = n)]` (others weigh 1); `#[generate(with = expr)]`
+  names a field's generator. A value shrinks within its variant, as
+  `choice` shrinks. Every derived generator is built through
+  `generate::derived`, which keeps one per type and thread (keyed by
+  `TypeId`, so generic types too) and hands a type that asks for itself
+  while being built a reference back: recursion needs no
+  attribute or depth parameter, and non-recursive types keep their exact
+  cardinality. The reference back looks the generator up at each draw,
+  so no generator holds itself and none leaks. Weights must give fewer
+  than one recursive child per value on average; a draw that grows
+  without bound cannot be stopped by the budget. `PhantomData` has a `Generate` impl.
 
 ### Phase 4: runner parity
 
@@ -465,15 +480,12 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   (per-command argument generators, erased internally), or a trait over a
   user command enum, in the style of proptest-state-machine. Leaning to
   the builder.
-- **Recursive derives (phase 3).** How `derive(Generate)` keeps recursive
-  enums finite: an explicit `lazy` plus variant weights, or a depth
-  parameter. `lazy(T::generator)` builds a fresh generator at every
-  depth a draw reaches, so the derive should cache the built generator
-  (a `thread_local!` for non-generic types) to tie the cycle.
+- **Recursive derives (phase 3).** Decided: variant weights and a
+  per-thread table of built generators (see phase 3).
 - **References and markers (phase 3).** `Generate` is for owned
   `'static` types: `#[prop]` draws the owned type for a `&T`, `&str` or
   `&[T]` parameter and passes a borrow. `PhantomData` gets an impl with
-  the derive.
+  the derive. Both done in phase 3.
 - **Output of laws.** libtest's output capture is unstable API, so a law's
   `println!` reaches the terminal. Capturing it needs the process mode.
 - **Windows colors.** Enabling VT processing needs a system call, which

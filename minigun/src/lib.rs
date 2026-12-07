@@ -155,6 +155,87 @@ pub use specify::{Outcome, Prop, Spec, neg, prop};
 #[doc(inline)]
 pub use minigun_macros::prop;
 
+/// Derives [`Generate`](trait@Generate) for a struct or enum: its
+/// default generator, drawn from its fields' generators.
+///
+/// A struct draws its fields as a tuple, shrinking as
+/// [`tuples`](generate::tuples) does, and builds itself from them. An
+/// enum draws a variant with [`choice`](generate::choice), or with
+/// [`weighted_choice`](generate::weighted_choice) when a variant declares
+/// a weight, then that
+/// variant's fields; a value shrinks within its variant, never into
+/// another. Each type parameter is bound by `Generate`, even one used
+/// only in a `PhantomData`, as std's derives do; write the impl by hand
+/// when that bound is unwanted.
+///
+/// - `#[generate(with = expr)]` on a field draws it from `expr`, a
+///   generator of the field's type.
+/// - `#[generate(weight = n)]` on a variant, an integer literal, weighs
+///   it; variants without one weigh 1, and weight 0 never draws it.
+///
+/// The generator is built once per thread and shared, so a `with`
+/// expression is evaluated once per thread: it should only build a
+/// generator, without side effects or state read at run time. It must
+/// not draw from the type's own generator while building it, which
+/// recurses without end; referring to it (as
+/// `boxes(Self::generator())` does) is fine.
+///
+/// ```
+/// use minigun::generate::int_range;
+/// use minigun::{Generate, Rng};
+///
+/// #[derive(Clone, Debug, Generate)]
+/// struct Point {
+///     #[generate(with = int_range(-10, 10))]
+///     x: i32,
+///     y: u8,
+/// }
+///
+/// #[derive(Clone, Debug, Generate)]
+/// enum Shape {
+///     Dot(Point),
+///     #[generate(weight = 3)]
+///     Segment { from: Point, to: Point },
+/// }
+///
+/// let shape = Shape::generator().sample(&mut Rng::seed(1)).unwrap().head;
+/// # let _ = shape;
+/// assert!(minigun::generate::examples(&Point::generator(), 20, 1)
+///     .iter()
+///     .all(|p| (-10..=10).contains(&p.x)));
+/// ```
+///
+/// A type may contain itself, through a `Box`, `Vec` or other
+/// container, or contain another derived type that contains it. Its
+/// generator refers back to itself, so the generator is a finite
+/// structure (and its cardinality infinite). Weigh the variants so that
+/// a value has fewer than one recursive child on average, counting a
+/// `Vec<Self>` field as the mean length of [`vecs`](generate::vecs):
+/// at one or more, drawn values have no finite mean size and a draw may
+/// never end, and the time budget cannot interrupt a draw.
+///
+/// ```
+/// use minigun::{Generate, Rng};
+///
+/// #[derive(Clone, Debug, Generate)]
+/// enum Tree {
+///     // Three leaves to each node: half a child per value on average.
+///     #[generate(weight = 3)]
+///     Leaf(u8),
+///     Node(Box<Tree>, Box<Tree>),
+/// }
+///
+/// let trees = minigun::generate::examples(&Tree::generator(), 50, 7);
+/// assert_eq!(trees.len(), 50);
+/// ```
+///
+/// The derive is refused, with a compile error, for unions, enums
+/// without variants, whose variants all weigh 0 or whose weights add up
+/// past `u64::MAX`, types with lifetime parameters, and `with` or
+/// `weight` in the wrong place, given twice, or unknown options.
+#[doc(inline)]
+pub use minigun_macros::Generate;
+
 /// The `main` of a property-testing target: runs the given modules with
 /// a time budget in seconds, which `--time-budget` overrides.
 ///

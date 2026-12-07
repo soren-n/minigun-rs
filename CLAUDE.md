@@ -52,8 +52,8 @@ libtest flags, so `cargo test -p minigun <filter>` fails on it: add
   a dev-dependency and declare a `[[test]]` target with `harness = false`
   whose `main` comes from `minigun::main!`; `minigun::check(spec)` will
   run a spec inside an ordinary `#[test]`.
-- `minigun-macros/` - `#[prop]` (and, later in phase 3,
-  `#[derive(Generate)]`), re-exported by `minigun`. Its doc examples live
+- `minigun-macros/` - `#[prop]` and `#[derive(Generate)]`, re-exported
+  by `minigun`. Its doc examples live
   on the re-exports in `minigun`, where they run as doctests.
 
 Both crates share the workspace version. `minigun` pins `minigun-macros`
