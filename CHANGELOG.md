@@ -68,6 +68,13 @@
   `junit` are refused, so IntelliJ's test window gets an error.
   `--ignored` runs nothing, but still fails on a broken module.
 - `-v`/`--version` prints `Minigun X.Y.Z`, as minigun-py's, and exits.
+- The harness accepts `--no-capture`, as libtest's help now spells
+  `--nocapture`, and a filter matching no property says how to run one
+  target (`--lib`, `--test NAME`), since `cargo test <filter>` passes it
+  to every target.
+- `check` and `check_with_seed` report their failure at the caller's
+  line, and a panic outside the laws (a generator's) prints the seed to
+  reproduce it before it passes through.
 - The `tutorial` module: minigun-py's tutorial, ported to this crate,
   from the introduction to running specifications programmatically.
   Each example compiles as a doctest (the complete programs run there)

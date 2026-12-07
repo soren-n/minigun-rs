@@ -54,7 +54,8 @@
 //! - `--skip FILTER`, repeatable: leave out the properties whose
 //!   descriptions contain it (equal it, with `--exact`); one that matches
 //!   none skips nothing, as libtest's;
-//! - `--nocapture`, `--show-output` and `--include-ignored` change
+//! - `--nocapture` (or `--no-capture`), `--show-output` and
+//!   `--include-ignored` change
 //!   nothing, and `--test-threads N` (a positive integer) neither;
 //! - `--color auto|always|never` colours the rich report: `auto`, the
 //!   default, when stdout is a terminal and `NO_COLOR` is unset or
@@ -166,7 +167,8 @@ Options:
 
 Accepted for libtest compatibility: --skip FILTER, --exact, --list,
 --format pretty|terse and -q/--quiet (the listing's format), --ignored,
---include-ignored, --nocapture, --show-output, --test-threads N,
+--include-ignored, --nocapture/--no-capture, --show-output,
+--test-threads N,
 --color auto|always|never (the rich report's colour). Options end at
 --.";
 
@@ -274,7 +276,9 @@ fn parse(
             "--include-ignored" => include_ignored = true,
             // As libtest's, an alias of the terse format.
             "-q" | "--quiet" => terse = true,
-            "--nocapture" | "--show-output" => {}
+            // libtest's own help spells it --no-capture; cargo and
+            // cargo-nextest pass --nocapture.
+            "--nocapture" | "--no-capture" | "--show-output" => {}
             _ if arg == "-" || !arg.starts_with('-') => filters.push(arg),
             _ => return Err(format!("unrecognized argument '{arg}'")),
         }
@@ -889,7 +893,9 @@ fn select_properties<'a>(
         .collect();
     if !uncontained.is_empty() {
         errors.push(format!(
-            "No property description contains {}",
+            "No property description contains {} (cargo test passes a \
+             filter to every test target: add --lib or --test NAME to run \
+             one target)",
             quoted(uncontained)
         ));
     }
@@ -1213,6 +1219,7 @@ fn evaluate_modules(
 ///
 /// When the specification does not hold, or two of its properties share
 /// a description.
+#[track_caller]
 pub fn check(spec: impl Into<Spec>) {
     check_with_seed(spec, fresh_seed());
 }
@@ -1222,7 +1229,8 @@ pub fn check(spec: impl Into<Spec>) {
 /// # Panics
 ///
 /// When the specification does not hold, or two of its properties share
-/// a description.
+/// a description, and when a generator panics, after printing the seed.
+#[track_caller]
 pub fn check_with_seed(spec: impl Into<Spec>, seed: u64) {
     let spec = spec.into();
     let mut allowance = |prop: &Prop| Allowance {
@@ -1250,7 +1258,19 @@ pub fn check_with_seed(spec: impl Into<Spec>, seed: u64) {
             outcomes: Vec::new(),
         },
     };
-    match specify::evaluate(seed, &spec, &mut checker) {
+    // A law's panic is a failure, caught by the search; any other panic
+    // (a generator's, say) ends the check, so name the seed first.
+    let evaluated = panic::catch_unwind(AssertUnwindSafe(|| {
+        specify::evaluate(seed, &spec, &mut checker)
+    }));
+    let evaluated = evaluated.unwrap_or_else(|payload| {
+        eprintln!(
+            "minigun: a check panicked outside its laws; reproduce with \
+             minigun::check_with_seed(spec, {seed})"
+        );
+        panic::resume_unwind(payload)
+    });
+    match evaluated {
         Err(error) => panic!("{error}"),
         Ok(false) => panic!(
             "{} of the specification's properties failed; reproduce with \
@@ -1263,6 +1283,29 @@ pub fn check_with_seed(spec: impl Into<Spec>, seed: u64) {
                 .count()
         ),
         Ok(true) => {}
+    }
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::check_with_seed;
+    use crate::generate::int_range;
+    use crate::prop;
+
+    #[test]
+    fn a_generator_panic_passes_through_check() {
+        // Its own payload, after the seed is printed to stderr.
+        let generator = int_range(0, 9).map(|x: u8| -> u8 {
+            panic!("a generator broke on {x}");
+        });
+        let spec = prop("never reached", generator, |_: u8| true);
+        let payload =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                check_with_seed(spec, 3);
+            }))
+            .expect_err("the generator panics");
+        let message = payload.downcast_ref::<String>().expect("a message");
+        assert!(message.starts_with("a generator broke on"), "{message}");
     }
 }
 
@@ -1366,6 +1409,7 @@ mod tests {
         // The libtest flags that change nothing.
         let settings = run(&[
             "--nocapture",
+            "--no-capture",
             "--show-output",
             "--include-ignored",
             "-q",
@@ -1526,7 +1570,9 @@ mod tests {
         );
         assert_eq!(
             selected(&["sort", "x", "y"]).unwrap_err(),
-            ["No property description contains 'x', 'y'"]
+            [
+                "No property description contains 'x', 'y' (cargo test passes a filter to every test target: add --lib or --test NAME to run one target)"
+            ]
         );
         assert_eq!(
             selected(&["--exact", "sorts", "minigun"]).unwrap_err(),
@@ -1535,14 +1581,16 @@ mod tests {
         assert_eq!(
             selected(&["-k", "x", "--exact", "sorts"]).unwrap_err(),
             [
-                "No property description contains 'x'",
+                "No property description contains 'x' (cargo test passes a filter to every test target: add --lib or --test NAME to run one target)",
                 "No property description is 'sorts'"
             ]
         );
         // Patterns match only the modules selected.
         assert_eq!(
             selected(&["-m", "b", "-k", "list"]).unwrap_err(),
-            ["No property description contains 'list'"]
+            [
+                "No property description contains 'list' (cargo test passes a filter to every test target: add --lib or --test NAME to run one target)"
+            ]
         );
         assert_eq!(
             selected(&["-m", "b", "-m", "a", "-k", "sorts"]).unwrap(),

@@ -390,7 +390,9 @@ pub(crate) fn indent(text: &str) -> String {
 /// POSIX shell, as minigun-py's `reproduce_flags`. A selected property
 /// draws what it draws in the full run, so it fails again on the same
 /// attempt. The values are attached with `=`, so one starting with a
-/// dash is not taken for a flag.
+/// dash is not taken for a flag. They are the harness's flags: pass them
+/// after `cargo test --test NAME --`. In `cmd.exe` or PowerShell, quote
+/// the description as that shell does instead.
 #[must_use]
 pub fn reproduce_flags(seed: u64, module: &str, desc: &str) -> String {
     format!(

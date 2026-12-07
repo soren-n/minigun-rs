@@ -265,7 +265,11 @@ impl Drop for Recording {
 ///
 /// Labelling an attempt twice with the same name counts once. Outside a
 /// search, such as when a law is called directly or while a
-/// counterexample is being shrunk, the call does nothing.
+/// counterexample is being shrunk, the call does nothing. The search
+/// records on the thread that runs the law, so a label given on a thread
+/// the law spawns is not counted, and neither is a [`cover`] there; a
+/// panic on such a thread is not the law's failure either, and prints
+/// through the default panic hook.
 pub fn label(name: &str) {
     record(|recorder| {
         if !recorder.given.contains(name) {
@@ -294,7 +298,8 @@ pub fn label(name: &str) {
 /// [`COVERAGE_Z`](crate::specify::COVERAGE_Z) lies below it. A run too
 /// short to tell does not fail on it. The requirement is checked only
 /// when no counterexample was found. Outside a search the call does
-/// nothing beyond checking its arguments.
+/// nothing beyond checking its arguments, and so does a call on a thread
+/// the law spawns (see [`label`]).
 ///
 /// # Panics
 ///
