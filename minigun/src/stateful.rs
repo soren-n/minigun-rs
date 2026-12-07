@@ -1,0 +1,1044 @@
+//! Stateful testing.
+//!
+//! A system with mutable state is tested by running random programs of
+//! commands against it and against a model, a simple value that says
+//! what the system should do. A [`Machine`] describes the commands: how
+//! each draws its arguments, when it may run (its precondition, over the
+//! model), how it changes the model (its next state) and what it must
+//! return (its postcondition, over the model before it ran).
+//! [`programs`] draws programs whose every step meets its precondition,
+//! and a law runs a program against a fresh system with
+//! [`Program::run`]:
+//!
+//! ```
+//! use minigun::generate::{constant, int_range};
+//! use minigun::stateful::{Machine, command, machine, programs};
+//!
+//! #[derive(Default)]
+//! struct Counter {
+//!     total: u32,
+//! }
+//!
+//! // A function, not a static: a machine is built on the thread that
+//! // uses it.
+//! fn counter() -> Machine<u32, Counter> {
+//!     machine(0)
+//!         .command(
+//!             command("add", int_range(1, 9), |system: &mut Counter, n| {
+//!                 system.total += n;
+//!             })
+//!             .next_state(|total: &u32, n| total + n),
+//!         )
+//!         .command(
+//!             command("total", constant(()), |system: &mut Counter, ()| {
+//!                 system.total
+//!             })
+//!             .postcondition(|total: &u32, (), result| result == total),
+//!         )
+//! }
+//!
+//! minigun::check(minigun::prop(
+//!     "the counter adds up",
+//!     programs(&counter(), 30),
+//!     |program| program.run(&mut Counter::default()),
+//! ));
+//! ```
+//!
+//! A failing program shrinks by removing steps, largest chunks first,
+//! and then by shrinking the arguments of each step in order, keeping
+//! only programs whose every step still meets its precondition, so a
+//! counterexample is a short program that could have run. Its failure
+//! is the [`ModelMismatch`] that [`Program::run`] returns, or a panic of
+//! the system, kept as it is.
+//!
+//! The model is never changed in place: `next_state` returns the next
+//! model, and generation and shrinking replay the model through a
+//! program many times. Preconditions decide what a valid program is, so
+//! a step whose arguments depend on the model (an existing key, say)
+//! needs a precondition saying so: shrinking may remove the step that
+//! made them valid.
+//!
+//! A command's arguments in a model, its precondition and its next
+//! state also run while programs are drawn and shrunk, outside the law:
+//! a panic there ends the search instead of failing the property, and
+//! [`label`](crate::label) and [`cover`](crate::cover) there count draws
+//! and shrinks, not tested cases. Inside the law, in [`Program::run`]
+//! and [`Program::models`], a panic is a failure as usual.
+
+use std::any::Any;
+use std::fmt::{self, Debug};
+use std::rc::Rc;
+
+use crate::cardinality::Cardinality;
+use crate::generate::Generator;
+use crate::rng::Rng;
+use crate::shrink::{Dissection, chunk_removals};
+use crate::stream::Stream;
+
+/// The usual bound on a program's steps for [`programs`], minigun-py's
+/// default.
+pub const DEFAULT_MAX_STEPS: usize = 30;
+
+/// Commands tried per step, per command of the machine, before a
+/// program ends early because no command can run.
+const TRIES_PER_COMMAND: usize = 10;
+
+type ArgumentsIn<M, A> = Rc<dyn Fn(&M) -> Option<Generator<A>>>;
+type Runs<S, A, R> = Rc<dyn Fn(&mut S, &A) -> R>;
+type Holds<M, A> = Rc<dyn Fn(&M, &A) -> bool>;
+type Advances<M, A> = Rc<dyn Fn(&M, &A) -> M>;
+type Accepts<M, A, R> = Rc<dyn Fn(&M, &A, &R) -> bool>;
+
+/// A command's functions, shared by the command and its steps.
+struct Functions<M, S, A, R> {
+    name: String,
+    arguments: ArgumentsIn<M, A>,
+    run: Runs<S, A, R>,
+    precondition: Holds<M, A>,
+    next_state: Advances<M, A>,
+    postcondition: Accepts<M, A, R>,
+}
+
+impl<M, S, A, R> Clone for Functions<M, S, A, R> {
+    fn clone(&self) -> Self {
+        Functions {
+            name: self.name.clone(),
+            arguments: Rc::clone(&self.arguments),
+            run: Rc::clone(&self.run),
+            precondition: Rc::clone(&self.precondition),
+            next_state: Rc::clone(&self.next_state),
+            postcondition: Rc::clone(&self.postcondition),
+        }
+    }
+}
+
+/// A command of a state machine, acting on a system of type `S` with
+/// arguments of type `A` and returning a result of type `R`, over a
+/// model of type `M`; made with [`command`] and added to a machine with
+/// [`Machine::command`].
+pub struct Command<M, S, A, R> {
+    functions: Functions<M, S, A, R>,
+}
+
+impl<M, S, A, R> Clone for Command<M, S, A, R> {
+    fn clone(&self) -> Self {
+        Command {
+            functions: self.functions.clone(),
+        }
+    }
+}
+
+impl<M, S, A, R> Debug for Command<M, S, A, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Command")
+            .field("name", &self.functions.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A command named `name` whose arguments `arguments` draws, and which
+/// `run` runs on the system, returning the result its postcondition
+/// checks. A command without arguments draws them from
+/// [`constant(())`](crate::generate::constant).
+///
+/// It may always run, leaves the model unchanged and accepts any result
+/// until [`Command::precondition`], [`Command::next_state`] and
+/// [`Command::postcondition`] say otherwise.
+///
+/// # Panics
+///
+/// When `name` is empty.
+pub fn command<M, S, A, R>(
+    name: &str,
+    arguments: Generator<A>,
+    run: impl Fn(&mut S, &A) -> R + 'static,
+) -> Command<M, S, A, R>
+where
+    M: Clone + 'static,
+    A: Clone + 'static,
+{
+    assert!(!name.is_empty(), "A command needs a name");
+    Command {
+        functions: Functions {
+            name: name.to_string(),
+            arguments: Rc::new(move |_| Some(arguments.clone())),
+            run: Rc::new(run),
+            precondition: Rc::new(|_, _| true),
+            next_state: Rc::new(|model: &M, _| model.clone()),
+            postcondition: Rc::new(|_, _, _| true),
+        },
+    }
+}
+
+impl<M, S, A, R> Command<M, S, A, R> {
+    /// The command with its arguments drawn from the generator
+    /// `arguments` gives for the model before it runs, or unable to run
+    /// in a model for which it gives `None` (such as a removal from an
+    /// empty collection). The function is consulted only when a step is
+    /// drawn; shrinking does not call it again, and checks the
+    /// precondition alone, so a constraint on the arguments in a model
+    /// belongs in the precondition too.
+    #[must_use]
+    pub fn arguments_in(
+        mut self,
+        arguments: impl Fn(&M) -> Option<Generator<A>> + 'static,
+    ) -> Self {
+        self.functions.arguments = Rc::new(arguments);
+        self
+    }
+
+    /// The command allowed to run with its arguments in a model only
+    /// when `precondition` holds.
+    #[must_use]
+    pub fn precondition(
+        mut self,
+        precondition: impl Fn(&M, &A) -> bool + 'static,
+    ) -> Self {
+        self.functions.precondition = Rc::new(precondition);
+        self
+    }
+
+    /// The command with `next_state` giving the model after it ran with
+    /// its arguments, from the model before.
+    #[must_use]
+    pub fn next_state(
+        mut self,
+        next_state: impl Fn(&M, &A) -> M + 'static,
+    ) -> Self {
+        self.functions.next_state = Rc::new(next_state);
+        self
+    }
+
+    /// The command with its result accepted only when `postcondition`
+    /// holds, given the model before it ran and its arguments.
+    #[must_use]
+    pub fn postcondition(
+        mut self,
+        postcondition: impl Fn(&M, &A, &R) -> bool + 'static,
+    ) -> Self {
+        self.functions.postcondition = Rc::new(postcondition);
+        self
+    }
+}
+
+/// A command with its types erased, as a machine holds it.
+trait Erased<M, S> {
+    fn name(&self) -> &str;
+    /// The generator of its steps in the model, or `None` when it cannot
+    /// run there.
+    fn steps_in(&self, model: &M) -> Option<Generator<Step<M, S>>>;
+}
+
+/// A command's functions, shared by the machine and the steps drawn.
+struct Shared<M, S, A, R>(Rc<Functions<M, S, A, R>>);
+
+impl<M, S, A, R> Erased<M, S> for Shared<M, S, A, R>
+where
+    M: 'static,
+    S: 'static,
+    A: Clone + Debug + 'static,
+    R: Debug + 'static,
+{
+    fn name(&self) -> &str {
+        &self.0.name
+    }
+
+    fn steps_in(&self, model: &M) -> Option<Generator<Step<M, S>>> {
+        let generator = (self.0.arguments)(model)?;
+        let functions = Rc::clone(&self.0);
+        Some(generator.map(move |arguments| Step {
+            step: Rc::new(Typed {
+                functions: Rc::clone(&functions),
+                arguments,
+            }),
+        }))
+    }
+}
+
+/// A step with its command's types erased.
+trait ErasedStep<M, S> {
+    fn name(&self) -> &str;
+    fn arguments(&self) -> &dyn Any;
+    fn arguments_text(&self) -> String;
+    fn precondition(&self, model: &M) -> bool;
+    fn next_state(&self, model: &M) -> M;
+    /// Run the step on the system; the result's text when its
+    /// postcondition rejects it.
+    fn run(&self, model: &M, system: &mut S) -> Result<(), String>;
+}
+
+struct Typed<M, S, A, R> {
+    functions: Rc<Functions<M, S, A, R>>,
+    arguments: A,
+}
+
+impl<M, S, A, R> ErasedStep<M, S> for Typed<M, S, A, R>
+where
+    A: Debug + 'static,
+    R: Debug,
+{
+    fn name(&self) -> &str {
+        &self.functions.name
+    }
+
+    fn arguments(&self) -> &dyn Any {
+        &self.arguments
+    }
+
+    fn arguments_text(&self) -> String {
+        format!("{:?}", self.arguments)
+    }
+
+    fn precondition(&self, model: &M) -> bool {
+        (self.functions.precondition)(model, &self.arguments)
+    }
+
+    fn next_state(&self, model: &M) -> M {
+        (self.functions.next_state)(model, &self.arguments)
+    }
+
+    fn run(&self, model: &M, system: &mut S) -> Result<(), String> {
+        let result = (self.functions.run)(system, &self.arguments);
+        if (self.functions.postcondition)(model, &self.arguments, &result) {
+            Ok(())
+        } else {
+            Err(format!("{result:?}"))
+        }
+    }
+}
+
+/// A state machine: an initial model and the commands that act on a
+/// system of type `S` and its model of type `M`; made with [`machine`].
+///
+/// A machine shares its commands through `Rc`, so it is not `Send`:
+/// build it in a function the specification calls, as generators are.
+pub struct Machine<M, S> {
+    initial: M,
+    commands: Vec<Rc<dyn Erased<M, S>>>,
+}
+
+impl<M: Clone, S> Clone for Machine<M, S> {
+    fn clone(&self) -> Self {
+        Machine {
+            initial: self.initial.clone(),
+            commands: self.commands.clone(),
+        }
+    }
+}
+
+impl<M: Debug, S> Debug for Machine<M, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&str> =
+            self.commands.iter().map(|command| command.name()).collect();
+        f.debug_struct("Machine")
+            .field("initial", &self.initial)
+            .field("commands", &names)
+            .finish()
+    }
+}
+
+/// A state machine whose model starts as `initial`, the model of a fresh
+/// system, and which has no commands until [`Machine::command`] adds
+/// them.
+pub fn machine<M, S>(initial: M) -> Machine<M, S> {
+    Machine {
+        initial,
+        commands: Vec::new(),
+    }
+}
+
+impl<M, S> Machine<M, S> {
+    /// The machine with `command` added after its commands.
+    ///
+    /// # Panics
+    ///
+    /// When the machine has a command of the same name, naming it.
+    #[must_use]
+    pub fn command<A, R>(mut self, command: Command<M, S, A, R>) -> Self
+    where
+        M: 'static,
+        S: 'static,
+        A: Clone + Debug + 'static,
+        R: Debug + 'static,
+    {
+        let name = &command.functions.name;
+        assert!(
+            self.commands.iter().all(|other| other.name() != name),
+            "Commands of a machine need distinct names; repeated: {name}"
+        );
+        self.commands
+            .push(Rc::new(Shared(Rc::new(command.functions))));
+        self
+    }
+
+    /// The model of a fresh system.
+    pub fn initial(&self) -> &M {
+        &self.initial
+    }
+
+    /// The names of its commands, in order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.commands.iter().map(|command| command.name())
+    }
+}
+
+/// A command with its arguments, shown as `name(arguments)`: `name()`
+/// for the arguments `()`, `name(a, b)` for a tuple (`name(a)` for a
+/// one-element tuple) and `name(x)` otherwise, each argument by its
+/// `Debug` text. A tuple is recognised by its text, so arguments of a
+/// type whose `Debug` text is parenthesised show as a tuple's.
+pub struct Step<M, S> {
+    step: Rc<dyn ErasedStep<M, S>>,
+}
+
+impl<M, S> Clone for Step<M, S> {
+    fn clone(&self) -> Self {
+        Step {
+            step: Rc::clone(&self.step),
+        }
+    }
+}
+
+impl<M, S> Step<M, S> {
+    /// The name of its command.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.step.name()
+    }
+
+    /// Its arguments, when they are of type `A`, the type its command's
+    /// arguments generator draws. Commands may share an argument type,
+    /// so check [`Step::name`] first.
+    #[must_use]
+    pub fn arguments<A: 'static>(&self) -> Option<&A> {
+        self.step.arguments().downcast_ref()
+    }
+
+    /// Whether it may run with its arguments in `model`.
+    pub fn meets_precondition(&self, model: &M) -> bool {
+        self.step.precondition(model)
+    }
+
+    /// The model after it ran with its arguments, from `model`.
+    pub fn next_state(&self, model: &M) -> M {
+        self.step.next_state(model)
+    }
+}
+
+impl<M, S> Debug for Step<M, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = self.step.arguments_text();
+        // The Debug text of a tuple, or of (), is already parenthesised;
+        // a one-element tuple's ends in ",)".
+        if let Some(single) = text
+            .strip_prefix('(')
+            .and_then(|inner| inner.strip_suffix(",)"))
+        {
+            write!(f, "{}({single})", self.name())
+        } else if text.starts_with('(') && text.ends_with(')') {
+            write!(f, "{}{text}", self.name())
+        } else {
+            write!(f, "{}({text})", self.name())
+        }
+    }
+}
+
+/// A run of a program disagreed with the model: a postcondition rejected
+/// a step's result, or a step's precondition did not hold. Its `Debug`
+/// and `Display` texts are the message, which says which step and in
+/// which model.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ModelMismatch {
+    message: String,
+}
+
+impl ModelMismatch {
+    /// The message: which step, and in which model.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl Debug for ModelMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl fmt::Display for ModelMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ModelMismatch {}
+
+/// A sequence of steps of a machine, every one meeting its precondition;
+/// shown as the list of its steps. Drawn by [`programs`].
+pub struct Program<M, S> {
+    machine: Rc<Machine<M, S>>,
+    steps: Vec<Step<M, S>>,
+}
+
+impl<M, S> Clone for Program<M, S> {
+    fn clone(&self) -> Self {
+        Program {
+            machine: Rc::clone(&self.machine),
+            steps: self.steps.clone(),
+        }
+    }
+}
+
+impl<M, S> Debug for Program<M, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(&self.steps).finish()
+    }
+}
+
+impl<M, S> Program<M, S> {
+    /// The machine its steps are commands of.
+    #[must_use]
+    pub fn machine(&self) -> &Machine<M, S> {
+        &self.machine
+    }
+
+    /// Its steps, in order.
+    #[must_use]
+    pub fn steps(&self) -> &[Step<M, S>] {
+        &self.steps
+    }
+
+    /// The number of its steps.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// Whether it has no steps.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+}
+
+impl<M: Clone + Debug, S> Program<M, S> {
+    /// The model before the first step and after each step.
+    #[must_use]
+    pub fn models(&self) -> Vec<M> {
+        let mut model = self.machine.initial.clone();
+        let mut models = vec![model.clone()];
+        for step in &self.steps {
+            model = step.next_state(&model);
+            models.push(model.clone());
+        }
+        models
+    }
+
+    /// Run the program on `system`, checking every step against the
+    /// model: its precondition before it runs, then its result with its
+    /// postcondition. A panic of the system propagates as it is.
+    ///
+    /// # Errors
+    ///
+    /// A [`ModelMismatch`] naming the first step whose precondition does
+    /// not hold or whose result its postcondition rejects, with the
+    /// model before it.
+    pub fn run(&self, system: &mut S) -> Result<(), ModelMismatch> {
+        let mut model = self.machine.initial.clone();
+        for (index, step) in self.steps.iter().enumerate() {
+            let number = index + 1;
+            if !step.meets_precondition(&model) {
+                return Err(ModelMismatch {
+                    message: format!(
+                        "Step {number}, {step:?}, does not meet its \
+                         precondition in the model {model:?}"
+                    ),
+                });
+            }
+            if let Err(result) = step.step.run(&model, system) {
+                return Err(ModelMismatch {
+                    message: format!(
+                        "Step {number}, {step:?}, returned {result}, which \
+                         its postcondition rejects in the model {model:?}"
+                    ),
+                });
+            }
+            model = step.next_state(&model);
+        }
+        Ok(())
+    }
+}
+
+/// Whether every step meets its precondition, replaying the model from
+/// `initial`.
+fn valid<M: Clone, S>(initial: &M, steps: &[Dissection<Step<M, S>>]) -> bool {
+    let mut model = initial.clone();
+    for step in steps {
+        if !step.head.meets_precondition(&model) {
+            return false;
+        }
+        model = step.head.next_state(&model);
+    }
+    true
+}
+
+/// The dissection of the program of `steps`: its shrinks remove chunks
+/// of steps, largest first, then shrink each step's arguments in order,
+/// keeping the valid candidates.
+fn node<M: Clone + 'static, S: 'static>(
+    machine: &Rc<Machine<M, S>>,
+    steps: Rc<Vec<Dissection<Step<M, S>>>>,
+) -> Dissection<Program<M, S>> {
+    let program = Program {
+        machine: Rc::clone(machine),
+        steps: steps.iter().map(|step| step.head.clone()).collect(),
+    };
+    let machine = Rc::clone(machine);
+    let shrinks = Stream::new(move || {
+        let length = steps.len();
+        let removed = Rc::clone(&steps);
+        let removals =
+            chunk_removals(length, length).map(move |(start, end)| {
+                let mut candidate = removed[..start].to_vec();
+                candidate.extend_from_slice(&removed[end..]);
+                candidate
+            });
+        let shrunk = Rc::clone(&steps);
+        let arguments = (0..length).flat_map(move |index| {
+            let steps = Rc::clone(&shrunk);
+            shrunk[index].shrinks.iter().map(move |child| {
+                let mut candidate = steps.to_vec();
+                candidate[index] = child;
+                candidate
+            })
+        });
+        let machine = Rc::clone(&machine);
+        removals
+            .chain(arguments)
+            .filter({
+                let machine = Rc::clone(&machine);
+                move |candidate| valid(&machine.initial, candidate)
+            })
+            .map(move |candidate| node(&machine, Rc::new(candidate)))
+    });
+    Dissection::new(program, shrinks)
+}
+
+/// A step of a command that may run in `model`, or `None` when none was
+/// found to run within the tries.
+fn draw_step<M: 'static, S: 'static>(
+    rng: &mut Rng,
+    machine: &Machine<M, S>,
+    model: &M,
+) -> Option<Dissection<Step<M, S>>> {
+    for _ in 0..TRIES_PER_COMMAND * machine.commands.len() {
+        let command = rng.choice(&machine.commands);
+        let Some(generator) = command.steps_in(model) else {
+            continue;
+        };
+        if let Some(step) = generator.sample(rng)
+            && step.head.meets_precondition(model)
+        {
+            return Some(step);
+        }
+    }
+    None
+}
+
+/// A generator of programs of `machine` with up to `max_steps` steps,
+/// every step meeting its precondition.
+///
+/// The length is drawn uniformly. Each step draws a command and its
+/// arguments in the model so far until its precondition holds; when no
+/// command can run after ten tries per command, the program ends there.
+/// The cardinality is one when `max_steps` is zero (only the empty
+/// program), infinite otherwise.
+///
+/// # Panics
+///
+/// When the machine has no commands.
+#[must_use]
+pub fn programs<M, S>(
+    machine: &Machine<M, S>,
+    max_steps: usize,
+) -> Generator<Program<M, S>>
+where
+    M: Clone + 'static,
+    S: 'static,
+{
+    assert!(
+        !machine.commands.is_empty(),
+        "A machine needs at least one command"
+    );
+    let machine = Rc::new(machine.clone());
+    let cardinality = if max_steps == 0 {
+        Cardinality::ONE
+    } else {
+        Cardinality::INFINITE
+    };
+    Generator::new(cardinality, move |rng| {
+        let length = rng.draw_int(0, max_steps);
+        let mut model = machine.initial.clone();
+        let mut drawn = Vec::new();
+        for _ in 0..length {
+            let Some(step) = draw_step(rng, &machine, &model) else {
+                break;
+            };
+            model = step.head.next_state(&model);
+            drawn.push(step);
+        }
+        Some(node(&machine, Rc::new(drawn)))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::generate::{constant, int_range, one_of, tuples};
+
+    /// A stack with a capacity past which it drops pushes.
+    #[derive(Default)]
+    struct Stack {
+        items: Vec<u8>,
+        capacity: Option<usize>,
+    }
+
+    fn stack() -> Machine<Vec<u8>, Stack> {
+        machine(Vec::new())
+            .command(
+                command("push", int_range(0u8, 9), |stack: &mut Stack, x| {
+                    if stack.capacity.is_none_or(|c| stack.items.len() < c) {
+                        stack.items.push(*x);
+                    }
+                })
+                .next_state(|model: &Vec<u8>, x| {
+                    let mut next = model.clone();
+                    next.push(*x);
+                    next
+                }),
+            )
+            .command(
+                command("pop", constant(()), |stack: &mut Stack, ()| {
+                    stack.items.pop()
+                })
+                .precondition(|model: &Vec<u8>, ()| !model.is_empty())
+                .next_state(|model: &Vec<u8>, ()| {
+                    model[..model.len() - 1].to_vec()
+                })
+                .postcondition(
+                    |model: &Vec<u8>, (), result| {
+                        *result == model.last().copied()
+                    },
+                ),
+            )
+    }
+
+    fn sample(
+        seed: u64,
+        max_steps: usize,
+    ) -> Dissection<Program<Vec<u8>, Stack>> {
+        programs(&stack(), max_steps)
+            .sample(&mut Rng::seed(seed))
+            .expect("programs never discard")
+    }
+
+    #[test]
+    fn steps_show_their_names_and_arguments() {
+        let step = |text: &str| text.to_string();
+        let pair: Machine<(), ()> = machine(()).command(command(
+            "pair",
+            tuples((constant(1u8), constant("a".to_string()))),
+            |(), _| (),
+        ));
+        let program = programs(&pair, 1);
+        let drawn = (0..10_000)
+            .map(|seed| program.sample(&mut Rng::seed(seed)).unwrap().head)
+            .find(|program| !program.is_empty())
+            .unwrap();
+        assert_eq!(format!("{drawn:?}"), step(r#"[pair(1, "a")]"#));
+        let drawn = (0..10_000)
+            .map(|seed| sample(seed, 3).head)
+            .find(|program| program.len() == 3)
+            .unwrap();
+        let text = format!("{drawn:?}");
+        assert!(text.starts_with('[') && text.ends_with(']'), "{text}");
+        for (step, shown) in drawn.steps().iter().zip(text[1..].split(", ")) {
+            match step.arguments::<u8>() {
+                Some(x) => assert!(shown.starts_with(&format!("push({x})"))),
+                None => assert!(shown.starts_with("pop()"), "{shown}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_names_the_first_mismatch() {
+        let leaky = |capacity| Stack {
+            items: Vec::new(),
+            capacity: Some(capacity),
+        };
+        let failing = (0..10_000)
+            .map(|seed| sample(seed, 10).head)
+            .find(|program| program.run(&mut leaky(0)).is_err())
+            .unwrap();
+        let error = failing.run(&mut leaky(0)).unwrap_err();
+        let index = failing
+            .steps()
+            .iter()
+            .position(|step| step.name() == "pop")
+            .unwrap();
+        let model = &failing.models()[index];
+        let expected = format!(
+            "Step {}, pop(), returned None, which its postcondition \
+             rejects in the model {model:?}",
+            index + 1
+        );
+        assert_eq!(error.message(), expected);
+        assert_eq!(format!("{error:?}"), expected);
+        assert_eq!(error.to_string(), expected);
+        assert!(failing.run(&mut Stack::default()).is_ok());
+    }
+
+    #[test]
+    fn a_run_checks_preconditions() {
+        // A pop drawn where the stack holds an item, run on an empty one.
+        let machine = Rc::new(stack());
+        let pop = machine.commands[1]
+            .steps_in(&vec![1])
+            .unwrap()
+            .sample(&mut Rng::seed(0))
+            .unwrap()
+            .head;
+        let program = Program {
+            machine,
+            steps: vec![pop],
+        };
+        assert_eq!(
+            program.run(&mut Stack::default()).unwrap_err().message(),
+            "Step 1, pop(), does not meet its precondition in the model []"
+        );
+    }
+
+    #[test]
+    fn models_follow_the_steps() {
+        for seed in 0..50 {
+            let program = sample(seed, 10).head;
+            let models = program.models();
+            assert_eq!(models.len(), program.len() + 1);
+            assert_eq!(models[0], Vec::<u8>::new());
+            let mut expected = Vec::new();
+            for (step, model) in program.steps().iter().zip(&models[1..]) {
+                match step.arguments::<u8>() {
+                    Some(x) => expected.push(*x),
+                    None => {
+                        expected.pop();
+                    }
+                }
+                assert_eq!(model, &expected);
+            }
+        }
+    }
+
+    #[test]
+    fn lengths_range_from_empty_to_the_bound() {
+        let lengths: BTreeSet<usize> =
+            (0..400).map(|seed| sample(seed, 4).head.len()).collect();
+        assert_eq!(lengths, (0..=4).collect());
+        assert!((0..20).all(|seed| sample(seed, 0).head.is_empty()));
+        assert_eq!(programs(&stack(), 0).cardinality(), Cardinality::ONE);
+        assert_eq!(programs(&stack(), 1).cardinality(), Cardinality::INFINITE);
+    }
+
+    #[test]
+    fn a_program_ends_where_no_command_can_run() {
+        let once: Machine<bool, ()> = machine(false).command(
+            command("once", constant(()), |(), ()| ())
+                .precondition(|ran: &bool, ()| !ran)
+                .next_state(|_: &bool, ()| true),
+        );
+        let generator = programs(&once, 5);
+        for seed in 0..50 {
+            let program = generator.sample(&mut Rng::seed(seed)).unwrap();
+            assert!(program.head.len() <= 1);
+        }
+    }
+
+    #[test]
+    fn shrinks_remove_chunks_first_then_shrink_arguments() {
+        let program = (0..10_000)
+            .map(|seed| sample(seed, 6))
+            .find(|program| {
+                program.head.len() >= 3
+                    && program.head.steps().iter().any(|step| {
+                        step.arguments::<u8>().is_some_and(|x| *x > 0)
+                    })
+            })
+            .unwrap();
+        let shrinks: Vec<_> = program.shrinks.iter().collect();
+        assert!(shrinks[0].head.is_empty(), "the first shrink is empty");
+        let steps = program.head.len();
+        let mut seen_argument_shrink = false;
+        for shrink in &shrinks {
+            assert!(valid(
+                &Vec::new(),
+                &shrink
+                    .head
+                    .steps()
+                    .iter()
+                    .map(|step| crate::shrink::singleton(step.clone()))
+                    .collect::<Vec<_>>()
+            ));
+            if shrink.head.len() == steps {
+                seen_argument_shrink = true;
+            } else {
+                assert!(!seen_argument_shrink, "removals come first");
+            }
+        }
+        // A full-length shrink is a step's arguments shrunk: some push
+        // argument smaller, every name kept.
+        let pushed = |program: &Program<Vec<u8>, Stack>| -> Vec<Option<u8>> {
+            program
+                .steps()
+                .iter()
+                .map(|step| step.arguments::<u8>().copied())
+                .collect()
+        };
+        let drawn = pushed(&program.head);
+        if drawn.iter().flatten().any(|x| *x > 0) {
+            assert!(shrinks.iter().any(|shrink| {
+                let shrunk = pushed(&shrink.head);
+                shrunk.len() == drawn.len()
+                    && shrunk
+                        .iter()
+                        .zip(&drawn)
+                        .all(|(a, b)| a.is_some() == b.is_some() && a <= b)
+                    && shrunk != drawn
+            }));
+        }
+    }
+
+    #[test]
+    fn removing_a_step_its_successors_depend_on_is_never_offered() {
+        let keys: Machine<BTreeSet<u8>, ()> = machine(BTreeSet::new())
+            .command(
+                command("put", one_of(&[1u8, 2, 3]), |(), _| ()).next_state(
+                    |model: &BTreeSet<u8>, key| {
+                        let mut next = model.clone();
+                        next.insert(*key);
+                        next
+                    },
+                ),
+            )
+            .command(
+                command("take", one_of(&[1u8, 2, 3]), |(), _| ())
+                    .arguments_in(|model: &BTreeSet<u8>| {
+                        let held: Vec<u8> = model.iter().copied().collect();
+                        (!held.is_empty()).then(|| one_of(&held))
+                    })
+                    .precondition(|model: &BTreeSet<u8>, key| {
+                        model.contains(key)
+                    }),
+            );
+        let generator = programs(&keys, 8);
+        for seed in 0..30 {
+            let program = generator.sample(&mut Rng::seed(seed)).unwrap();
+            for shrink in program.shrinks.iter().take(200) {
+                let mut model = BTreeSet::new();
+                for step in shrink.head.steps() {
+                    if step.name() == "take" {
+                        assert!(
+                            model.contains(step.arguments::<u8>().unwrap())
+                        );
+                    }
+                    model = step.next_state(&model);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_tuples_and_parenthesised_ends_show_plainly() {
+        let shown = |generator: Generator<Step<(), ()>>| {
+            format!("{:?}", generator.sample(&mut Rng::seed(0)).unwrap().head)
+        };
+        let single: Machine<(), ()> = machine(())
+            .command(command("one", tuples((constant(1u8),)), |(), _| ()))
+            .command(command("ends", constant("x)".to_string()), |(), _| ()));
+        assert_eq!(shown(single.commands[0].steps_in(&()).unwrap()), "one(1)");
+        assert_eq!(
+            shown(single.commands[1].steps_in(&()).unwrap()),
+            r#"ends("x)")"#
+        );
+    }
+
+    #[test]
+    fn a_command_unable_to_run_gives_way_to_another() {
+        // take cannot run in the empty model; tick always can.
+        let ticks: Machine<u8, ()> = machine(0)
+            .command(
+                command("take", constant(0u8), |(), _| ())
+                    .arguments_in(|_: &u8| None),
+            )
+            .command(command("tick", constant(()), |(), ()| ()));
+        let generator = programs(&ticks, 5);
+        assert!((0..50).any(|seed| {
+            !generator
+                .sample(&mut Rng::seed(seed))
+                .unwrap()
+                .head
+                .is_empty()
+        }));
+    }
+
+    #[test]
+    fn arguments_come_from_the_model() {
+        let held: Machine<u8, ()> = machine(7).command(
+            command("take", constant(0u8), |(), _| ())
+                .arguments_in(|model: &u8| Some(constant(*model))),
+        );
+        let generator = programs(&held, 5);
+        for seed in 0..20 {
+            let program = generator.sample(&mut Rng::seed(seed)).unwrap().head;
+            assert!(
+                program
+                    .steps()
+                    .iter()
+                    .all(|step| step.arguments() == Some(&7u8))
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "A command needs a name")]
+    fn a_command_needs_a_name() {
+        let _: Command<(), (), (), ()> = command("", constant(()), |(), ()| ());
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Commands of a machine need distinct names; repeated: tick"
+    )]
+    fn commands_need_distinct_names() {
+        let tick = || command("tick", constant(()), |(): &mut (), ()| ());
+        let _: Machine<(), ()> = machine(()).command(tick()).command(tick());
+    }
+
+    #[test]
+    #[should_panic(expected = "A machine needs at least one command")]
+    fn a_machine_needs_a_command() {
+        let _ = programs(&machine::<(), ()>(()), 3);
+    }
+
+    #[test]
+    fn machines_show_their_initial_model_and_command_names() {
+        let shown = format!("{:?}", stack());
+        assert_eq!(
+            shown,
+            r#"Machine { initial: [], commands: ["push", "pop"] }"#
+        );
+        assert_eq!(stack().names().collect::<Vec<_>>(), ["push", "pop"]);
+        assert_eq!(stack().initial(), &Vec::<u8>::new());
+    }
+}

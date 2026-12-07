@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- The `stateful` module, minigun-py's stateful testing: `command(name,
+  arguments, run)` with `precondition`, `next_state`, `postcondition`
+  and `arguments_in`, `machine(initial).command(..)`, `programs(&machine,
+  max_steps)` drawing programs whose every step meets its precondition,
+  and `Program::run`, which returns a `ModelMismatch` naming the first
+  step whose precondition or postcondition fails. A failing program
+  shrinks by removing steps, largest chunks first, then by shrinking
+  each step's arguments, keeping only programs that could have run.
+
 ## 0.2.0 (2026-12-07)
 
 Regressions files, as minigun-py's: failing draws recorded per module

@@ -16,7 +16,7 @@ as work lands, and record a decision here when it changes.
 | 4     | Runner parity            |         | Done (2026-12-07) |
 | 5     | Docs, CI                 | 0.1.0   | Done (2026-12-07) |
 | 6     | Debugging aids           | 0.2.0   | Done (2026-12-07) |
-| 7     | Stateful testing         | 0.3.0   | Not started       |
+| 7     | Stateful testing         | 0.3.0   | In progress       |
 
 ## Goals
 
@@ -765,6 +765,36 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
 - `machine`, `command`, `programs`, `Program::run`, `ModelMismatch`;
   programs shrink by chunk removal, then by argument shrinks, filtered to
   valid programs. Port the key-value store example.
+- Decided (devloop auto, 2026-12-07, after a design review on a second
+  model with a prototype): the closure builder. `command(name,
+  arguments, run)` returns a typed `Command<M, S, A, R>` configured with
+  `arguments_in`, `precondition`, `next_state` and `postcondition`;
+  `machine(initial).command(..)` erases it, so the command stays the
+  unit as in minigun-py (the draw, the mismatch sentences and
+  `name(args)` port one to one). A trait over a user command enum was
+  set aside: results differ per command, so "returned X" would need a
+  second enum, and the per-command retry would become a discard.
+  Differences from minigun-py: a machine without commands panics in
+  `programs` (the builder starts empty), `max_steps` has no default
+  (`DEFAULT_MAX_STEPS` names minigun-py's), a step's arguments are shown
+  by `Debug`, a tuple recognised by its parenthesised text (so a type
+  whose `Debug` text is parenthesised shows as one), programs have no
+  equality (erased arguments have no `PartialEq`), a repeated name
+  panics at its first repeat (minigun-py lists every repeat, sorted), a
+  command without arguments draws `()` where minigun-py passes `None`,
+  and `run` returns `Result<(), ModelMismatch>` where minigun-py returns
+  `True` or raises.
+- Order (decided under devloop auto, 2026-12-07): the module with
+  `programs`, generation and shrinking (one item: a program exists only
+  as drawn); the self-test module porting tests/stateful.py; the
+  `Stateful` variant of the generator-program model; a golden of a
+  counter machine's program and mismatch texts from minigun-py; a
+  regressions self-test with a program; the example, the tutorial
+  section and its examples law; the milestone (README, CHANGELOG, PLAN,
+  minigun-py check, review) before 0.3.0.
+- Done in phase 7: the module `stateful`. Steps are erased behind a
+  trait object holding the typed arguments, so `Step::arguments::<A>()`
+  gives them back; `Program::models` and `run` as minigun-py's.
 
 ## Deferred
 

@@ -23,6 +23,8 @@
 //! - The [`#[prop]`](macro@prop) attribute: a property written as a
 //!   function of its arguments.
 //! - [`budget`]: the attempt policy and the time budget.
+//! - [`stateful`]: stateful testing, programs of a state machine's
+//!   commands run against a system and a model.
 //! - [`regressions`]: regressions files, the recorded failing draws a
 //!   run replays first.
 //! - [`run`]: the harness behind [`main!`], and [`check`] and
@@ -91,6 +93,7 @@ pub mod run;
 pub mod search;
 pub mod shrink;
 pub mod specify;
+pub mod stateful;
 pub mod stream;
 pub mod tutorial;
 
