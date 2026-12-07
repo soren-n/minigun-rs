@@ -74,6 +74,7 @@ pub mod cardinality;
 pub mod float;
 pub mod generate;
 pub mod integer;
+mod parallel;
 pub mod report;
 pub mod rng;
 pub mod run;

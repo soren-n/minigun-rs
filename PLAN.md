@@ -93,10 +93,16 @@ model:
    rendered as text) crosses threads. Threads cannot survive a law that
    aborts the process (stack overflow, `abort`, a segfault in FFI code)
    or isolate process-global state; libtest has the same limits.
-   Mitigations: every property runs on a thread named after its
-   description (sanitised: thread names cannot contain NUL), so a
-   stack-overflow message names it, and `Outcome` stays
-   serializable, so an opt-in process mode can be added without redesign.
+   Mitigations: `Outcome` stays serializable, so an opt-in process mode
+   can be added without redesign. Revised in phase 4 (2026-12-07, the
+   maintainer's choice): properties run on `jobs` long-lived worker
+   threads (`minigun worker 1` and on), each building a module's
+   specification once, instead of a thread per property named after its
+   description. A thread per property rebuilt its module's `spec()` (and
+   the per-thread derived generators) for every property: about 3.5 s of
+   a 10 s budget in the self-tests, and runs overshooting the budget. A
+   stack-overflow message now names the worker; with one job the rich
+   report's flushed `Running:` line names the property.
 
 4. **Parity with minigun-py: a shared model, separate APIs and
    schedules.** Kept identical: shrink orders and bisection, failure
@@ -420,8 +426,22 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   uses (not an `--output` mode, as in minigun-py); reproduce flags on
   failures; counterexamples announced before shrinking.
 - Thread-parallel evaluation, reported in sequential order, the budget
-  counted as worker time.
-- `panic = "abort"` refused; one named thread per property.
+  counted as worker time. Done: `-j`/`--jobs N|auto`.
+- `panic = "abort"` refused (done in phase 1, a compile error); worker
+  threads instead of one named thread per property (see decision 3).
+- Decided in phase 4: every run evaluates on worker threads, one by
+  default, as libtest does (their stack is 2 MiB unless
+  `RUST_MIN_STACK` says otherwise). The main thread hands out the
+  allowances (`TimeBudget` with `jobs` workers, told when each
+  property ends) and reports in sequential order, the head property
+  live. A worker whose module's `spec()` panics, or lacks the property,
+  fails that property with an error rather than stopping the run
+  (minigun-py's run stops on a worker's failed loader). `auto` is
+  `available_parallelism`, which respects affinity and quotas, where
+  minigun-py's is `os.cpu_count()`. minigun-py refuses `--jobs` with
+  `--examples`: keep that when `--examples` lands.
+  `--test-threads` still changes nothing: it is libtest's, and cargo
+  passes it to every target.
 - Decided in phase 4: the label recorder is per thread, installed by
   each search and restored after it, so a search run by a law keeps its
   labels apart; shrunk candidates' labels are not recorded. Coverage

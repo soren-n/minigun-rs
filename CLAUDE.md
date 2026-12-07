@@ -113,8 +113,9 @@ skips the panic hook. A build with `panic = "abort"` is refused.
 ### Threads
 Generators are `Rc`-based and never cross threads. Parallel workers build
 their own specs by calling the modules' `spec()` functions; only `Outcome`
-(plain data, arguments rendered as text) crosses threads. Keep `Outcome`
-serializable, so a process mode stays possible.
+and the `CounterExample` announced before shrinking (plain data,
+arguments rendered as text) cross threads. Keep both serializable, so a
+process mode stays possible.
 
 ## Self-testing
 

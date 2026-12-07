@@ -107,14 +107,18 @@ fn declared_deadlines(declared: Vec<bool>) -> bool {
 fn first_share(count: usize, seconds: u64) -> bool {
     let plans = plans(&vec![false; count]);
     let total = Duration::from_secs(seconds);
+    let before = std::time::Instant::now();
     let mut budget = TimeBudget::new(total, &plans, 1);
     let start = budget.end().checked_sub(total).expect("after the epoch");
     let deadline = budget.allowance("p0").deadline.expect("not declared");
+    let passed = before.elapsed().as_secs_f64();
     let given = deadline.saturating_duration_since(start).as_secs_f64();
     let expected = total.as_secs_f64() / count as f64;
-    // Time passes between construction and the allowance;
-    // allow a tenth of a second.
-    (given - expected).abs() < 0.1
+    // The allowance came `d` after construction, at most `passed`: its
+    // share is d + (total - d) / count, between `expected` and
+    // `expected + passed`, however long a busy machine took.
+    let slack = 1e-6;
+    expected - slack <= given && given <= expected + passed + slack
 }
 
 pub fn spec() -> Spec {

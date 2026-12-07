@@ -67,6 +67,18 @@
   `--test-threads N` change nothing. `--format json` and
   `junit` are refused, so IntelliJ's test window gets an error.
   `--ignored` runs nothing, but still fails on a broken module.
+- `-j`/`--jobs N|auto` evaluates N properties at once (`auto`: one per
+  CPU), as minigun-py's. The time budget is worker time, the run still
+  ending when it runs out. Reports keep the order of a sequential run.
+  Every run now evaluates its properties on worker threads (one by
+  default), each building a module's specification by calling its
+  `spec()` the first time it needs it, so a `spec()` must build the same
+  specification each time; a worker thread has the 2 MiB stack of a
+  libtest test thread, unless `RUST_MIN_STACK` sets another. With more
+  than one job, what laws print themselves interleaves with the report
+  in no fixed order. A module whose `spec()` panics on a worker, or
+  lacks a property there, fails that property with an error, where
+  minigun-py stops the run.
 - A duplicate description now fails the run before its header is
   printed, like the other errors that stop a run; broken modules are
   reported before such errors.

@@ -14,6 +14,17 @@
 //!   property draws the same values as in the full run;
 //! - `-o`, `--output MODE`: the report, `rich` (the default), `quiet`
 //!   or `json` (see [`report`](crate::report));
+//! - `-j`, `--jobs N|auto`: evaluate N properties at once, or one per
+//!   CPU; one by default. The time budget is worker time: the run still
+//!   ends when it runs out, and each property's share grows with the
+//!   jobs. Properties run on worker threads, `minigun worker 1` and
+//!   on, each of which builds a module's specification by calling the
+//!   module's function the first time it needs it (within the time of
+//!   the property it needs it for), so `spec()` must build the same
+//!   specification each time. `auto` is
+//!   [`std::thread::available_parallelism`], which respects CPU affinity
+//!   and quotas. Reports keep the order of a sequential run, but what
+//!   laws print themselves interleaves with it in no fixed order;
 //! - `-l`, `--list-modules`: list the modules and exit.
 //!
 //! `-m` and `-k` take one value each time they are given, where
@@ -59,12 +70,14 @@
 //! exit code follows the verdict in every report. Errors that stop a run
 //! before it starts are printed as text whatever the report.
 
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::budget::{PropertyPlan, TimeBudget, baseline_attempts, plan};
+use crate::parallel;
 use crate::report::{
     Color, ModuleReport, Output, Painter, Report, describe_found,
     describe_outcome, format_distribution, indent, short_of_limit,
@@ -105,6 +118,8 @@ struct Settings {
     output: Output,
     /// `--color`: when the rich report is coloured.
     color: Color,
+    /// `--jobs`: how many properties run at once; one when `None`.
+    jobs: Option<usize>,
 }
 
 /// The harness's usage, printed for `--help` and after an argument
@@ -123,6 +138,8 @@ Options:
   -k, --select PATTERN       run only the properties whose descriptions
                              contain PATTERN; repeatable
   -o, --output MODE          the report: rich (the default), quiet or json
+  -j, --jobs N|auto          run N properties at once, or one per CPU
+                             (default 1); the budget is worker time
   -l, --list-modules         list the modules and exit
   -h, --help                 print this help
 
@@ -196,21 +213,13 @@ fn parse(
             "-m" | "--modules" => settings.modules.push(value("--modules")?),
             "-k" | "--select" => settings.select.push(value("--select")?),
             "--skip" => settings.skip.push(value("--skip")?),
-            "-o" | "--output" => {
-                let text = value("--output")?;
-                settings.output = Output::parse(&text).ok_or_else(|| {
-                    format!(
-                        "--output expects rich, quiet or json, got '{text}'"
-                    )
-                })?;
-            }
-            "--color" => {
-                let text = value("--color")?;
-                settings.color = Color::parse(&text).ok_or_else(|| {
-                    format!(
-                        "--color expects auto, always or never, got '{text}'"
-                    )
-                })?;
+            "-o" | "--output" | "-j" | "--jobs" | "--color" => {
+                let name = match flag.as_str() {
+                    "-o" => "--output",
+                    "-j" => "--jobs",
+                    long => long,
+                };
+                report_flag(&mut settings, name, &value(name)?)?;
             }
             "--format" | "--test-threads" => {
                 let text = value(&flag)?;
@@ -307,6 +316,45 @@ fn libtest_value(flag: &str, text: &str) -> Result<Option<bool>, String> {
     Err(format!("{flag} expects {expected}, got '{text}'"))
 }
 
+/// Set the value `text` of `flag`, one of the flags of how a run is
+/// evaluated and reported: `--output`, `--jobs` or `--color`.
+fn report_flag(
+    settings: &mut Settings,
+    flag: &str,
+    text: &str,
+) -> Result<(), String> {
+    match flag {
+        "--output" => {
+            settings.output = Output::parse(text).ok_or_else(|| {
+                format!("--output expects rich, quiet or json, got '{text}'")
+            })?;
+        }
+        "--jobs" => settings.jobs = Some(jobs(text)?),
+        _ => {
+            settings.color = Color::parse(text).ok_or_else(|| {
+                format!("--color expects auto, always or never, got '{text}'")
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// The number of jobs `text` gives: a positive count, or `auto`, one
+/// per CPU as the system reports them (one when it cannot), as
+/// minigun-py's `--jobs`.
+fn jobs(text: &str) -> Result<usize, String> {
+    if text == "auto" {
+        return Ok(std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get));
+    }
+    text.parse()
+        .ok()
+        .filter(|&jobs: &usize| jobs > 0)
+        .ok_or_else(|| {
+            format!("--jobs expects a positive integer or auto, got '{text}'")
+        })
+}
+
 /// The time budget of `seconds`, given as `text`.
 fn budget(seconds: f64, text: &str) -> Result<Duration, String> {
     let positive = || {
@@ -340,11 +388,11 @@ fn fresh_seed() -> u64 {
     rng.next_u64()
 }
 
-/// Allowances and reporting for one module of a run, or a check.
+/// The reporting of a run's properties as they run, or a check's.
 struct Reporter<'a> {
+    /// The module of the properties being reported.
     module: &'a str,
     seed: u64,
-    allowance: &'a mut dyn FnMut(&Prop) -> Allowance,
     output: Output,
     painter: Painter,
     /// The run's plans, for the attempt limits of the rich report.
@@ -388,32 +436,27 @@ impl Out {
     }
 }
 
-impl Observer for Reporter<'_> {
-    fn allowance(&mut self, prop: &Prop) -> Allowance {
-        (self.allowance)(prop)
-    }
-
-    fn on_start(&mut self, prop: &Prop) {
+impl Reporter<'_> {
+    /// The property described by `desc` starts.
+    fn start(&mut self, desc: &str) {
         if self.output == Output::Rich {
-            self.out.part(&self.painter.running(prop.desc()));
+            self.out.part(&self.painter.running(desc));
         }
     }
 
-    fn on_found(&mut self, prop: &Prop, found: &CounterExample) {
+    /// The property described by `desc` found a counterexample, about to
+    /// be shrunk.
+    fn found(&mut self, desc: &str, found: &CounterExample) {
         if self.output == Output::Rich {
-            self.out.part(&self.painter.found(prop.desc(), found));
+            self.out.part(&self.painter.found(desc, found));
             return;
         }
-        eprintln!(
-            "FOUND [{}] {} (seed {})",
-            self.module,
-            prop.desc(),
-            self.seed
-        );
-        eprintln!("{}", indent(&describe_found(prop.desc(), found)));
+        eprintln!("FOUND [{}] {desc} (seed {})", self.module, self.seed);
+        eprintln!("{}", indent(&describe_found(desc, found)));
     }
 
-    fn on_outcome(&mut self, outcome: &Outcome) {
+    /// A property's outcome.
+    fn outcome(&mut self, outcome: &Outcome) {
         self.outcomes.push(outcome.clone());
         if self.output == Output::Rich {
             let limit = short_of_limit(self.plans, outcome);
@@ -439,6 +482,96 @@ impl Observer for Reporter<'_> {
                 .line(&format!("FAIL [{}] {}", self.module, outcome.desc));
             self.out.line(&indent(&describe_outcome(outcome)));
         }
+    }
+}
+
+/// The observer of a check: its allowances and its reporter.
+struct Checker<'a> {
+    allowance: &'a mut dyn FnMut(&Prop) -> Allowance,
+    reporter: Reporter<'a>,
+}
+
+impl Observer for Checker<'_> {
+    fn allowance(&mut self, prop: &Prop) -> Allowance {
+        (self.allowance)(prop)
+    }
+
+    fn on_start(&mut self, prop: &Prop) {
+        self.reporter.start(prop.desc());
+    }
+
+    fn on_found(&mut self, prop: &Prop, found: &CounterExample) {
+        self.reporter.found(prop.desc(), found);
+    }
+
+    fn on_outcome(&mut self, outcome: &Outcome) {
+        self.reporter.outcome(outcome);
+    }
+}
+
+/// The reporting of a run's properties as [`parallel::evaluate`] hands
+/// them over, opening and closing their modules in order.
+struct RunSink<'a> {
+    reporter: Reporter<'a>,
+    /// The modules' names, in order.
+    names: Vec<&'a str>,
+    /// Each entry's module and description.
+    entries: Vec<(usize, String)>,
+    /// The number of modules opened so far.
+    opened: usize,
+    modules: Vec<ModuleReport>,
+}
+
+impl RunSink<'_> {
+    /// Close the open module, if any, and open the modules up to
+    /// `module`, through any without properties.
+    fn enter(&mut self, module: usize) {
+        while self.opened <= module {
+            self.close();
+            let name = self.names[self.opened];
+            self.reporter.module = name;
+            if self.reporter.output == Output::Rich {
+                self.reporter
+                    .out
+                    .line(&self.reporter.painter.module_start(name));
+            }
+            self.opened += 1;
+        }
+    }
+
+    /// Close the open module, if any.
+    fn close(&mut self) {
+        if self.opened == 0 || self.modules.len() == self.opened {
+            return;
+        }
+        let module = ModuleReport {
+            name: self.names[self.opened - 1].to_string(),
+            outcomes: std::mem::take(&mut self.reporter.outcomes),
+            broken: false,
+        };
+        if self.reporter.output == Output::Rich {
+            self.reporter
+                .out
+                .line(&self.reporter.painter.module_end(&module));
+        }
+        self.modules.push(module);
+    }
+}
+
+impl parallel::Sink for RunSink<'_> {
+    fn start(&mut self, entry: usize) {
+        self.enter(self.entries[entry].0);
+        let desc = self.entries[entry].1.clone();
+        self.reporter.start(&desc);
+    }
+
+    fn found(&mut self, entry: usize, example: &CounterExample) {
+        let desc = self.entries[entry].1.clone();
+        self.reporter.found(&desc, example);
+    }
+
+    fn outcome(&mut self, _: usize, outcome: Outcome) {
+        self.reporter.outcome(&outcome);
     }
 }
 
@@ -776,8 +909,9 @@ fn run_to(
         out.line(&painter.header(seed, settings.time_budget, &plans));
     }
     report_broken(out);
-    let modules =
-        evaluate_modules(&specs, seed, settings, &plans, painter, out);
+    let modules = evaluate_modules(
+        &modules, &specs, seed, settings, &plans, painter, out,
+    );
     finish(&report(modules, plans), output, painter, out)
 }
 
@@ -807,9 +941,12 @@ fn finish(
     report.holds()
 }
 
-/// Evaluate each module's specification within the run's budget,
-/// reporting as `settings.output` asks.
+/// Evaluate the properties of `specs`, built by `modules`, within the
+/// run's budget, `settings.jobs` at once, reporting as `settings.output`
+/// asks.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_modules(
+    modules: &[Module],
     specs: &[(&str, Spec)],
     seed: u64,
     settings: &Settings,
@@ -817,37 +954,55 @@ fn evaluate_modules(
     painter: Painter,
     out: &mut Out,
 ) -> Vec<ModuleReport> {
-    let mut budget = TimeBudget::new(settings.time_budget, plans, 1);
-    let mut allowance = |prop: &Prop| budget.allowance(prop.desc());
-    let mut modules = Vec::new();
-    let rich = settings.output == Output::Rich;
-    for (name, spec) in specs {
-        if rich {
-            out.line(&painter.module_start(name));
+    let jobs = settings.jobs.unwrap_or(1);
+    let mut entries = Vec::new();
+    let mut owners = Vec::new();
+    for (index, (name, spec)) in specs.iter().enumerate() {
+        let build = modules
+            .iter()
+            .find(|(module, _)| module == name)
+            .expect("each specification was built by a module")
+            .1;
+        for (prop, negated) in specify::leaves(spec) {
+            entries.push(parallel::Entry {
+                module: index,
+                build,
+                desc: prop.desc().to_string(),
+                negated,
+            });
+            owners.push((index, prop.desc().to_string()));
         }
-        let mut reporter = Reporter {
-            module: name,
+    }
+    let budget =
+        RefCell::new(TimeBudget::new(settings.time_budget, plans, jobs));
+    let mut sink = RunSink {
+        reporter: Reporter {
+            module: "",
             seed,
-            allowance: &mut allowance,
             output: settings.output,
             painter,
             plans,
-            out: &mut *out,
+            out,
             outcomes: Vec::new(),
-        };
-        specify::evaluate(seed, spec, &mut reporter)
-            .expect("descriptions were checked unique across the run");
-        let module = ModuleReport {
-            name: (*name).to_string(),
-            outcomes: reporter.outcomes,
-            broken: false,
-        };
-        if rich {
-            out.line(&painter.module_end(&module));
-        }
-        modules.push(module);
+        },
+        names: specs.iter().map(|(name, _)| *name).collect(),
+        entries: owners,
+        opened: 0,
+        modules: Vec::new(),
+    };
+    parallel::evaluate(
+        seed,
+        &entries,
+        jobs,
+        &mut |desc| budget.borrow_mut().allowance(desc),
+        &mut |desc| budget.borrow_mut().finished(desc),
+        &mut sink,
+    );
+    if !specs.is_empty() {
+        sink.enter(specs.len() - 1);
     }
-    modules
+    sink.close();
+    sink.modules
 }
 
 /// Check a specification inside an ordinary `#[test]`, with a fresh seed.
@@ -893,25 +1048,33 @@ pub fn check_with_seed(spec: impl Into<Spec>, seed: u64) {
         deadline: None,
         shrink_deadline: None,
     };
-    let mut reporter = Reporter {
-        module: "check",
-        seed,
+    let mut out = Out::Stdout;
+    let mut checker = Checker {
         allowance: &mut allowance,
-        output: Output::Plain,
-        painter: Painter {
-            styled: false,
-            width: 80,
+        reporter: Reporter {
+            module: "check",
+            seed,
+            output: Output::Plain,
+            painter: Painter {
+                styled: false,
+                width: 80,
+            },
+            plans: &[],
+            out: &mut out,
+            outcomes: Vec::new(),
         },
-        plans: &[],
-        out: &mut Out::Stdout,
-        outcomes: Vec::new(),
     };
-    match specify::evaluate(seed, &spec, &mut reporter) {
+    match specify::evaluate(seed, &spec, &mut checker) {
         Err(error) => panic!("{error}"),
         Ok(false) => panic!(
             "{} of the specification's properties failed; reproduce with \
              minigun::check_with_seed(spec, {seed})",
-            reporter.outcomes.iter().filter(|o| !o.holds).count()
+            checker
+                .reporter
+                .outcomes
+                .iter()
+                .filter(|o| !o.holds)
+                .count()
         ),
         Ok(true) => {}
     }
@@ -1005,6 +1168,18 @@ mod tests {
                 ..Settings::default()
             }
         );
+        // --jobs takes a positive count or auto.
+        assert_eq!(run(&["-j", "3"]).jobs, Some(3));
+        assert!(run(&["--jobs=auto"]).jobs.is_some_and(|jobs| jobs >= 1));
+        assert_eq!(run(&[]).jobs, None);
+        for bad in ["0", "-1", "many"] {
+            assert_eq!(
+                parsed(&["--jobs", bad]),
+                Err(format!(
+                    "--jobs expects a positive integer or auto, got '{bad}'"
+                ))
+            );
+        }
         // --color chooses the rich report's colour.
         assert_eq!(run(&["--color=never"]).color, Color::Never);
         assert_eq!(run(&["--color", "always"]).color, Color::Always);
@@ -1420,5 +1595,47 @@ mod tests {
             &text,
             &["--ignored runs none", "All 0 tests passed"]
         ));
+    }
+
+    fn several() -> Spec {
+        crate::conj![
+            crate::prop("one", crate::generate::int_range(0, 9), |_: i32| true)
+                .attempts(30),
+            crate::prop("two", crate::generate::int_range(0, 99), |x: i32| {
+                x < 50
+            })
+            .attempts(300),
+        ]
+    }
+
+    #[test]
+    fn jobs_change_neither_the_report_order_nor_the_outcomes() {
+        let modules: [Module; 3] =
+            [("a", several), ("b", holding), ("c", failing)];
+        let quiet = |jobs: &str| {
+            rich_run(&modules, &["--seed", "3", "-j", jobs, "-o", "quiet"])
+        };
+        assert_eq!(quiet("1"), quiet("4"));
+        let (holds, text) = rich_run(&modules, &["--seed", "3", "-j", "4"]);
+        assert!(!holds);
+        assert!(
+            in_order(
+                &text,
+                &[
+                    "Testing module: a",
+                    "Running: one PASS (30 attempts",
+                    "Running: two counter example found",
+                    "1 FAILED (1/2 tests",
+                    "Testing module: b",
+                    "Running: holds PASS",
+                    "ALL PASSED (1/1 tests",
+                    "Testing module: c",
+                    "Running: fails counter example found",
+                    "1 FAILED (0/1 tests",
+                    "Tests: FAIL",
+                ]
+            ),
+            "{text}"
+        );
     }
 }
