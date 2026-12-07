@@ -1,0 +1,10 @@
+Tests: FAIL
+FAIL [m] fails 'x'
+  A test case of "fails 'x'" failed with the following counter example:
+  x = 3
+  xs = [1, 2]
+  Reproduce with: --seed 42 --modules=m --select='fails '"'"'x'"'"''
+FAIL [m] errs
+  Property "errs" did not reach its coverage
+  Reproduce with: --seed 42 --modules=m --select=errs
+Reproduce with: --seed 42

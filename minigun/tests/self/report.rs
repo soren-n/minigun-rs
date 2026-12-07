@@ -1,4 +1,4 @@
-//! Properties of runs and their reports.
+//! Properties of reports.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -6,7 +6,7 @@ use std::time::Duration;
 use minigun::generate::{
     bounded_btree_maps, bounded_btree_sets, int_range, strings,
 };
-use minigun::run::format_distribution;
+use minigun::report::{format_distribution, reproduce_flags};
 use minigun::search::Coverage;
 use minigun::specify::Outcome;
 use minigun::{Spec, conj, prop};
@@ -98,6 +98,46 @@ fn distribution(
         })
 }
 
+/// The words a POSIX shell reads from `line`, for the text
+/// `reproduce_flags` writes: plain characters, and single- and
+/// double-quoted strings, separated by spaces; `None` for a
+/// double-quoted string holding a character a shell would expand there.
+fn words(line: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = None::<String>;
+    let mut quote = None::<char>;
+    for c in line.chars() {
+        match (quote, c) {
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_with(String::new);
+            }
+            (Some(open), c) if c == open => quote = None,
+            (Some('"'), '$' | '`' | '\\' | '!') => return None,
+            (None, ' ') => words.extend(word.take()),
+            (_, c) => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    words.extend(word);
+    Some(words)
+}
+
+#[prop(
+    "reproduce flags read back as the seed, module and description",
+    seed = int_range(0u64, u64::MAX),
+    module = strings("ab_ -'"),
+    desc = strings("ab \"'\\$-\u{e9}\n")
+)]
+fn reproduce(seed: u64, module: String, desc: String) -> bool {
+    words(&reproduce_flags(seed, &module, &desc))
+        == Some(vec![
+            "--seed".to_string(),
+            seed.to_string(),
+            format!("--modules={module}"),
+            format!("--select={desc}"),
+        ])
+}
+
 pub fn spec() -> Spec {
-    conj![distribution()]
+    conj![distribution(), reproduce()]
 }

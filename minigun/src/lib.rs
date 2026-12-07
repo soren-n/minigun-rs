@@ -21,6 +21,8 @@
 //!   function of its arguments.
 //! - [`budget`]: the attempt policy and the time budget.
 //! - [`run`]: the harness behind [`main!`], and [`check`].
+//! - [`report`]: how a run writes its outcomes: the rich, quiet and JSON
+//!   reports.
 //!
 //! A test target that runs properties declares `harness = false` and
 //! takes its `main` from [`main!`]:
@@ -72,6 +74,7 @@ pub mod cardinality;
 pub mod float;
 pub mod generate;
 pub mod integer;
+pub mod report;
 pub mod rng;
 pub mod run;
 pub mod search;

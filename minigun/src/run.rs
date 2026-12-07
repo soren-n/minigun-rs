@@ -12,6 +12,8 @@
 //! - `-k`, `--select PATTERN`: run only the properties whose descriptions
 //!   contain one of the patterns; repeatable. With `--seed`, a selected
 //!   property draws the same values as in the full run;
+//! - `-o`, `--output MODE`: the report, `rich` (the default), `quiet`
+//!   or `json` (see [`report`](crate::report));
 //! - `-l`, `--list-modules`: list the modules and exit.
 //!
 //! `-m` and `-k` take one value each time they are given, where
@@ -49,21 +51,27 @@
 //! `--list-modules` refuse filters and selections, and any other flag
 //! is an error.
 //!
-//! Counterexamples are announced on stderr as they are
-//! found; failures, and the label distributions of properties that
-//! label their attempts, are printed on stdout when their property ends;
-//! the last line is the verdict, `Tests: PASS` or `Tests: FAIL`, and the
-//! exit code follows it.
+//! Counterexamples are announced on stderr as they are found. In the
+//! rich report, failures, with the flags that reproduce them, and the
+//! label distributions of properties that label their attempts, are
+//! printed on stdout when their property ends, and the last line is the
+//! verdict, `Tests: PASS` or `Tests: FAIL`. The exit code follows the
+//! verdict in every report. Errors that stop a run before it starts are
+//! printed as text whatever the report.
 
 use std::fmt::Write as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::process::ExitCode;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::budget::{TimeBudget, baseline_attempts, plan};
-use crate::search::{CounterExample, Failure};
+use crate::budget::{PropertyPlan, TimeBudget, baseline_attempts, plan};
+use crate::report::{
+    ModuleReport, Output, Report, describe_found, describe_outcome,
+    format_distribution, indent, reproduce_flags,
+};
+use crate::search::CounterExample;
 use crate::specify::{
-    self, Allowance, Observer, Outcome, Prop, Spec, SpecificationError, general,
+    self, Allowance, Observer, Outcome, Prop, Spec, SpecificationError,
 };
 
 /// A module of a run: its name and the function that builds its
@@ -93,6 +101,8 @@ struct Settings {
     /// `--ignored`: run only the ignored properties, of which there are
     /// none.
     ignored: bool,
+    /// `--output`: the report.
+    output: Output,
 }
 
 /// The harness's usage, printed for `--help` and after an argument
@@ -110,6 +120,7 @@ Options:
   -m, --modules NAME         run only this module; repeatable
   -k, --select PATTERN       run only the properties whose descriptions
                              contain PATTERN; repeatable
+  -o, --output MODE          the report: rich (the default), quiet or json
   -l, --list-modules         list the modules and exit
   -h, --help                 print this help
 
@@ -182,6 +193,14 @@ fn parse(
             "-m" | "--modules" => settings.modules.push(value("--modules")?),
             "-k" | "--select" => settings.select.push(value("--select")?),
             "--skip" => settings.skip.push(value("--skip")?),
+            "-o" | "--output" => {
+                let text = value("--output")?;
+                settings.output = Output::parse(&text).ok_or_else(|| {
+                    format!(
+                        "--output expects rich, quiet or json, got '{text}'"
+                    )
+                })?;
+            }
             "--format" | "--color" | "--test-threads" => {
                 let text = value(&flag)?;
                 if let Some(format) = libtest_value(&flag, &text)? {
@@ -314,148 +333,16 @@ fn fresh_seed() -> u64 {
     rng.next_u64()
 }
 
-/// The text of a failure, after "A test case of "desc" ".
-fn describe_failure_kind(failure: &Failure) -> String {
-    match failure {
-        Failure::False => "failed".to_string(),
-        Failure::Err(error) => format!("returned Err({error})"),
-        Failure::Panic {
-            location: Some(location),
-            message,
-        } => format!("panicked at {location}: {message}"),
-        Failure::Panic {
-            location: None,
-            message,
-        } => format!("panicked: {message}"),
-    }
-}
-
-/// A counterexample's arguments as `name = value` lines, a value of
-/// several lines indented below its name, as minigun-py's
-/// `format_arguments`; the arguments as one value when the property does
-/// not name them.
-#[must_use]
-pub fn format_arguments(example: &CounterExample) -> String {
-    if example.arguments.is_empty() {
-        return example.args.clone();
-    }
-    example
-        .arguments
-        .iter()
-        .map(|argument| match &argument.pretty {
-            Some(pretty) => format!("{} =\n{}", argument.name, indent(pretty)),
-            None => format!("{} = {}", argument.name, argument.value),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// One paragraph announcing a counterexample found, before shrinking.
-fn describe_found(desc: &str, example: &CounterExample) -> String {
-    format!(
-        "A test case of \"{desc}\" {} on attempt {}; shrinking the counter \
-         example:\n{}",
-        describe_failure_kind(&example.failure),
-        example.attempt + 1,
-        format_arguments(example)
-    )
-}
-
-/// Why an outcome did not hold: its error, its counterexample, or both.
-fn describe_outcome(outcome: &Outcome) -> String {
-    let mut paragraphs = Vec::new();
-    if let Some(error) = &outcome.error {
-        paragraphs.push(error.clone());
-    }
-    if let Some(example) = &outcome.counter_example {
-        let mut text = match &example.failure {
-            Failure::False => format!(
-                "A test case of \"{}\" failed with the following counter \
-                 example:\n{}",
-                outcome.desc,
-                format_arguments(example)
-            ),
-            failure => format!(
-                "A test case of \"{}\" {}\n{}",
-                outcome.desc,
-                describe_failure_kind(failure),
-                format_arguments(example)
-            ),
-        };
-        if !example.minimal {
-            let _ = write!(
-                text,
-                "\nShrinking stopped at the time budget after {} steps; the \
-                 counter example may not be minimal.",
-                example.shrinks
-            );
-        }
-        paragraphs.push(text);
-    }
-    if paragraphs.is_empty() {
-        return format!("Property \"{}\" did not hold", outcome.desc);
-    }
-    paragraphs.join("\n")
-}
-
-/// The labels of a property's tested attempts as `percent label (count)`
-/// lines, most frequent first, each covered label with its requirement,
-/// as minigun-py writes them; `None` when the law gave no labels and
-/// required no coverage.
-///
-/// ```text
-///  62.0% non-empty (62)
-///  38.0% empty (38), required 25%
-/// ```
-#[must_use]
-#[allow(clippy::cast_precision_loss)]
-pub fn format_distribution(outcome: &Outcome) -> Option<String> {
-    let mut names: Vec<&str> =
-        outcome.labels.keys().map(String::as_str).collect();
-    for required in &outcome.coverage {
-        if !outcome.labels.contains_key(&required.name) {
-            names.push(&required.name);
-        }
-    }
-    if names.is_empty() {
-        return None;
-    }
-    let count = |name: &str| outcome.labels.get(name).copied().unwrap_or(0);
-    names.sort_by(|a, b| count(b).cmp(&count(a)).then_with(|| a.cmp(b)));
-    let evaluations = outcome.evaluations();
-    let lines: Vec<String> = names
-        .into_iter()
-        .map(|name| {
-            let hits = count(name);
-            let share = if evaluations == 0 {
-                0.0
-            } else {
-                100.0 * hits as f64 / evaluations as f64
-            };
-            let mut line = format!("{share:5.1}% {name} ({hits})");
-            if let Some(required) = outcome
-                .coverage
-                .iter()
-                .find(|required| required.name == name)
-            {
-                let _ = write!(
-                    line,
-                    ", required {}%",
-                    general(100.0 * required.fraction)
-                );
-            }
-            line
-        })
-        .collect();
-    Some(lines.join("\n"))
-}
-
-/// Allowances and plain reporting for one module of a run.
+/// Allowances and reporting for one module of a run, or a check.
 struct Reporter<'a> {
     module: &'a str,
     seed: u64,
     allowance: &'a mut dyn FnMut(&Prop) -> Allowance,
-    failed: usize,
+    output: Output,
+    /// Whether a failure is printed with the flags that reproduce it, as
+    /// in a run (a check names its seed instead).
+    reproduce: bool,
+    outcomes: Vec<Outcome>,
 }
 
 impl Observer for Reporter<'_> {
@@ -474,6 +361,10 @@ impl Observer for Reporter<'_> {
     }
 
     fn on_outcome(&mut self, outcome: &Outcome) {
+        self.outcomes.push(outcome.clone());
+        if self.output != Output::Rich {
+            return;
+        }
         if let Some(distribution) = format_distribution(outcome) {
             println!(
                 "LABELS [{}] {} ({} tested)",
@@ -484,9 +375,14 @@ impl Observer for Reporter<'_> {
             println!("{}", indent(&distribution));
         }
         if !outcome.holds {
-            self.failed += 1;
             println!("FAIL [{}] {}", self.module, outcome.desc);
             println!("{}", indent(&describe_outcome(outcome)));
+            if self.reproduce {
+                println!(
+                    "  Reproduce with: {}",
+                    reproduce_flags(self.seed, self.module, &outcome.desc)
+                );
+            }
         }
     }
 }
@@ -494,14 +390,6 @@ impl Observer for Reporter<'_> {
 /// `count` and the noun in its number, as minigun-py's `_plural`.
 fn plural(count: usize, noun: &str, nouns: &str) -> String {
     format!("{count} {}", if count == 1 { noun } else { nouns })
-}
-
-/// Every line of `text`, indented by two spaces.
-fn indent(text: &str) -> String {
-    text.lines()
-        .map(|line| format!("  {line}"))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// The specification of each module, or the message of the panic that
@@ -741,7 +629,9 @@ fn refuse((errors, note): Refusal) -> bool {
 
 /// Run `modules` with `settings`; whether every module holds.
 fn run(modules: &[Module], settings: &Settings) -> bool {
+    let started = Instant::now();
     let seed = settings.seed.unwrap_or_else(fresh_seed);
+    let output = settings.output;
     let modules = match select_modules(modules, &settings.modules) {
         Ok(modules) => modules,
         Err(refusal) => return refuse(refusal),
@@ -755,9 +645,16 @@ fn run(modules: &[Module], settings: &Settings) -> bool {
         .iter()
         .filter_map(|(name, spec)| Some((*name, spec.as_ref().ok()?.clone())))
         .collect();
+    // On stderr under quiet and JSON, so stdout holds their report.
     let report_broken = || {
         for (name, message) in &broken {
-            println!("BROKEN [{name}] its spec() panicked: {message}");
+            let line =
+                format!("BROKEN [{name}] its spec() panicked: {message}");
+            if output == Output::Rich {
+                println!("{line}");
+            } else {
+                eprintln!("{line}");
+            }
         }
     };
     let all: Vec<Spec> = specs.iter().map(|(_, spec)| spec.clone()).collect();
@@ -772,41 +669,99 @@ fn run(modules: &[Module], settings: &Settings) -> bool {
             return refuse((errors, None));
         }
     };
+    // The modules run, broken ones included, in their declared order.
+    let report = |modules: Vec<ModuleReport>, plans| {
+        let mut modules = modules.into_iter().peekable();
+        let modules = built
+            .iter()
+            .filter_map(|(name, spec)| match spec {
+                Err(_) => Some(ModuleReport {
+                    name: (*name).to_string(),
+                    outcomes: Vec::new(),
+                    broken: true,
+                }),
+                Ok(_) => modules.next_if(|module| module.name == *name),
+            })
+            .collect();
+        Report {
+            seed,
+            time_budget: settings.time_budget,
+            plans,
+            modules,
+            started,
+        }
+    };
     if settings.ignored {
         // A broken module fails the run whatever runs.
         report_broken();
-        println!("minigun: no property is ignored, so --ignored runs none");
-        return verdict(broken.is_empty(), seed);
+        if output == Output::Rich {
+            println!("minigun: no property is ignored, so --ignored runs none");
+        }
+        return finish(&report(Vec::new(), Vec::new()), output);
     }
     let props: Vec<Prop> = specs
         .iter()
         .flat_map(|(_, spec)| specify::collect(spec).into_iter().cloned())
         .collect();
-    println!(
-        "minigun: seed {seed}, time budget {:.1}s, {} in {}",
-        settings.time_budget.as_secs_f64(),
-        plural(props.len(), "property", "properties"),
-        plural(specs.len() + broken.len(), "module", "modules"),
-    );
+    if output == Output::Rich {
+        println!(
+            "minigun: seed {seed}, time budget {:.1}s, {} in {}",
+            settings.time_budget.as_secs_f64(),
+            plural(props.len(), "property", "properties"),
+            plural(specs.len() + broken.len(), "module", "modules"),
+        );
+    }
     report_broken();
-    let broken = broken.len();
     let prop_refs: Vec<&Prop> = props.iter().collect();
-    let mut budget =
-        TimeBudget::new(settings.time_budget, &plan(&prop_refs), 1);
+    let plans = plan(&prop_refs);
+    let modules = evaluate_modules(&specs, seed, settings, &plans);
+    finish(&report(modules, plans), output)
+}
+
+/// Print the end of a run's report; whether the run holds.
+fn finish(report: &Report, output: Output) -> bool {
+    match output {
+        Output::Rich => {
+            verdict(report.holds(), report.seed);
+        }
+        Output::Quiet => println!("{}", report.quiet()),
+        Output::Json => println!(
+            "{}",
+            report.json(SystemTime::now(), report.started.elapsed())
+        ),
+    }
+    report.holds()
+}
+
+/// Evaluate each module's specification within the run's budget,
+/// reporting as `settings.output` asks.
+fn evaluate_modules(
+    specs: &[(&str, Spec)],
+    seed: u64,
+    settings: &Settings,
+    plans: &[PropertyPlan],
+) -> Vec<ModuleReport> {
+    let mut budget = TimeBudget::new(settings.time_budget, plans, 1);
     let mut allowance = |prop: &Prop| budget.allowance(prop.desc());
-    let mut holds = broken == 0;
-    for (name, spec) in &specs {
+    let mut modules = Vec::new();
+    for (name, spec) in specs {
         let mut reporter = Reporter {
             module: name,
             seed,
             allowance: &mut allowance,
-            failed: 0,
+            output: settings.output,
+            reproduce: true,
+            outcomes: Vec::new(),
         };
-        let module_holds = specify::evaluate(seed, spec, &mut reporter)
+        specify::evaluate(seed, spec, &mut reporter)
             .expect("descriptions were checked unique across the run");
-        holds &= module_holds;
+        modules.push(ModuleReport {
+            name: (*name).to_string(),
+            outcomes: reporter.outcomes,
+            broken: false,
+        });
     }
-    verdict(holds, seed)
+    modules
 }
 
 /// Print the verdict line and, on failure, how to reproduce the run.
@@ -867,14 +822,16 @@ pub fn check_with_seed(spec: impl Into<Spec>, seed: u64) {
         module: "check",
         seed,
         allowance: &mut allowance,
-        failed: 0,
+        output: Output::Rich,
+        reproduce: false,
+        outcomes: Vec::new(),
     };
     match specify::evaluate(seed, &spec, &mut reporter) {
         Err(error) => panic!("{error}"),
         Ok(false) => panic!(
             "{} of the specification's properties failed; reproduce with \
              minigun::check_with_seed(spec, {seed})",
-            reporter.failed
+            reporter.outcomes.iter().filter(|o| !o.holds).count()
         ),
         Ok(true) => {}
     }
@@ -883,13 +840,10 @@ pub fn check_with_seed(spec: impl Into<Spec>, seed: u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Module, Parsed, Settings, describe_outcome, format_distribution, parse,
-        select_modules, select_properties,
+        Module, Output, Parsed, Settings, parse, select_modules,
+        select_properties,
     };
-    use crate::search::{Argument, CounterExample, Coverage, Failure};
-    use crate::specify::Outcome;
     use crate::specify::{self, Spec};
-    use std::collections::BTreeMap;
     use std::time::Duration;
 
     fn parsed(args: &[&str]) -> Result<Parsed, String> {
@@ -1158,6 +1112,24 @@ mod tests {
     }
 
     #[test]
+    fn the_report_is_chosen_with_output() {
+        let output = |args: &[&str]| match parsed(args) {
+            Ok(Parsed::Run(settings)) => Ok(settings.output),
+            Ok(other) => panic!("not a run: {other:?}"),
+            Err(error) => Err(error),
+        };
+        assert_eq!(output(&[]), Ok(Output::Rich));
+        assert_eq!(output(&["-o", "quiet"]), Ok(Output::Quiet));
+        assert_eq!(output(&["--output=json"]), Ok(Output::Json));
+        assert_eq!(output(&["--output", "rich"]), Ok(Output::Rich));
+        assert_eq!(
+            output(&["-o", "junit"]),
+            Err("--output expects rich, quiet or json, got 'junit'".into())
+        );
+        assert_eq!(output(&["-o"]), Err("--output requires a value".into()));
+    }
+
+    #[test]
     fn bad_arguments_are_errors() {
         for (args, message) in [
             (&["--seed"][..], "--seed requires a value"),
@@ -1233,121 +1205,6 @@ mod tests {
         ] {
             assert_eq!(parsed(args), Err(message.to_string()), "{args:?}");
         }
-    }
-
-    #[test]
-    fn failures_are_described_as_minigun_py_describes_them() {
-        let outcome = |failure: Failure, minimal: bool| Outcome {
-            desc: "p".into(),
-            negated: false,
-            holds: false,
-            duration: Duration::ZERO,
-            attempts: 1,
-            discards: 0,
-            counter_example: Some(CounterExample {
-                args: "3".into(),
-                arguments: Vec::new(),
-                attempt: 0,
-                failure,
-                shrinks: 2,
-                minimal,
-                path: vec![],
-                path_arguments: vec![],
-            }),
-            error: None,
-            labels: BTreeMap::new(),
-            coverage: Vec::new(),
-        };
-        assert_eq!(
-            describe_outcome(&outcome(Failure::False, true)),
-            "A test case of \"p\" failed with the following counter example:\n3"
-        );
-        assert_eq!(
-            describe_outcome(&outcome(Failure::Err("\"no\"".into()), false)),
-            "A test case of \"p\" returned Err(\"no\")\n3\nShrinking stopped at \
-             the time budget after 2 steps; the counter example may not be \
-             minimal."
-        );
-        let panic = Failure::Panic {
-            location: Some("a.rs:1:2".into()),
-            message: "boom".into(),
-        };
-        assert_eq!(
-            describe_outcome(&outcome(panic, true)),
-            "A test case of \"p\" panicked at a.rs:1:2: boom\n3"
-        );
-    }
-
-    #[test]
-    fn named_arguments_are_written_as_minigun_py_writes_them() {
-        let example = CounterExample {
-            args: "(3, [1, 2])".into(),
-            arguments: vec![
-                Argument {
-                    name: "x".into(),
-                    value: "3".into(),
-                    pretty: None,
-                },
-                Argument {
-                    name: "xs".into(),
-                    value: "[1, 2]".into(),
-                    pretty: Some("[\n    1,\n    2,\n]".into()),
-                },
-            ],
-            attempt: 0,
-            failure: Failure::False,
-            shrinks: 0,
-            minimal: true,
-            path: vec![],
-            path_arguments: vec![],
-        };
-        assert_eq!(
-            super::format_arguments(&example),
-            "x = 3\nxs =\n  [\n      1,\n      2,\n  ]"
-        );
-        let unnamed = CounterExample {
-            arguments: Vec::new(),
-            ..example
-        };
-        assert_eq!(super::format_arguments(&unnamed), "(3, [1, 2])");
-    }
-
-    #[test]
-    fn distributions_are_written_as_minigun_py_writes_them() {
-        let mut outcome = Outcome {
-            desc: "p".into(),
-            negated: false,
-            holds: true,
-            duration: Duration::ZERO,
-            attempts: 103,
-            discards: 3,
-            counter_example: None,
-            error: None,
-            labels: BTreeMap::new(),
-            coverage: Vec::new(),
-        };
-        assert_eq!(format_distribution(&outcome), None);
-        outcome.labels = BTreeMap::from([
-            ("non-empty".into(), 62),
-            ("empty".into(), 38),
-            ("b".into(), 0),
-        ]);
-        outcome.coverage = vec![
-            Coverage {
-                name: "empty".into(),
-                fraction: 0.25,
-            },
-            Coverage {
-                name: "never".into(),
-                fraction: 1.0 / 3.0,
-            },
-        ];
-        // minigun-py's format_distribution of the same outcome.
-        assert_eq!(
-            format_distribution(&outcome).unwrap(),
-            " 62.0% non-empty (62)\n 38.0% empty (38), required 25%\n  \
-             0.0% b (0)\n  0.0% never (0), required 33.3333%"
-        );
     }
 
     #[test]

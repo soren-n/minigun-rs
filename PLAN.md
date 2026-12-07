@@ -426,11 +426,33 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   each search and restored after it, so a search run by a law keeps its
   labels apart; shrunk candidates' labels are not recorded. Coverage
   requirements keep the order they were first made (`Vec<Coverage>`),
-  labels are a `BTreeMap`. Until the reporters land, the runner and
-  `check` print a `LABELS [module] desc (N tested)` block per labelled
-  property, in minigun-py's distribution format. The JSON report must
-  write `coverage` as an object in first-made order, as minigun-py's
-  dict, and `labels` as an object.
+  labels are a `BTreeMap`. The rich report and `check` print a
+  `LABELS [module] desc (N tested)` block per labelled property, in
+  minigun-py's distribution format. The JSON report writes `coverage`
+  as an object in first-made order, as minigun-py's dict, and `labels`
+  as an object.
+- Decided in phase 4: the JSON report is written by hand, not with
+  `serde_json` (which the dependency rules allow): it needs objects in
+  insertion order (`serde_json`'s `preserve_order` brings `indexmap`)
+  and Python's float text; the hand-written writer formats as
+  `json.dumps(..., indent=2)` does, with no dependency (a golden test
+  compares it with minigun-py's reporter on the same data; floats differ
+  only in ties above about 1e12, which a report never holds). Fields
+  minigun-py fills from regressions files and change selection
+  (`replayed`, `stale`, `recorded`, `changes`, a counterexample's
+  `seed`) are written empty until those land. A counterexample of a
+  property that does not name its arguments has one, keyed `_0`;
+  `exception` holds the failure's text (`panicked at ...: message`,
+  `returned Err(...)`) where minigun-py writes `Type: message`. The
+  timestamp is in UTC (`+00:00`), since std has no local time zone.
+  minigun-py stops on a broken module; minigun-rs runs the rest and
+  fails the run, writing the module as a failing entry without tests
+  (`config.modules` keeps the declared order) and its message on stderr
+  under `quiet` and `json`. Smaller differences: `labels` are written
+  sorted (minigun-py's in first-seen order), `coverage` fractions always
+  as floats, and `config.time_budget` as the `Duration` it became. The
+  `run` module has no self-test module: its parser and selection are
+  unit tests, and its reports are the `report` self-tests.
 - Decided in phase 4: `-m` and `-k` take one value per occurrence and
   repeat (minigun-py's `nargs="+"` would make `-m a sort` ambiguous next
   to cargo's positional filter). A positional filter is a `--select`

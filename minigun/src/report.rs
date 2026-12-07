@@ -1,0 +1,1033 @@
+//! Reports: how a run writes its outcomes.
+//!
+//! The harness writes one of three reports, chosen with `-o` or
+//! `--output`:
+//!
+//! - `rich`, the default: the run header, then each property's label
+//!   distribution and failure as it ends, each failure with the flags
+//!   that reproduce it, and the verdict;
+//! - `quiet`: the verdict, then each failure, why it failed and the flags
+//!   that reproduce it;
+//! - `json`: one JSON document with minigun-py's schema, printed at the
+//!   end.
+//!
+//! In every report, counterexamples are announced on stderr as they are
+//! found, before they are shrunk; under `quiet` and `json`, broken
+//! modules are reported on stderr too, so stdout holds the report alone
+//! (errors that stop a run before it starts are printed as text in
+//! every report). The rich report is plain text for now; minigun-py's is
+//! styled.
+
+use std::fmt::Write as _;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::budget::PropertyPlan;
+use crate::search::{CounterExample, Failure};
+use crate::specify::{Outcome, general};
+
+/// A run's report, `-o`/`--output`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Output {
+    /// The run header, distributions and failures as properties end, and
+    /// the verdict.
+    #[default]
+    Rich,
+    /// The verdict, then each failure.
+    Quiet,
+    /// One JSON document, printed at the end.
+    Json,
+}
+
+impl Output {
+    /// The report `text` names: `rich`, `quiet` or `json`.
+    pub(crate) fn parse(text: &str) -> Option<Output> {
+        match text {
+            "rich" => Some(Output::Rich),
+            "quiet" => Some(Output::Quiet),
+            "json" => Some(Output::Json),
+            _ => None,
+        }
+    }
+}
+
+/// The text of a failure, after "A test case of "desc" ".
+pub(crate) fn describe_failure_kind(failure: &Failure) -> String {
+    match failure {
+        Failure::False => "failed".to_string(),
+        Failure::Err(error) => format!("returned Err({error})"),
+        Failure::Panic {
+            location: Some(location),
+            message,
+        } => format!("panicked at {location}: {message}"),
+        Failure::Panic {
+            location: None,
+            message,
+        } => format!("panicked: {message}"),
+    }
+}
+
+/// A counterexample's arguments as `name = value` lines, a value of
+/// several lines indented below its name, as minigun-py's
+/// `format_arguments`; the arguments as one value when the property does
+/// not name them.
+#[must_use]
+pub fn format_arguments(example: &CounterExample) -> String {
+    if example.arguments.is_empty() {
+        return example.args.clone();
+    }
+    example
+        .arguments
+        .iter()
+        .map(|argument| match &argument.pretty {
+            Some(pretty) => format!("{} =\n{}", argument.name, indent(pretty)),
+            None => format!("{} = {}", argument.name, argument.value),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// One paragraph announcing a counterexample found, before shrinking.
+pub(crate) fn describe_found(desc: &str, example: &CounterExample) -> String {
+    format!(
+        "A test case of \"{desc}\" {} on attempt {}; shrinking the counter \
+         example:\n{}",
+        describe_failure_kind(&example.failure),
+        example.attempt + 1,
+        format_arguments(example)
+    )
+}
+
+/// Why an outcome did not hold: its error, its counterexample, or both,
+/// a paragraph each, as minigun-py's `describe_failure`.
+#[must_use]
+pub fn describe_outcome(outcome: &Outcome) -> String {
+    let mut paragraphs = Vec::new();
+    if let Some(error) = &outcome.error {
+        paragraphs.push(error.clone());
+    }
+    if let Some(example) = &outcome.counter_example {
+        let mut text = match &example.failure {
+            Failure::False => format!(
+                "A test case of \"{}\" failed with the following counter \
+                 example:\n{}",
+                outcome.desc,
+                format_arguments(example)
+            ),
+            failure => format!(
+                "A test case of \"{}\" {}\n{}",
+                outcome.desc,
+                describe_failure_kind(failure),
+                format_arguments(example)
+            ),
+        };
+        if !example.minimal {
+            let _ = write!(
+                text,
+                "\nShrinking stopped at the time budget after {} steps; the \
+                 counter example may not be minimal.",
+                example.shrinks
+            );
+        }
+        paragraphs.push(text);
+    }
+    if paragraphs.is_empty() {
+        return format!("Property \"{}\" did not hold", outcome.desc);
+    }
+    paragraphs.join("\n")
+}
+
+/// The labels of a property's tested attempts as `percent label (count)`
+/// lines, most frequent first, each covered label with its requirement,
+/// as minigun-py writes them; `None` when the law gave no labels and
+/// required no coverage.
+///
+/// ```text
+///  62.0% non-empty (62)
+///  38.0% empty (38), required 25%
+/// ```
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn format_distribution(outcome: &Outcome) -> Option<String> {
+    let mut names: Vec<&str> =
+        outcome.labels.keys().map(String::as_str).collect();
+    for required in &outcome.coverage {
+        if !outcome.labels.contains_key(&required.name) {
+            names.push(&required.name);
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let count = |name: &str| outcome.labels.get(name).copied().unwrap_or(0);
+    names.sort_by(|a, b| count(b).cmp(&count(a)).then_with(|| a.cmp(b)));
+    let evaluations = outcome.evaluations();
+    let lines: Vec<String> = names
+        .into_iter()
+        .map(|name| {
+            let hits = count(name);
+            let share = if evaluations == 0 {
+                0.0
+            } else {
+                100.0 * hits as f64 / evaluations as f64
+            };
+            let mut line = format!("{share:5.1}% {name} ({hits})");
+            if let Some(required) = outcome
+                .coverage
+                .iter()
+                .find(|required| required.name == name)
+            {
+                let _ = write!(
+                    line,
+                    ", required {}%",
+                    general(100.0 * required.fraction)
+                );
+            }
+            line
+        })
+        .collect();
+    Some(lines.join("\n"))
+}
+
+/// Every line of `text` indented by two spaces, but for lines of
+/// whitespace only, as Python's `textwrap.indent`.
+pub(crate) fn indent(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            if line.trim().is_empty() {
+                line.to_string()
+            } else {
+                format!("  {line}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The command line flags that run one property of a run again: the
+/// seed, its module and its description as the selection, quoted for a
+/// POSIX shell, as minigun-py's `reproduce_flags`. A selected property
+/// draws what it draws in the full run, so it fails again on the same
+/// attempt. The values are attached with `=`, so one starting with a
+/// dash is not taken for a flag.
+#[must_use]
+pub fn reproduce_flags(seed: u64, module: &str, desc: &str) -> String {
+    format!(
+        "--seed {seed} --modules={} --select={}",
+        shell_quote(module),
+        shell_quote(desc)
+    )
+}
+
+/// `text` quoted for a POSIX shell, as Python's `shlex.quote`: as it is
+/// when every character is safe, else in single quotes.
+fn shell_quote(text: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "@%+=:,./-_".contains(c);
+    if !text.is_empty() && text.chars().all(safe) {
+        return text.to_string();
+    }
+    format!("'{}'", text.replace('\'', "'\"'\"'"))
+}
+
+/// The outcomes of one module of a run.
+pub(crate) struct ModuleReport {
+    /// The module's name.
+    pub(crate) name: String,
+    /// Its properties' outcomes, in evaluation order.
+    pub(crate) outcomes: Vec<Outcome>,
+    /// Whether its `spec()` panicked, so it has no outcomes and fails.
+    pub(crate) broken: bool,
+}
+
+impl ModuleReport {
+    fn failed(&self) -> usize {
+        self.outcomes
+            .iter()
+            .filter(|outcome| !outcome.holds)
+            .count()
+    }
+
+    fn holds(&self) -> bool {
+        !self.broken && self.failed() == 0
+    }
+
+    fn duration(&self) -> Duration {
+        self.outcomes.iter().map(|outcome| outcome.duration).sum()
+    }
+}
+
+/// A run's outcomes, for the quiet and JSON reports.
+pub(crate) struct Report {
+    pub(crate) seed: u64,
+    pub(crate) time_budget: Duration,
+    pub(crate) plans: Vec<PropertyPlan>,
+    /// The modules run, broken ones included, in their declared order.
+    pub(crate) modules: Vec<ModuleReport>,
+    pub(crate) started: Instant,
+}
+
+impl Report {
+    /// Whether the run holds: every module built and held.
+    pub(crate) fn holds(&self) -> bool {
+        self.modules.iter().all(ModuleReport::holds)
+    }
+
+    /// The quiet report: the verdict, then each failing property, why it
+    /// failed and the flags that reproduce it, and the run's seed.
+    pub(crate) fn quiet(&self) -> String {
+        let holds = self.holds();
+        let mut text =
+            format!("Tests: {}", if holds { "PASS" } else { "FAIL" });
+        if holds {
+            return text;
+        }
+        for module in &self.modules {
+            for outcome in module.outcomes.iter().filter(|o| !o.holds) {
+                let _ = write!(
+                    text,
+                    "\nFAIL [{}] {}\n{}\n  Reproduce with: {}",
+                    module.name,
+                    outcome.desc,
+                    indent(&describe_outcome(outcome)),
+                    reproduce_flags(self.seed, &module.name, &outcome.desc)
+                );
+            }
+        }
+        let _ = write!(text, "\nReproduce with: --seed {}", self.seed);
+        text
+    }
+
+    /// The JSON report, with minigun-py's schema (version 3.0), written
+    /// at `now`, `elapsed` after the run started. A broken module is an
+    /// entry without tests that does not succeed.
+    pub(crate) fn json(&self, now: SystemTime, elapsed: Duration) -> String {
+        let outcomes = || self.modules.iter().flat_map(|m| &m.outcomes);
+        let total = outcomes().count();
+        let failed = outcomes().filter(|outcome| !outcome.holds).count();
+        let execution: Duration =
+            self.modules.iter().map(ModuleReport::duration).sum();
+        let document = Json::Object(vec![
+            ("version".into(), Json::Str("3.0".into())),
+            ("timestamp".into(), Json::Str(timestamp(now))),
+            (
+                "config".into(),
+                Json::Object(vec![
+                    (
+                        "time_budget".into(),
+                        Json::Float(self.time_budget.as_secs_f64()),
+                    ),
+                    ("seed".into(), Json::Int(self.seed)),
+                    (
+                        "modules".into(),
+                        Json::Array(
+                            self.modules
+                                .iter()
+                                .map(|module| Json::Str(module.name.clone()))
+                                .collect(),
+                        ),
+                    ),
+                    ("changes".into(), Json::Null),
+                ]),
+            ),
+            (
+                "summary".into(),
+                Json::Object(vec![
+                    ("total_tests".into(), Json::count(total)),
+                    ("total_passed".into(), Json::count(total - failed)),
+                    ("total_failed".into(), Json::count(failed)),
+                    (
+                        "total_duration".into(),
+                        Json::Float(rounded(elapsed.as_secs_f64(), 3)),
+                    ),
+                    (
+                        "execution_duration".into(),
+                        Json::Float(rounded(execution.as_secs_f64(), 3)),
+                    ),
+                    ("overall_success".into(), Json::Bool(self.holds())),
+                ]),
+            ),
+            (
+                "modules".into(),
+                Json::Array(
+                    self.modules
+                        .iter()
+                        .map(|module| self.module_json(module))
+                        .collect(),
+                ),
+            ),
+        ]);
+        let mut text = String::new();
+        document.write(&mut text, 0);
+        text
+    }
+
+    fn module_json(&self, module: &ModuleReport) -> Json {
+        let failed = module.failed();
+        let total = module.outcomes.len();
+        Json::Object(vec![
+            ("name".into(), Json::Str(module.name.clone())),
+            (
+                "tests".into(),
+                Json::Array(
+                    module
+                        .outcomes
+                        .iter()
+                        .map(|outcome| self.outcome_json(&module.name, outcome))
+                        .collect(),
+                ),
+            ),
+            ("passed".into(), Json::count(total - failed)),
+            ("failed".into(), Json::count(failed)),
+            ("total".into(), Json::count(total)),
+            (
+                "duration".into(),
+                Json::Float(rounded(module.duration().as_secs_f64(), 3)),
+            ),
+            ("success".into(), Json::Bool(module.holds())),
+        ])
+    }
+
+    fn outcome_json(&self, module: &str, outcome: &Outcome) -> Json {
+        let plan = self.plans.iter().find(|plan| plan.desc == outcome.desc);
+        Json::Object(vec![
+            ("name".into(), Json::Str(outcome.desc.clone())),
+            ("negated".into(), Json::Bool(outcome.negated)),
+            ("success".into(), Json::Bool(outcome.holds)),
+            (
+                "duration".into(),
+                Json::Float(rounded(outcome.duration.as_secs_f64(), 6)),
+            ),
+            ("attempts".into(), Json::count(outcome.attempts)),
+            ("discards".into(), Json::count(outcome.discards)),
+            (
+                "counter_example".into(),
+                outcome
+                    .counter_example
+                    .as_ref()
+                    .map_or(Json::Null, counter_example_json),
+            ),
+            (
+                "error".into(),
+                outcome.error.clone().map_or(Json::Null, Json::Str),
+            ),
+            (
+                "labels".into(),
+                Json::Object(
+                    outcome
+                        .labels
+                        .iter()
+                        .map(|(name, count)| {
+                            (name.clone(), Json::count(*count))
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "coverage".into(),
+                Json::Object(
+                    outcome
+                        .coverage
+                        .iter()
+                        .map(|made| {
+                            (made.name.clone(), Json::Float(made.fraction))
+                        })
+                        .collect(),
+                ),
+            ),
+            // Regressions files are not read yet: no counterexample is
+            // replayed.
+            ("replayed".into(), Json::Int(0)),
+            ("stale".into(), Json::Array(Vec::new())),
+            ("recorded".into(), Json::Null),
+            (
+                "reproduce".into(),
+                if outcome.holds {
+                    Json::Null
+                } else {
+                    Json::Str(reproduce_flags(self.seed, module, &outcome.desc))
+                },
+            ),
+            (
+                "domain_size".into(),
+                plan.map_or(Json::Null, |plan| {
+                    Json::Str(plan.cardinality.to_string())
+                }),
+            ),
+            (
+                "attempt_limit".into(),
+                plan.map_or(Json::Null, |plan| Json::count(plan.attempt_limit)),
+            ),
+        ])
+    }
+}
+
+/// A counterexample in the JSON report. Its arguments are keyed by
+/// parameter name; a property that does not name them has one argument,
+/// keyed `_0`, as `#[prop]` names a wildcard parameter.
+fn counter_example_json(example: &CounterExample) -> Json {
+    let arguments = if example.arguments.is_empty() {
+        vec![("_0".to_string(), Json::Str(example.args.clone()))]
+    } else {
+        example
+            .arguments
+            .iter()
+            .map(|argument| {
+                (argument.name.clone(), Json::Str(argument.value.clone()))
+            })
+            .collect()
+    };
+    Json::Object(vec![
+        ("arguments".into(), Json::Object(arguments)),
+        ("attempt".into(), Json::count(example.attempt)),
+        // The seed of a replayed counterexample; none is replayed yet.
+        ("seed".into(), Json::Null),
+        ("shrinks".into(), Json::count(example.shrinks)),
+        ("minimal".into(), Json::Bool(example.minimal)),
+        (
+            "exception".into(),
+            match &example.failure {
+                Failure::False => Json::Null,
+                failure => Json::Str(describe_failure_kind(failure)),
+            },
+        ),
+    ])
+}
+
+/// A JSON value, its objects' keys in the order given.
+#[derive(Debug, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Int(u64),
+    Float(f64),
+    Str(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn count(count: usize) -> Json {
+        Json::Int(u64::try_from(count).expect("a count fits in a u64"))
+    }
+
+    /// Write the value as Python's `json.dumps(value, indent=2)` does,
+    /// at nesting `depth`.
+    fn write(&self, out: &mut String, depth: usize) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(value) => {
+                out.push_str(if *value { "true" } else { "false" });
+            }
+            Json::Int(value) => {
+                let _ = write!(out, "{value}");
+            }
+            Json::Float(value) => out.push_str(&float_text(*value)),
+            Json::Str(text) => write_string(out, text),
+            Json::Array(items) if items.is_empty() => out.push_str("[]"),
+            Json::Object(entries) if entries.is_empty() => out.push_str("{}"),
+            Json::Array(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    newline(out, depth + 1);
+                    item.write(out, depth + 1);
+                }
+                newline(out, depth);
+                out.push(']');
+            }
+            Json::Object(entries) => {
+                out.push('{');
+                for (index, (key, value)) in entries.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    newline(out, depth + 1);
+                    write_string(out, key);
+                    out.push_str(": ");
+                    value.write(out, depth + 1);
+                }
+                newline(out, depth);
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn newline(out: &mut String, depth: usize) {
+    out.push('\n');
+    for _ in 0..depth {
+        out.push_str("  ");
+    }
+}
+
+/// A JSON string, ASCII only, as Python's `json.dumps` writes it: every
+/// character outside `' '..='~'` escaped, by its UTF-16 code units.
+fn write_string(out: &mut String, text: &str) {
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            ' '..='~' => out.push(c),
+            _ => {
+                let mut units = [0; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    let _ = write!(out, "\\u{unit:04x}");
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+/// A float as Python's `repr` writes it: the shortest text that reads
+/// back as the same value, with a signed exponent of at least two digits.
+/// Where two shortest texts are equally close, above about 1e12, Rust
+/// rounds the last digit up and Python to even; the report's durations
+/// and fractions never come near.
+fn float_text(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".to_string();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
+    }
+    // Rust's Debug and Python's repr switch to an exponent at the same
+    // magnitudes, below 1e-4 and from 1e16.
+    let text = format!("{value:?}");
+    match text.split_once('e') {
+        Some((mantissa, exponent)) => {
+            let (sign, digits) = exponent
+                .strip_prefix('-')
+                .map_or(("+", exponent), |digits| ("-", digits));
+            format!("{mantissa}e{sign}{digits:0>2}")
+        }
+        None => text,
+    }
+}
+
+/// `value` rounded to `digits` decimals, as Python's `round`.
+fn rounded(value: f64, digits: usize) -> f64 {
+    format!("{value:.digits$}")
+        .parse()
+        .expect("a formatted float reads back")
+}
+
+/// `now` in ISO 8601, in UTC: `2026-12-07T13:12:00.123456+00:00`, as
+/// Python's `isoformat` writes an aware time (the microseconds left out
+/// when zero).
+fn timestamp(now: SystemTime) -> String {
+    let since = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let seconds = since.as_secs();
+    let (year, month, day) = civil(seconds / 86_400);
+    let time = seconds % 86_400;
+    let mut text = format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
+        time / 3600,
+        time % 3600 / 60,
+        time % 60
+    );
+    let micros = since.subsec_micros();
+    if micros != 0 {
+        let _ = write!(text, ".{micros:06}");
+    }
+    text.push_str("+00:00");
+    text
+}
+
+/// The civil date `days` after 1970-01-01, by Howard Hinnant's
+/// algorithm.
+fn civil(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    (year, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Json, ModuleReport, Report, civil, describe_outcome, float_text,
+        format_arguments, format_distribution, reproduce_flags, rounded,
+        shell_quote, timestamp, write_string,
+    };
+    use crate::budget::PropertyPlan;
+    use crate::cardinality::Cardinality;
+    use crate::search::{Argument, CounterExample, Coverage, Failure};
+    use crate::specify::Outcome;
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant, UNIX_EPOCH};
+
+    fn outcome(desc: &str, holds: bool, seconds: f64) -> Outcome {
+        Outcome {
+            desc: desc.into(),
+            negated: false,
+            holds,
+            duration: Duration::from_secs_f64(seconds),
+            attempts: 0,
+            discards: 0,
+            counter_example: None,
+            error: None,
+            labels: BTreeMap::new(),
+            coverage: Vec::new(),
+        }
+    }
+
+    fn example(arguments: &[(&str, &str)], attempt: usize) -> CounterExample {
+        let arguments: Vec<Argument> = arguments
+            .iter()
+            .map(|&(name, value)| Argument {
+                name: name.into(),
+                value: value.into(),
+                pretty: None,
+            })
+            .collect();
+        CounterExample {
+            args: String::new(),
+            arguments,
+            attempt,
+            failure: Failure::False,
+            shrinks: 0,
+            minimal: true,
+            path: vec![],
+            path_arguments: vec![],
+        }
+    }
+
+    /// The outcomes and plans minigun-py's reporters wrote the files in
+    /// `src/golden/` from.
+    fn golden_report() -> Report {
+        let plan = |desc: &str, cardinality, attempt_limit| PropertyPlan {
+            desc: desc.into(),
+            cardinality,
+            attempt_limit,
+            declared: false,
+        };
+        let holds = Outcome {
+            attempts: 100,
+            discards: 3,
+            labels: BTreeMap::from([("even".into(), 50), ("odd".into(), 47)]),
+            coverage: vec![Coverage {
+                name: "even".into(),
+                fraction: 0.25,
+            }],
+            ..outcome("holds", true, 0.012_345_6)
+        };
+        let fails = Outcome {
+            attempts: 5,
+            counter_example: Some(CounterExample {
+                shrinks: 2,
+                ..example(&[("x", "3"), ("xs", "[1, 2]")], 4)
+            }),
+            ..outcome("fails 'x'", false, 0.5)
+        };
+        let errs = Outcome {
+            attempts: 10,
+            error: Some("Property \"errs\" did not reach its coverage".into()),
+            ..outcome("errs", false, 2.5e-7)
+        };
+        let negated = Outcome {
+            negated: true,
+            attempts: 7,
+            discards: 1,
+            counter_example: Some(CounterExample {
+                minimal: false,
+                ..example(&[("y", "0")], 6)
+            }),
+            ..outcome("negated", true, 1.0)
+        };
+        Report {
+            seed: 42,
+            time_budget: Duration::from_secs(30),
+            plans: vec![
+                plan("holds", Cardinality::finite(256), 200),
+                plan("fails 'x'", Cardinality::INFINITE, 10_000),
+                plan("errs", Cardinality::new(1e7), 50),
+            ],
+            modules: vec![ModuleReport {
+                name: "m".into(),
+                outcomes: vec![holds, fails, errs, negated],
+                broken: false,
+            }],
+            started: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn reports_are_written_as_minigun_py_writes_them() {
+        let report = golden_report();
+        // minigun-py's JSONReporter and QuietReporter on the same data,
+        // but for the timestamp: minigun-py's is a local time without an
+        // offset.
+        let json = report.json(
+            UNIX_EPOCH + Duration::new(1_796_649_120, 5_000),
+            Duration::from_secs_f64(1.234_56),
+        );
+        let expected = include_str!("golden/report.json").replace(
+            "\"2026-12-07T13:12:00.000005\"",
+            "\"2026-12-07T13:12:00.000005+00:00\"",
+        );
+        assert_eq!(format!("{json}\n"), expected);
+        assert_eq!(
+            format!("{}\n", report.quiet()),
+            include_str!("golden/report-quiet.txt")
+        );
+    }
+
+    #[test]
+    fn a_broken_module_is_a_failing_entry_without_tests() {
+        let mut report = golden_report();
+        report.modules = vec![ModuleReport {
+            name: "b".into(),
+            outcomes: Vec::new(),
+            broken: true,
+        }];
+        assert!(!report.holds());
+        assert_eq!(report.quiet(), "Tests: FAIL\nReproduce with: --seed 42");
+        let json = report.json(UNIX_EPOCH, Duration::ZERO);
+        assert!(json.contains("\"modules\": [\n      \"b\"\n    ],"));
+        assert!(json.contains(
+            "{\n      \"name\": \"b\",\n      \"tests\": [],\n      \
+             \"passed\": 0,\n      \"failed\": 0,\n      \"total\": 0,\n      \
+             \"duration\": 0.0,\n      \"success\": false\n    }"
+        ));
+        assert!(json.contains("\"overall_success\": false"));
+    }
+
+    #[test]
+    fn failures_are_described_as_minigun_py_describes_them() {
+        let outcome = |failure: Failure, minimal: bool| Outcome {
+            desc: "p".into(),
+            negated: false,
+            holds: false,
+            duration: Duration::ZERO,
+            attempts: 1,
+            discards: 0,
+            counter_example: Some(CounterExample {
+                args: "3".into(),
+                arguments: Vec::new(),
+                attempt: 0,
+                failure,
+                shrinks: 2,
+                minimal,
+                path: vec![],
+                path_arguments: vec![],
+            }),
+            error: None,
+            labels: BTreeMap::new(),
+            coverage: Vec::new(),
+        };
+        assert_eq!(
+            describe_outcome(&outcome(Failure::False, true)),
+            "A test case of \"p\" failed with the following counter example:\n3"
+        );
+        assert_eq!(
+            describe_outcome(&outcome(Failure::Err("\"no\"".into()), false)),
+            "A test case of \"p\" returned Err(\"no\")\n3\nShrinking stopped at \
+             the time budget after 2 steps; the counter example may not be \
+             minimal."
+        );
+        let panic = Failure::Panic {
+            location: Some("a.rs:1:2".into()),
+            message: "boom".into(),
+        };
+        assert_eq!(
+            describe_outcome(&outcome(panic, true)),
+            "A test case of \"p\" panicked at a.rs:1:2: boom\n3"
+        );
+    }
+
+    #[test]
+    fn named_arguments_are_written_as_minigun_py_writes_them() {
+        let example = CounterExample {
+            args: "(3, [1, 2])".into(),
+            arguments: vec![
+                Argument {
+                    name: "x".into(),
+                    value: "3".into(),
+                    pretty: None,
+                },
+                Argument {
+                    name: "xs".into(),
+                    value: "[1, 2]".into(),
+                    pretty: Some("[\n    1,\n    2,\n]".into()),
+                },
+            ],
+            attempt: 0,
+            failure: Failure::False,
+            shrinks: 0,
+            minimal: true,
+            path: vec![],
+            path_arguments: vec![],
+        };
+        assert_eq!(
+            format_arguments(&example),
+            "x = 3\nxs =\n  [\n      1,\n      2,\n  ]"
+        );
+        let unnamed = CounterExample {
+            arguments: Vec::new(),
+            ..example
+        };
+        assert_eq!(format_arguments(&unnamed), "(3, [1, 2])");
+    }
+
+    #[test]
+    fn distributions_are_written_as_minigun_py_writes_them() {
+        let mut outcome = Outcome {
+            desc: "p".into(),
+            negated: false,
+            holds: true,
+            duration: Duration::ZERO,
+            attempts: 103,
+            discards: 3,
+            counter_example: None,
+            error: None,
+            labels: BTreeMap::new(),
+            coverage: Vec::new(),
+        };
+        assert_eq!(format_distribution(&outcome), None);
+        outcome.labels = BTreeMap::from([
+            ("non-empty".into(), 62),
+            ("empty".into(), 38),
+            ("b".into(), 0),
+        ]);
+        outcome.coverage = vec![
+            Coverage {
+                name: "empty".into(),
+                fraction: 0.25,
+            },
+            Coverage {
+                name: "never".into(),
+                fraction: 1.0 / 3.0,
+            },
+        ];
+        // minigun-py's format_distribution of the same outcome.
+        assert_eq!(
+            format_distribution(&outcome).unwrap(),
+            " 62.0% non-empty (62)\n 38.0% empty (38), required 25%\n  \
+             0.0% b (0)\n  0.0% never (0), required 33.3333%"
+        );
+    }
+
+    #[test]
+    fn shell_quoting_follows_shlex() {
+        // Python's shlex.quote of the same texts.
+        assert_eq!(
+            shell_quote("plain-text_1.2/x@%+=:,"),
+            "plain-text_1.2/x@%+=:,"
+        );
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("two words"), "'two words'");
+        assert_eq!(shell_quote("it's"), "'it'\"'\"'s'");
+        assert_eq!(shell_quote("\u{e9}"), "'\u{e9}'");
+        assert_eq!(
+            reproduce_flags(7, "lists", "-sorted lists"),
+            "--seed 7 --modules=lists --select='-sorted lists'"
+        );
+    }
+
+    #[test]
+    fn json_is_written_as_python_writes_it() {
+        // Python's json.dumps of the same values, indent=2.
+        let mut text = String::new();
+        write_string(&mut text, "a\"b\\c\n\t\u{1}\u{7f}\u{e9}\u{1f600}~");
+        assert_eq!(text, r#""a\"b\\c\n\t\u0001\u007f\u00e9\ud83d\ude00~""#);
+        let value = Json::Object(vec![
+            ("a".into(), Json::Array(vec![Json::Int(1), Json::Null])),
+            ("b".into(), Json::Object(Vec::new())),
+            ("c".into(), Json::Array(Vec::new())),
+            ("d".into(), Json::Bool(true)),
+        ]);
+        let mut text = String::new();
+        value.write(&mut text, 0);
+        assert_eq!(
+            text,
+            "{\n  \"a\": [\n    1,\n    null\n  ],\n  \"b\": {},\n  \"c\": [],\n  \"d\": true\n}"
+        );
+        // Python's repr of the same floats.
+        for (value, repr) in [
+            (0.25, "0.25"),
+            (30.0, "30.0"),
+            (1e-5, "1e-05"),
+            (1.5e-7, "1.5e-07"),
+            (0.0001, "0.0001"),
+            (1e16, "1e+16"),
+            (1e15, "1000000000000000.0"),
+            (1.0 / 3.0, "0.3333333333333333"),
+        ] {
+            assert_eq!(float_text(value), repr);
+        }
+        assert_eq!(rounded(0.012_345_6, 3), 0.012);
+        assert_eq!(rounded(2.5e-7, 6), 0.0);
+    }
+
+    /// The text a JSON string literal holds, for the escapes
+    /// `write_string` writes.
+    fn read_string(literal: &str) -> Option<String> {
+        let inner = literal.strip_prefix('"')?.strip_suffix('"')?;
+        let mut units = Vec::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                units.extend(c.encode_utf16(&mut [0; 2]).iter());
+                continue;
+            }
+            let unit = match chars.next()? {
+                '"' => '"' as u16,
+                '\\' => '\\' as u16,
+                'n' => '\n' as u16,
+                'r' => '\r' as u16,
+                't' => '\t' as u16,
+                'b' => 8,
+                'f' => 12,
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    u16::from_str_radix(&hex, 16).ok()?
+                }
+                _ => return None,
+            };
+            units.push(unit);
+        }
+        String::from_utf16(&units).ok()
+    }
+
+    #[test]
+    fn json_strings_are_ascii_and_read_back() {
+        crate::check(crate::prop(
+            "a JSON string is ASCII and reads back as its text",
+            crate::generate::strings(
+                "a~ \"\\\n\r\t\u{8}\u{c}\u{1}\u{7f}\u{e9}\u{1f600}",
+            ),
+            |text: String| {
+                let mut literal = String::new();
+                write_string(&mut literal, &text);
+                literal.chars().all(|c| (' '..='~').contains(&c))
+                    && read_string(&literal) == Some(text)
+            },
+        ));
+    }
+
+    #[test]
+    fn timestamps_are_iso_dates_in_utc() {
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(11_016), (2000, 2, 29));
+        assert_eq!(civil(20_794), (2026, 12, 7));
+        assert_eq!(timestamp(UNIX_EPOCH), "1970-01-01T00:00:00+00:00");
+        assert_eq!(
+            timestamp(UNIX_EPOCH + Duration::new(1_796_649_120, 5_000)),
+            "2026-12-07T13:12:00.000005+00:00"
+        );
+    }
+}

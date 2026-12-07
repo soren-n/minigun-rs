@@ -9,7 +9,7 @@
   property that found no counterexample when the upper bound of the
   Wilson score interval at `specify::COVERAGE_Z` (6) lies below it. The
   runner and `check` print each labelled property's distribution
-  (`run::format_distribution`), most frequent label first.
+  (`report::format_distribution`), most frequent label first.
 - A counterexample of a `#[prop]` property shows its arguments by
   parameter name, as `name = value` lines, as minigun-py's
   `format_arguments`: `CounterExample::arguments` and, for each shrink
@@ -17,7 +17,25 @@
   one-line `Debug` text, and the multi-line text past 72 characters).
   A wildcard parameter is named `_` and its position, so names are
   unique. A property written with `prop()` has no names and shows its
-  argument as one value. `run::format_arguments` writes them.
+  argument as one value. `report::format_arguments` writes them.
+- Reports, chosen with `-o`/`--output rich|quiet|json` as in minigun-py,
+  in the new `report` module (with `report::describe_outcome` and
+  `report::reproduce_flags`; `format_arguments` and
+  `format_distribution` moved there from `run`). `rich`, the default,
+  is the text report so far, now with the flags that reproduce each
+  failure (`--seed S --modules=M --select=D`, quoted for a POSIX shell,
+  as minigun-py's `reproduce_flags`); minigun-py's styling is still to
+  come. `quiet` prints the verdict, then each failure with its
+  reproduce flags. `json` prints one document with minigun-py's schema
+  (version 3.0), formatted as Python's `json.dumps(..., indent=2)`:
+  labels and coverage as objects, coverage in first-made order,
+  arguments keyed by parameter name (`_0` for a property that does not
+  name them). Its timestamp is in UTC with an offset (`+00:00`), where
+  minigun-py writes a local time without one, so Python compares the
+  two only after making them alike. A broken module is a failing entry
+  without tests, reported on stderr under `quiet` and `json`, so stdout
+  holds their report alone; `--ignored` writes an empty report.
+  Counterexamples are announced on stderr in every report.
 - The harness's selection flags, named as minigun-py's:
   `-m`/`--modules NAME` and `-k`/`--select PATTERN`, each taking one
   value and repeatable (minigun-py's take several), and
