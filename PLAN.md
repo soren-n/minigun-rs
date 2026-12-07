@@ -532,9 +532,9 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
 - Golden files (phase 4): `tools/golden/reports.py` and
   `tools/golden/examples.py` write every report golden from minigun-py's
   own reporters; all eight matched minigun-py beb0789 byte for byte on
-  2026-12-07. No golden holds a value longer than 72 characters, so the
-  multi-line forms (`{:#?}` here, `pprint` at width 72 there) are
-  uncompared and differ.
+  2026-12-07. Long values are compared by `tools/golden/layout.py`
+  (phase 5): pprint's layout of 150 random values, which the layout of
+  long values matches.
 - After phase 4, `specify::Example` keeps its name beside
   `generate::examples` (which returns values rather than text): it
   matches `--examples`' "Example 1:" lines and minigun-py's wording.
@@ -586,7 +586,24 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   built on `minigun.stateful` joins in phase 7, with that API. Order:
   `--version`, the layout, `algebra`, the tutorial, the CI jobs, then a
   milestone review before the release.
-- Done in phase 5: `-v`/`--version`.
+- Done in phase 5: `-v`/`--version`; the layout of long values
+  (`layout.rs`, used for `Argument::pretty`). It reads the one-line
+  `Debug` text as brackets holding items separated by `, ` (skipping
+  string and character literals) and lays it out as `pprint` lays out a
+  `repr`: a bracket breaks only when it does not fit in what is left of
+  72 columns, its items one per line after it, the closing bracket after
+  the last; a map key or struct field name never breaks, the value after
+  it does. `{ ... }` around a struct's fields keeps its spaces and aligns
+  the fields after `{ `. The golden file `layout.txt` holds pprint's
+  layout of 150 random values whose `repr` reads as Rust `Debug` text
+  (ints, bools, short strings, lists, tuples, dicts), 96 of them over 72
+  characters, matched byte for byte; a review matched 9,000 more. Unit
+  tests cover structs, `Some(..)`, escapes and 1-tuples, and the
+  self-test law `nested_layout` checks lists of lists against pprint's
+  rule. Differences: a long string is not split into parts, as pprint
+  splits one; text that does not read as balanced brackets, or nests
+  them more than 200 deep (reading recurses, and a deeper value would
+  overflow a worker's stack), stays on one line.
 - Release 0.1.0.
 
 ### Phase 6: debugging aids (0.2.0)

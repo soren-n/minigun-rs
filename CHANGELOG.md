@@ -68,6 +68,12 @@
   `junit` are refused, so IntelliJ's test window gets an error.
   `--ignored` runs nothing, but still fails on a broken module.
 - `-v`/`--version` prints `Minigun X.Y.Z`, as minigun-py's, and exits.
+- A long argument is laid out as minigun-py's `pprint` lays it out at
+  width 72, rather than as `{:#?}`: a bracket breaks only when it does not
+  fit, its items one per line after it, so a list of 20 pairs takes 20
+  lines, not 82. A long string stays on one line, and so does `Debug`
+  text that does not read as balanced brackets or nests them more than
+  200 deep.
 - `--verbose` shows each failure's shrink path, as minigun-py's:
   the arguments first found, then at each accepted shrink step the
   arguments it changed (`report::describe_path`), in a panel of the rich

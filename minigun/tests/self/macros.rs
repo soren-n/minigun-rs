@@ -204,10 +204,20 @@ fn found(
     (outcome.counter_example, announced)
 }
 
+/// `text` on one line again: each line break and the indentation after
+/// it read as the space after a comma.
+fn rejoined(text: &str) -> String {
+    text.split('\n')
+        .enumerate()
+        .map(|(index, line)| if index == 0 { line } else { line.trim_start() })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Whether `arguments` are named `names`, their one-line values making
 /// up `args`, the drawn value's one-line rendering, in order; and each
-/// pretty form is there exactly when the value is longer than 72
-/// characters.
+/// pretty form, there only for a value longer than 72 characters, is
+/// that value over several lines.
 fn named_as(arguments: &[Argument], args: &str, names: &[&str]) -> bool {
     let given: Vec<&str> = arguments
         .iter()
@@ -225,7 +235,11 @@ fn named_as(arguments: &[Argument], args: &str, names: &[&str]) -> bool {
     given == names
         && args == whole
         && arguments.iter().all(|argument| {
-            argument.pretty.is_some() == (argument.value.chars().count() > 72)
+            argument.pretty.as_deref().is_none_or(|pretty| {
+                argument.value.chars().count() > 72
+                    && pretty.contains('\n')
+                    && rejoined(pretty) == argument.value
+            })
         })
 }
 
@@ -280,20 +294,26 @@ fn arguments_named(seed: u64) -> bool {
 }
 
 #[prop(
-    "an argument renders on one line up to 72 characters",
+    "an argument renders on one line up to 72 characters, then one item a line",
     xs = bounded_vecs(0, 40, int_range(0u8, 255))
 )]
 fn render_width(xs: Vec<u8>) -> bool {
-    // The boundary, on every attempt: 72 characters of `Debug` text (with
-    // the quotes) stay on one line, 73 do not, and characters count,
-    // not bytes.
-    let at = |text: String| Argument::new("s", &text).pretty.is_none();
+    // The boundary, on every attempt: 72 characters of `Debug` text stay
+    // on one line, 73 break, and characters count, not bytes.
+    let one_line =
+        |texts: [String; 2]| Argument::new("s", &texts).pretty.is_none();
+    let e = |count: usize| "\u{e9}".repeat(count);
+    // As pprint lays out a list of numbers too long for a line: one a
+    // line, after the bracket. A long string alone cannot break.
     let line = format!("{xs:?}");
-    let expected = (line.chars().count() > 72).then(|| format!("{xs:#?}"));
+    let expected = (line.chars().count() > 72).then(|| {
+        let items: Vec<String> = xs.iter().map(u8::to_string).collect();
+        format!("[{}]", items.join(",\n "))
+    });
     let argument = Argument::new("xs", &xs);
-    at("a".repeat(70))
-        && !at("a".repeat(71))
-        && at("\u{e9}".repeat(70))
+    one_line([e(32), e(32)])
+        && !one_line([e(32), e(33)])
+        && Argument::new("s", &"a".repeat(100)).pretty.is_none()
         && argument.name == "xs"
         && argument.value == line
         && argument.pretty == expected

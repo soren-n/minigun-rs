@@ -1172,13 +1172,13 @@ mod tests {
             describe_path(&unnamed).as_deref(),
             Some("Shrink path, 1 step:\nfound:\n  (2, 3)\nstep 1:\n  (0, 3)")
         );
-        let mut long = named(&[&[("xs", "[0]")], &[("xs", "[]")]]);
-        long.path_arguments[0][0].pretty = Some("[\n    0,\n]".into());
+        let mut long = named(&[&[("xs", "[0, 1]")], &[("xs", "[]")]]);
+        long.path_arguments[0][0].pretty = Some("[0,\n 1]".into());
         assert_eq!(
             describe_path(&long).as_deref(),
             Some(
-                "Shrink path, 1 step:\nfound:\n  xs =\n    [\n        \
-                 0,\n    ]\nstep 1:\n  xs = []"
+                "Shrink path, 1 step:\nfound:\n  xs =\n    [0,\n     1]\nstep \
+                 1:\n  xs = []"
             )
         );
     }
@@ -1259,7 +1259,7 @@ mod tests {
                 Argument {
                     name: "xs".into(),
                     value: "[1, 2]".into(),
-                    pretty: Some("[\n    1,\n    2,\n]".into()),
+                    pretty: Some("[1,\n 2]".into()),
                 },
             ],
             attempt: 0,
@@ -1269,10 +1269,7 @@ mod tests {
             path: vec![],
             path_arguments: vec![],
         };
-        assert_eq!(
-            format_arguments(&example),
-            "x = 3\nxs =\n  [\n      1,\n      2,\n  ]"
-        );
+        assert_eq!(format_arguments(&example), "x = 3\nxs =\n  [1,\n   2]");
         let unnamed = CounterExample {
             arguments: Vec::new(),
             ..example

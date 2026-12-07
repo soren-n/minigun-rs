@@ -6,9 +6,12 @@ use std::panic::AssertUnwindSafe;
 use std::time::Instant;
 
 use minigun::generate::{
-    PRINTABLE, constant, float_range, floats, int_range, strings, vecs,
+    PRINTABLE, bounded_btree_maps, bounded_strings, bounded_vecs, constant,
+    float_range, floats, int_range, options, strings, tuples, vecs,
 };
-use minigun::search::{CounterExample, Coverage, find_counter_example};
+use minigun::search::{
+    Argument, CounterExample, Coverage, find_counter_example,
+};
 use minigun::{Failure, Rng, Spec, assume, conj, cover, discard, label, prop};
 
 use crate::support::{panic_message, search, seeds};
@@ -496,8 +499,77 @@ fn labels_deadline(seed: u64, discarded: usize) -> bool {
             }]
 }
 
+/// A long value's rows: numbers, strings holding brackets, commas and
+/// quotes, and maps of options.
+type Rows = Vec<(u32, Vec<String>, BTreeMap<u8, Option<u16>>)>;
+
+#[prop(
+    "a long argument lays out within 72 characters and rejoins to one line",
+    rows = bounded_vecs(
+        0,
+        8,
+        tuples((
+            int_range(0u32, 100_000),
+            bounded_vecs(0, 5, bounded_strings(0, 6, "ab[](){}, '\"\\")),
+            bounded_btree_maps(0, 4, int_range(0u8, 255), options(int_range(0u16, 9999))),
+        )),
+    )
+)]
+fn long_layout(rows: Rows) -> bool {
+    let argument = Argument::new("rows", &rows);
+    let long = argument.value.chars().count() > 72;
+    let Some(pretty) = argument.pretty else {
+        return !long;
+    };
+    // Each break replaces the space after a comma; no line is too long,
+    // since every piece that cannot break is short.
+    let lines: Vec<&str> = pretty.split('\n').collect();
+    let rejoined = lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| if index == 0 { *line } else { line.trim_start() })
+        .collect::<Vec<_>>()
+        .join(" ");
+    long && lines.len() > 1
+        && rejoined == argument.value
+        && lines.iter().all(|line| line.chars().count() <= 72)
+        && lines[..lines.len() - 1]
+            .iter()
+            .all(|line| line.ends_with(','))
+}
+
+#[prop(
+    "a long list of lists lays out as pprint lays it out",
+    xss = bounded_vecs(0, 12, bounded_vecs(0, 30, int_range(0u8, 255)))
+)]
+fn nested_layout(xss: Vec<Vec<u8>>) -> bool {
+    // pprint's layout: past 72 characters, one list a line after the
+    // bracket; a list breaks too when, with the bracket before it and the
+    // comma or bracket after it, it does not fit, one number a line.
+    let flat = format!("{xss:?}");
+    let expected = (flat.len() > 72).then(|| {
+        let rows: Vec<String> = xss
+            .iter()
+            .map(|xs| {
+                let line = format!("{xs:?}");
+                if line.len() + 2 <= 72 {
+                    line
+                } else {
+                    let items: Vec<String> =
+                        xs.iter().map(u8::to_string).collect();
+                    format!("[{}]", items.join(",\n  "))
+                }
+            })
+            .collect();
+        format!("[{}]", rows.join(",\n "))
+    });
+    Argument::new("xss", &xss).pretty == expected
+}
+
 pub fn spec() -> Spec {
     conj![
+        long_layout(),
+        nested_layout(),
         float_boundary(),
         integer_boundary(),
         logarithmic_evaluations(),

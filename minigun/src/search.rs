@@ -513,9 +513,12 @@ pub struct Argument {
     pub name: String,
     /// The value rendered with `Debug` on one line.
     pub value: String,
-    /// The value rendered with `Debug` over several lines, when the
-    /// one-line form is longer than 72 characters, as minigun-py renders
-    /// arguments with `pprint` at width 72.
+    /// The value laid out over several lines, when the one-line form is
+    /// longer than 72 characters and holds brackets that can break: as
+    /// minigun-py lays out arguments with `pprint` at width 72, a bracket
+    /// breaks only when it does not fit, its items one per line after it.
+    /// A long string is not split, and `Debug` text that does not read
+    /// as balanced brackets stays on one line.
     pub pretty: Option<String>,
 }
 
@@ -524,7 +527,7 @@ impl Argument {
     #[must_use]
     pub fn new<T: Debug + ?Sized>(name: &str, value: &T) -> Argument {
         let line = format!("{value:?}");
-        let pretty = (line.chars().count() > 72).then(|| format!("{value:#?}"));
+        let pretty = crate::layout::layout(&line);
         Argument {
             name: name.to_string(),
             value: line,
