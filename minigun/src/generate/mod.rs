@@ -45,6 +45,7 @@ use crate::shrink::{self, Dissection, Product};
 
 mod collections;
 mod combinators;
+mod inferred;
 mod numbers;
 mod strings;
 
@@ -59,6 +60,7 @@ pub use combinators::{
     map_btree_map, map_btree_set, map_hash_map, map_hash_set, map_vec, one_of,
     rngs, subset_of, vec_push, weighted_choice,
 };
+pub use inferred::Generate;
 pub use numbers::{
     float_range, floats, ints, nonzero_int_range, uniform_float_range,
 };

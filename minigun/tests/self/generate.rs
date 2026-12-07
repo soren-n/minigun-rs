@@ -10,7 +10,12 @@ use minigun::generate::{
     bools, bounded_vecs, constant, float_range, floats, int_range, ints,
     nonzero_int_range, tuples, uniform_float_range, vecs,
 };
-use minigun::{Cardinality, Spec, conj, prop};
+use std::collections::BTreeMap;
+
+use minigun::generate::{
+    DEFAULT_ALPHABET, btree_maps, chars, examples, options, strings,
+};
+use minigun::{Cardinality, Generate, Spec, conj, prop};
 
 use crate::support::{first_failing, samples, seeds};
 
@@ -277,5 +282,19 @@ pub fn spec() -> Spec {
             };
             heads(seed) == heads(seed)
         }),
+        prop(
+            "default generators draw as the generators they name",
+            seeds(),
+            |seed| {
+                type Nested = (Vec<i64>, Option<String>, BTreeMap<u8, char>);
+                let named = tuples((
+                    vecs(ints::<i64>()),
+                    options(strings(DEFAULT_ALPHABET)),
+                    btree_maps(ints::<u8>(), chars(DEFAULT_ALPHABET)),
+                ));
+                examples(&Nested::generator(), 10, seed)
+                    == examples(&named, 10, seed)
+            }
+        ),
     ]
 }

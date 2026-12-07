@@ -35,6 +35,12 @@
   `btree_map_insert`/`hash_map_insert` (`map_dict`, `dict_insert`),
   `map_btree_set`/`map_hash_set` and `btree_set_insert`/`hash_set_insert`
   (`map_set`, `set_add`). The fixed-key maps refuse duplicate keys.
+- The `Generate` trait, a type's default generator (minigun-py's
+  `infer`), for `bool`, the integers, `f32`, `f64`, `char` and `String`
+  (from `DEFAULT_ALPHABET`), `()`, `Rng`, `Option`, `Result`, `Box`,
+  arrays, `Vec`, `VecDeque`, the std maps and sets, and tuples of one to
+  twelve (hash maps and sets with any default-constructible hasher);
+  re-exported at the crate root.
 
 ## 0.0.1 (2026-12-06)
 

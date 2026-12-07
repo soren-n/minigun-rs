@@ -457,7 +457,13 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   the builder.
 - **Recursive derives (phase 3).** How `derive(Generate)` keeps recursive
   enums finite: an explicit `lazy` plus variant weights, or a depth
-  parameter.
+  parameter. `lazy(T::generator)` builds a fresh generator at every
+  depth a draw reaches, so the derive should cache the built generator
+  (a `thread_local!` for non-generic types) to tie the cycle.
+- **References and markers (phase 3).** `Generate` is for owned
+  `'static` types: `#[prop]` draws the owned type for a `&T`, `&str` or
+  `&[T]` parameter and passes a borrow. `PhantomData` gets an impl with
+  the derive.
 - **Output of laws.** libtest's output capture is unstable API, so a law's
   `println!` reaches the terminal. Capturing it needs the process mode.
 - **Windows colors.** Enabling VT processing needs a system call, which

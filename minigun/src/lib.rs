@@ -76,7 +76,7 @@ mod testing;
 
 pub use cardinality::Cardinality;
 pub use float::Float;
-pub use generate::Generator;
+pub use generate::{Generate, Generator};
 pub use integer::Integer;
 pub use rng::Rng;
 pub use run::{check, check_with_seed};
