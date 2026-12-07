@@ -565,8 +565,11 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   only: GitHub Actions on every push and pull request to `main`, with
   fmt, clippy, docs and `cargo publish --dry-run` on Linux stable, and
   tests on Linux stable, Linux 1.88 and Windows stable; every job
-  time-limited. cargo-deny on every change and weekly. Still to add in
-  this phase: coverage (`cargo llvm-cov`, 60% minimum).
+  time-limited. cargo-deny on every change and weekly. Added in this
+  phase: coverage (`cargo llvm-cov`, 60% minimum of lines, the unit
+  tests and the self-tests, which it runs as the tutorial's Measuring
+  coverage shows) and a cargo-nextest job, each installing its tool
+  from its release archive with curl, no new action.
 - A release workflow (also set up early) that refuses a tag not matching
   the workspace version or lacking a changelog entry, publishes, and
   creates the GitHub release with the changelog entry as notes. From

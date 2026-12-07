@@ -99,3 +99,70 @@ jobs:
         grep -qx 'Tests: PASS' jobs.log
         cargo test -q -p minigun --test self -- -e 1 -o json \
           | python3 -c 'import json, sys; json.load(sys.stdin)'
+
+  # Line coverage of the unit tests and the self-tests together, at least
+  # 60%. cargo-llvm-cov is installed from its release archive, as its
+  # README describes; doctests need nightly to be measured and are left
+  # out. The self-tests run as the tutorial's Measuring coverage shows.
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: stable
+        components: llvm-tools-preview
+
+    - name: Setup Rust cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        key: coverage
+
+    - name: Install cargo-llvm-cov
+      run: |
+        curl --proto '=https' --tlsv1.2 -LsSf \
+          https://github.com/taiki-e/cargo-llvm-cov/releases/latest/download/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz \
+          | tar xzf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
+
+    - name: Measure coverage
+      run: |
+        cargo llvm-cov clean --workspace
+        cargo llvm-cov --no-report --workspace --lib
+        cargo llvm-cov --no-report -p minigun --test self -- --time-budget 30 \
+          | tee self.log
+        grep -qx 'Tests: PASS' self.log
+        cargo llvm-cov report --summary-only --fail-under-lines 60
+
+  # The workspace under cargo-nextest, which runs the self-test harness
+  # as the one test `minigun` (see the run module's docs). nextest is
+  # installed with its own script; it does not run doctests.
+  nextest:
+    name: Nextest
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: stable
+
+    - name: Setup Rust cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        key: nextest
+
+    - name: Install cargo-nextest
+      run: |
+        curl --proto '=https' --tlsv1.2 -LsSf https://get.nexte.st/latest/linux \
+          | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
+
+    - name: Run tests
+      run: cargo nextest run --workspace

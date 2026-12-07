@@ -156,7 +156,9 @@ change, or the fixed data does, regenerate them and look at the diff.
   dry run on Linux stable, with the self-tests on worker threads
   (`-j auto`) and `--examples`' JSON parsed; the unit tests, doctests
   and the self-tests (verdict line checked) on Linux stable, Linux 1.88
-  and Windows stable. `deny.yml` runs cargo-deny
+  and Windows stable; line coverage of the unit tests and self-tests
+  (cargo-llvm-cov, at least 60%) and the workspace under cargo-nextest,
+  each a Linux job installing its tool from a release archive. `deny.yml` runs cargo-deny
   (`deny.toml`) on every change and weekly. CI does not replace the local
   gates: run them before pushing, since a push lands on `main` directly.
 - Locally, run the packaging dry run with a fresh target directory
