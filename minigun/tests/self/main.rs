@@ -26,6 +26,7 @@ mod rng;
 mod search;
 mod shrink;
 mod specify;
+mod stateful;
 mod stream;
 mod support;
 
@@ -45,6 +46,7 @@ minigun::main!(
         specify,
         budget,
         regressions,
+        stateful,
         report,
         algebra,
         examples

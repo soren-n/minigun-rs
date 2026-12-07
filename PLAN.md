@@ -795,6 +795,14 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
 - Done in phase 7: the module `stateful`. Steps are erased behind a
   trait object holding the typed arguments, so `Step::arguments::<A>()`
   gives them back; `Program::models` and `run` as minigun-py's.
+- Done in phase 7: the self-test module `stateful`, porting
+  tests/stateful.py, with `Command::step` and `Program::new` added for
+  programs made by hand (minigun-py's `Step(cmd, args)` and
+  `Program(machine, steps)`). The stack's pop panics on an empty stack,
+  as minigun-py's raises `IndexError`, so shrinking keeps two kinds of
+  failure. The laws of the first shrink and of shrinks that could have
+  been drawn wait for the `Stateful` node of the program model; the
+  equality law is not ported (no equality).
 
 ## Deferred
 

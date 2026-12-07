@@ -221,6 +221,26 @@ impl<M, S, A, R> Command<M, S, A, R> {
     }
 }
 
+impl<M, S, A, R> Command<M, S, A, R>
+where
+    M: 'static,
+    S: 'static,
+    A: Clone + Debug + 'static,
+    R: Debug + 'static,
+{
+    /// The step of this command with `arguments`, for a program made by
+    /// hand with [`Program::new`].
+    #[must_use]
+    pub fn step(&self, arguments: A) -> Step<M, S> {
+        Step {
+            step: Rc::new(Typed {
+                functions: Rc::new(self.functions.clone()),
+                arguments,
+            }),
+        }
+    }
+}
+
 /// A command with its types erased, as a machine holds it.
 trait Erased<M, S> {
     fn name(&self) -> &str;
@@ -474,8 +494,9 @@ impl fmt::Display for ModelMismatch {
 
 impl std::error::Error for ModelMismatch {}
 
-/// A sequence of steps of a machine, every one meeting its precondition;
-/// shown as the list of its steps. Drawn by [`programs`].
+/// A sequence of steps of a machine, shown as the list of its steps.
+/// Drawn by [`programs`], every step meeting its precondition, or made
+/// by hand with [`Program::new`].
 pub struct Program<M, S> {
     machine: Rc<Machine<M, S>>,
     steps: Vec<Step<M, S>>,
@@ -493,6 +514,20 @@ impl<M, S> Clone for Program<M, S> {
 impl<M, S> Debug for Program<M, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(&self.steps).finish()
+    }
+}
+
+impl<M: Clone, S> Program<M, S> {
+    /// The program of `steps` over `machine`'s initial model, made by
+    /// hand: unlike a drawn program, its steps need not meet their
+    /// preconditions, which [`Program::run`] checks. Each step runs its
+    /// own command's functions, whichever machine it was drawn from.
+    #[must_use]
+    pub fn new(machine: &Machine<M, S>, steps: Vec<Step<M, S>>) -> Self {
+        Program {
+            machine: Rc::new(machine.clone()),
+            steps,
+        }
     }
 }
 
@@ -965,11 +1000,11 @@ mod tests {
         };
         let single: Machine<(), ()> = machine(())
             .command(command("one", tuples((constant(1u8),)), |(), _| ()))
-            .command(command("ends", constant("x)".to_string()), |(), _| ()));
+            .command(command("ends", constant(Some(3u8)), |(), _| ()));
         assert_eq!(shown(single.commands[0].steps_in(&()).unwrap()), "one(1)");
         assert_eq!(
             shown(single.commands[1].steps_in(&()).unwrap()),
-            r#"ends("x)")"#
+            "ends(Some(3))"
         );
     }
 
