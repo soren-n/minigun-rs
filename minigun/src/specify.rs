@@ -45,9 +45,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::cardinality::Cardinality;
-use crate::generate::Generator;
+use crate::generate::{EXAMPLE_DRAWS_PER_VALUE, Generator};
 use crate::rng::Rng;
-use crate::search::{self, CounterExample, Coverage, Search, Verdict};
+use crate::search::{
+    self, Argument, CounterExample, Coverage, Search, Verdict,
+};
 
 /// A specification: a tree of properties under negation and conjunction.
 #[derive(Clone, Debug)]
@@ -74,6 +76,10 @@ trait Law {
         allowance: &Allowance,
         on_found: Option<&mut dyn FnMut(&CounterExample)>,
     ) -> Search;
+
+    /// The arguments of one draw from `rng`, or `None` when the
+    /// generator discards it.
+    fn draw(&self, rng: &mut Rng) -> Option<Example>;
 }
 
 struct TypedLaw<A, F> {
@@ -104,6 +110,17 @@ where
             on_found,
             self.render.as_deref(),
         )
+    }
+
+    fn draw(&self, rng: &mut Rng) -> Option<Example> {
+        let value = self.generator.sample(rng)?.head;
+        Some(Example {
+            args: format!("{value:?}"),
+            arguments: self
+                .render
+                .as_ref()
+                .map_or_else(Vec::new, |render| render(&value)),
+        })
     }
 }
 
@@ -425,6 +442,66 @@ impl Outcome {
     pub fn evaluations(&self) -> usize {
         self.attempts - self.discards
     }
+}
+
+/// The arguments of one attempt of a property, as text: what
+/// [`first_arguments`] shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Example {
+    /// The arguments as one value, rendered with `Debug` on one line.
+    pub args: String,
+    /// The arguments by parameter name; empty when the property does not
+    /// name them, as one built with [`prop`].
+    pub arguments: Vec<Argument>,
+}
+
+/// The arguments of the first `count` attempts of `prop` in a run seeded
+/// with `seed` whose draws its generator keeps, for looking at what the
+/// property is tested with, as minigun-py's `first_arguments`.
+///
+/// These are the arguments the run's attempts draw, in order, skipping
+/// draws the generator discards; an attempt whose arguments the law
+/// rejects with [`assume`](crate::assume) is included, since the law is
+/// not evaluated.
+///
+/// ```
+/// use minigun::generate::int_range;
+/// use minigun::specify::{first_arguments, prop};
+///
+/// let small = prop("small", int_range(0, 9), |x: i32| x < 10);
+/// let examples = first_arguments(&small, 42, 3).unwrap();
+/// assert_eq!(examples.len(), 3);
+/// assert!(examples.iter().all(|example| example.args.len() == 1));
+/// ```
+///
+/// # Errors
+///
+/// A [`SpecificationError`] when the generator discards so many draws
+/// that `count` arguments take more than
+/// [`EXAMPLE_DRAWS_PER_VALUE`]` * count` draws.
+pub fn first_arguments(
+    prop: &Prop,
+    seed: u64,
+    count: usize,
+) -> Result<Vec<Example>, SpecificationError> {
+    let mut rng = property_rng(seed, &prop.desc);
+    let draws = EXAMPLE_DRAWS_PER_VALUE.saturating_mul(count);
+    let mut kept = Vec::with_capacity(count.min(1024));
+    for _ in 0..draws {
+        if kept.len() == count {
+            break;
+        }
+        kept.extend(prop.law.draw(&mut rng));
+    }
+    if kept.len() < count {
+        return Err(SpecificationError(format!(
+            "The generators of \"{}\" discarded all but {} of {draws} draws; \
+             {count} arguments were requested",
+            prop.desc,
+            kept.len()
+        )));
+    }
+    Ok(kept)
 }
 
 /// The random source of the property described by `desc` in a run seeded

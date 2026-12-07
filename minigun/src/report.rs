@@ -19,6 +19,10 @@
 //! in a panel of the rich report, indented in the quiet one, and in the
 //! JSON report as each counterexample's `path`, every step's arguments.
 //!
+//! `--examples` prints no report: the arguments of each selected
+//! property's first attempts, as text or, under `-o json`, a JSON
+//! document, as minigun-py's `show_examples`.
+//!
 //! Counterexamples are announced as they are found, before they are
 //! shrunk: in the rich report on stdout, in the others on stderr, where
 //! broken modules are reported too, so stdout holds the report alone
@@ -41,7 +45,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::budget::PropertyPlan;
 use crate::search::{Argument, CounterExample, Failure};
-use crate::specify::{Outcome, general};
+use crate::specify::{Example, Outcome, general};
 
 mod rich;
 
@@ -101,6 +105,80 @@ pub fn format_arguments(example: &CounterExample) -> String {
         return example.args.clone();
     }
     argument_lines(&example.arguments)
+}
+
+/// Whether drawn arguments are none: no names and the unit value, as the
+/// arguments of a property without parameters.
+fn no_arguments(args: &str, arguments: &[Argument]) -> bool {
+    arguments.is_empty() && args == "()"
+}
+
+/// The text `--examples` prints: the seed, then for each property its
+/// module and description and each example's arguments, as minigun-py's
+/// `show_examples` prints them.
+pub(crate) fn examples_text(
+    seed: u64,
+    shown: &[(&str, &str, Vec<Example>)],
+) -> String {
+    let mut text = format!("Seed: {seed}");
+    for (module, desc, examples) in shown {
+        let _ = write!(text, "\n\n[{module}] {desc}");
+        for (index, example) in examples.iter().enumerate() {
+            let arguments = if no_arguments(&example.args, &example.arguments) {
+                "(no arguments)".to_string()
+            } else if example.arguments.is_empty() {
+                example.args.clone()
+            } else {
+                argument_lines(&example.arguments)
+            };
+            let _ = write!(
+                text,
+                "\n  Example {}:\n{}",
+                index + 1,
+                indent(&indent(&arguments))
+            );
+        }
+    }
+    text
+}
+
+/// The JSON document `--examples` prints, as minigun-py's: the seed, then
+/// for each property its module, description and examples, each example
+/// an object of its arguments' texts.
+pub(crate) fn examples_json(
+    seed: u64,
+    shown: &[(&str, &str, Vec<Example>)],
+) -> String {
+    let properties = shown
+        .iter()
+        .map(|(module, desc, examples)| {
+            Json::Object(vec![
+                ("module".into(), Json::Str((*module).to_string())),
+                ("name".into(), Json::Str((*desc).to_string())),
+                (
+                    "examples".into(),
+                    Json::Array(
+                        examples
+                            .iter()
+                            .map(|example| {
+                                arguments_json(
+                                    &example.arguments,
+                                    &example.args,
+                                )
+                            })
+                            .collect(),
+                    ),
+                ),
+            ])
+        })
+        .collect();
+    let document = Json::Object(vec![
+        ("seed".into(), Json::Int(seed)),
+        ("properties".into(), Json::Array(properties)),
+    ]);
+    let mut text = String::new();
+    document.write(&mut text, 0);
+    text
 }
 
 /// `arguments` as `name = value` lines, a value of several lines indented
@@ -605,26 +683,31 @@ impl Report {
     }
 }
 
-/// A counterexample in the JSON report. Its arguments are keyed by
-/// parameter name; a property that does not name them has one argument,
-/// keyed `_0`, as `#[prop]` names a wildcard parameter.
+/// Drawn arguments as a JSON object of their texts by parameter name:
+/// empty for no arguments, and keyed `_0`, as one value, for a property
+/// that does not name them, as `#[prop]` names a wildcard parameter.
+fn arguments_json(arguments: &[Argument], args: &str) -> Json {
+    Json::Object(if no_arguments(args, arguments) {
+        Vec::new()
+    } else if arguments.is_empty() {
+        vec![("_0".to_string(), Json::Str(args.to_string()))]
+    } else {
+        arguments
+            .iter()
+            .map(|argument| {
+                (argument.name.clone(), Json::Str(argument.value.clone()))
+            })
+            .collect()
+    })
+}
+
+/// A counterexample in the JSON report, its arguments as
+/// [`arguments_json`] writes them; with `verbose`, its shrink path.
 fn counter_example_json(example: &CounterExample, verbose: bool) -> Json {
-    let object = |arguments: &[Argument], args: &str| {
-        Json::Object(if arguments.is_empty() {
-            vec![("_0".to_string(), Json::Str(args.to_string()))]
-        } else {
-            arguments
-                .iter()
-                .map(|argument| {
-                    (argument.name.clone(), Json::Str(argument.value.clone()))
-                })
-                .collect()
-        })
-    };
     let mut fields = vec![
         (
             "arguments".into(),
-            object(&example.arguments, &example.args),
+            arguments_json(&example.arguments, &example.args),
         ),
         ("attempt".into(), Json::count(example.attempt)),
         // The seed of a replayed counterexample; none is replayed yet.
@@ -643,12 +726,16 @@ fn counter_example_json(example: &CounterExample, verbose: bool) -> Json {
         // Named as `describe_path` names them: by parameter when the
         // property names its arguments.
         let path = if example.path_arguments.is_empty() {
-            example.path.iter().map(|args| object(&[], args)).collect()
+            example
+                .path
+                .iter()
+                .map(|args| arguments_json(&[], args))
+                .collect()
         } else {
             example
                 .path_arguments
                 .iter()
-                .map(|arguments| object(arguments, ""))
+                .map(|arguments| arguments_json(arguments, ""))
                 .collect()
         };
         fields.push(("path".into(), Json::Array(path)));
@@ -823,9 +910,10 @@ fn civil(days: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Json, ModuleReport, Report, civil, describe_outcome, describe_path,
-        float_text, format_arguments, format_distribution, reproduce_flags,
-        rounded, shell_quote, timestamp, write_string,
+        Example, Json, ModuleReport, Report, civil, describe_outcome,
+        describe_path, examples_json, examples_text, float_text,
+        format_arguments, format_distribution, reproduce_flags, rounded,
+        shell_quote, timestamp, write_string,
     };
     use crate::budget::PropertyPlan;
     use crate::cardinality::Cardinality;
@@ -990,6 +1078,60 @@ mod tests {
             format!("{}\n", report.quiet()),
             golden(include_str!("golden/report-quiet-verbose.txt"))
         );
+    }
+
+    /// The examples minigun-py's `show_examples` printed the golden
+    /// files `examples.txt` and `examples.json` from.
+    fn golden_examples() -> Vec<(&'static str, &'static str, Vec<Example>)> {
+        let drawn = |pairs: &[(&str, &str)], args: &str| Example {
+            args: args.into(),
+            arguments: example(pairs, 0).arguments,
+        };
+        vec![
+            (
+                "m",
+                "pairs",
+                vec![
+                    drawn(&[("x", "3"), ("xs", "[1, 2]")], "(3, [1, 2])"),
+                    drawn(&[("x", "0"), ("xs", "[]")], "(0, [])"),
+                ],
+            ),
+            (
+                "m",
+                "no arguments",
+                vec![drawn(&[], "()"), drawn(&[], "()")],
+            ),
+            (
+                "n",
+                "quoted \"name\"",
+                vec![drawn(&[("s", "'caf\u{e9}\\n'")], "'caf\u{e9}\\n'")],
+            ),
+        ]
+    }
+
+    #[test]
+    fn examples_are_shown_as_minigun_py_shows_them() {
+        let golden = |text: &str| text.replace("\r\n", "\n");
+        let shown = golden_examples();
+        assert_eq!(
+            format!("{}\n", examples_text(42, &shown)),
+            golden(include_str!("golden/examples.txt"))
+        );
+        assert_eq!(
+            format!("{}\n", examples_json(42, &shown)),
+            golden(include_str!("golden/examples.json"))
+        );
+        // Unnamed arguments show as one value, keyed `_0` in JSON.
+        let unnamed = [(
+            "m",
+            "unnamed",
+            vec![Example {
+                args: "(1, 2)".into(),
+                arguments: Vec::new(),
+            }],
+        )];
+        assert!(examples_text(1, &unnamed).ends_with("Example 1:\n    (1, 2)"));
+        assert!(examples_json(1, &unnamed).contains("\"_0\": \"(1, 2)\""));
     }
 
     #[test]

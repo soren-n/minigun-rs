@@ -89,3 +89,13 @@ jobs:
       run: |
         cargo test -p minigun --test self -- --time-budget 30 | tee self.log
         grep -qx 'Tests: PASS' self.log
+
+    # The parallel path, and --examples' JSON document, which must parse.
+    - name: Run self-tests on worker threads, and --examples
+      if: matrix.lint
+      shell: bash
+      run: |
+        cargo test -p minigun --test self -- -t 20 -j auto | tee jobs.log
+        grep -qx 'Tests: PASS' jobs.log
+        cargo test -q -p minigun --test self -- -e 1 -o json \
+          | python3 -c 'import json, sys; json.load(sys.stdin)'

@@ -1,16 +1,18 @@
 //! Properties of specifications and their evaluation.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use minigun::generate::{
-    bools, bounded_btree_maps, bounded_vecs, float_range, int_range, one_of,
-    tuples, vecs,
+    EXAMPLE_DRAWS_PER_VALUE, bools, bounded_btree_maps, bounded_vecs,
+    float_range, int_range, one_of, tuples, vecs,
 };
 use minigun::search::Coverage;
 use minigun::specify::{
     self, Allowance, COVERAGE_Z, Observer, Outcome, Prop, check_unique,
-    combine, coverage_shortfalls, coverage_upper_bound, evaluate, leaves,
-    select,
+    combine, coverage_shortfalls, coverage_upper_bound, evaluate,
+    evaluate_property, first_arguments, leaves, select,
 };
 use minigun::{Spec, assume, conj, cover, neg, prop};
 
@@ -447,6 +449,93 @@ fn coverage_precedence(seed: u64) -> bool {
         && error(&uncovered(), false).contains("did not reach its coverage")
 }
 
+#[prop(
+    "first arguments are the arguments a run's attempts draw",
+    seed = int_range(0u64, u64::MAX),
+    count = int_range(1usize, 20),
+    filtered = bools()
+)]
+fn first_arguments_drawn(seed: u64, count: usize, filtered: bool) -> bool {
+    let lists = bounded_vecs(0, 4, int_range(0u8, 50));
+    // A filter discards draws the law never sees; `assume` discards
+    // attempts whose arguments it saw.
+    let lists = if filtered {
+        lists.filter(|xs: &Vec<u8>| xs.len() != 2)
+    } else {
+        lists
+    };
+    let called = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&called);
+    let property = prop("drawn", lists, move |xs: Vec<u8>| {
+        record.borrow_mut().push(format!("{xs:?}"));
+        assume(xs.first() != Some(&0));
+    });
+    let allowance = Allowance {
+        max_attempts: EXAMPLE_DRAWS_PER_VALUE * count,
+        deadline: None,
+        shrink_deadline: None,
+    };
+    let _ = evaluate_property(seed, &property, false, &allowance, None);
+    let Ok(examples) = first_arguments(&property, seed, count) else {
+        return false;
+    };
+    let called = called.borrow();
+    examples.len() == count
+        && examples.iter().all(|example| example.arguments.is_empty())
+        && examples
+            .iter()
+            .map(|example| &example.args)
+            .eq(called.iter().take(count))
+}
+
+#[prop(
+    "a pair that never holds",
+    x = int_range(0u32, 1000),
+    xs = bounded_vecs(0, 4, int_range(0u8, 50))
+)]
+fn never_holds(x: u32, xs: Vec<u8>) -> bool {
+    x > 1000 && xs.len() > 4
+}
+
+#[prop(
+    "first arguments name a #[prop]'s parameters as its counterexample does",
+    seed = int_range(0u64, u64::MAX)
+)]
+fn first_arguments_named(seed: u64) -> bool {
+    let spec = never_holds();
+    let property = specify::collect(&spec)[0];
+    let allowance = Allowance {
+        max_attempts: 1,
+        deadline: None,
+        shrink_deadline: None,
+    };
+    // The first attempt fails, and is announced before shrinking.
+    let mut announced = None;
+    let mut on_found = |example: &minigun::search::CounterExample| {
+        announced = Some(example.clone());
+    };
+    let _ = evaluate_property(
+        seed,
+        property,
+        false,
+        &allowance,
+        Some(&mut on_found),
+    );
+    let (Some(announced), Ok(examples)) =
+        (announced, first_arguments(property, seed, 1))
+    else {
+        return false;
+    };
+    let names: Vec<&str> = examples[0]
+        .arguments
+        .iter()
+        .map(|a| a.name.as_str())
+        .collect();
+    names == ["x", "xs"]
+        && examples[0].arguments == announced.arguments
+        && examples[0].args == announced.args
+}
+
 pub fn spec() -> Spec {
     conj![
         conjunction_holds(),
@@ -464,5 +553,7 @@ pub fn spec() -> Spec {
         coverage_judged(),
         coverage_counterexample(),
         coverage_precedence(),
+        first_arguments_drawn(),
+        first_arguments_named(),
     ]
 }

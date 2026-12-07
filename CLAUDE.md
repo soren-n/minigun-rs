@@ -117,6 +117,14 @@ and the `CounterExample` announced before shrinking (plain data,
 arguments rendered as text) cross threads. Keep both serializable, so a
 process mode stays possible.
 
+## Golden Files
+
+The reports' golden files in `minigun/src/golden/` are minigun-py's own
+output on the fixed data of `report.rs`'s tests, written by the scripts
+in `tools/golden/` (run from minigun-py's checkout with its venv; each
+script's docstring has the command). When minigun-py's reporters
+change, or the fixed data does, regenerate them and look at the diff.
+
 ## Self-testing
 
 - minigun tests itself with its own harness: one module per library
@@ -139,8 +147,10 @@ process mode stays possible.
 
 - CI (`.github/workflows/ci.yml`) runs on every push and pull request to
   `main`: fmt, clippy, docs, the compile-error tests and a packaging
-  dry run on Linux stable; the unit tests, doctests and the self-tests
-  (verdict line checked) on Linux stable, Linux 1.88 and Windows stable. `deny.yml` runs cargo-deny
+  dry run on Linux stable, with the self-tests on worker threads
+  (`-j auto`) and `--examples`' JSON parsed; the unit tests, doctests
+  and the self-tests (verdict line checked) on Linux stable, Linux 1.88
+  and Windows stable. `deny.yml` runs cargo-deny
   (`deny.toml`) on every change and weekly. CI does not replace the local
   gates: run them before pushing, since a push lands on `main` directly.
 - Locally, run the packaging dry run with a fresh target directory

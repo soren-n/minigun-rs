@@ -28,6 +28,12 @@
 //!   [`std::thread::available_parallelism`], which respects CPU affinity
 //!   and quotas. Reports keep the order of a sequential run, but what
 //!   laws print themselves interleaves with it in no fixed order;
+//! - `-e`, `--examples COUNT`: show the arguments of each selected
+//!   property's first COUNT attempts, the ones a run with the same seed
+//!   tests it with ([`first_arguments`](crate::specify::first_arguments)),
+//!   without evaluating any law, as text or, under `-o json`, a JSON
+//!   document; `--time-budget`, `--jobs` and `--verbose` are refused
+//!   with it, as they are about running tests;
 //! - `-l`, `--list-modules`: list the modules and exit.
 //!
 //! `-m` and `-k` take one value each time they are given, where
@@ -83,7 +89,8 @@ use crate::budget::{PropertyPlan, TimeBudget, baseline_attempts, plan};
 use crate::parallel;
 use crate::report::{
     Color, ModuleReport, Output, Painter, Report, describe_found,
-    describe_outcome, format_distribution, indent, short_of_limit,
+    describe_outcome, examples_json, examples_text, format_distribution,
+    indent, short_of_limit,
 };
 use crate::search::CounterExample;
 use crate::specify::{
@@ -125,6 +132,9 @@ struct Settings {
     jobs: Option<usize>,
     /// `--verbose`: failures show their shrink paths.
     verbose: bool,
+    /// `--examples`: show the arguments of each property's first attempts
+    /// instead of running.
+    examples: Option<usize>,
 }
 
 /// The harness's usage, printed for `--help` and after an argument
@@ -144,6 +154,8 @@ Options:
                              contain PATTERN; repeatable
   -o, --output MODE          the report: rich (the default), quiet or json
       --verbose              show each counterexample's shrink path
+  -e, --examples COUNT       show the arguments of each property's first
+                             COUNT attempts with the seed, run nothing
   -j, --jobs N|auto          run N properties at once, or one per CPU
                              (default 1); the budget is worker time
   -l, --list-modules         list the modules and exit
@@ -168,6 +180,12 @@ enum Parsed {
     },
     /// `--list-modules`.
     ListModules,
+    /// `--examples COUNT`: show the arguments of each selected property's
+    /// first `count` attempts.
+    Examples {
+        count: usize,
+        settings: Settings,
+    },
 }
 
 /// Parse the harness's arguments, `default_budget` seconds unless
@@ -183,6 +201,7 @@ fn parse(
     let mut filters = Vec::new();
     let (mut list, mut list_modules, mut terse, mut include_ignored) =
         (false, false, false, false);
+    let mut budget_given = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         // As libtest's, options end at `--`; what follows is filters.
@@ -205,6 +224,7 @@ fn parse(
         match flag.as_str() {
             "-t" | "--time-budget" => {
                 let text = value("--time-budget")?;
+                budget_given = true;
                 budget_text.clone_from(&text);
                 time_budget = text.parse().map_err(|_| {
                     format!("--time-budget expects a number of seconds, got '{text}'")
@@ -219,10 +239,12 @@ fn parse(
             "-m" | "--modules" => settings.modules.push(value("--modules")?),
             "-k" | "--select" => settings.select.push(value("--select")?),
             "--skip" => settings.skip.push(value("--skip")?),
-            "-o" | "--output" | "-j" | "--jobs" | "--color" => {
+            "-o" | "--output" | "-j" | "--jobs" | "-e" | "--examples"
+            | "--color" => {
                 let name = match flag.as_str() {
                     "-o" => "--output",
                     "-j" => "--jobs",
+                    "-e" => "--examples",
                     long => long,
                 };
                 report_flag(&mut settings, name, &value(name)?)?;
@@ -270,9 +292,47 @@ fn parse(
             ignored: settings.ignored,
             terse,
         }
+    } else if let Some(count) = settings.examples {
+        check_examples(&settings, budget_given)?;
+        Parsed::Examples { count, settings }
     } else {
         Parsed::Run(settings)
     })
+}
+
+/// Refuse the flags of how tests run with `--examples`, as minigun-py
+/// does: `--time-budget` (when `budget_given`), `--jobs` other than one
+/// and `--verbose`.
+fn check_examples(
+    settings: &Settings,
+    budget_given: bool,
+) -> Result<(), String> {
+    let conflicting: Vec<&str> = [
+        ("--time-budget", budget_given),
+        ("--jobs", settings.jobs.is_some_and(|jobs| jobs != 1)),
+        ("--verbose", settings.verbose),
+    ]
+    .into_iter()
+    .filter_map(|(flag, given)| given.then_some(flag))
+    .collect();
+    if conflicting.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "--examples runs no tests and takes no {}",
+            conflicting.join(", ")
+        ))
+    }
+}
+
+/// The count `--examples` takes: a positive integer.
+fn example_count(text: &str) -> Result<usize, String> {
+    text.parse()
+        .ok()
+        .filter(|&count: &usize| count > 0)
+        .ok_or_else(|| {
+            format!("--examples expects a positive integer, got '{text}'")
+        })
 }
 
 /// Refuse combinations of flags that contradict each other, or that
@@ -287,6 +347,9 @@ fn check_combination(
     if settings.ignored && include_ignored {
         return Err("--ignored and --include-ignored cannot be given together"
             .to_string());
+    }
+    if let (Some(flag), Some(_)) = (listing, settings.examples) {
+        return Err(format!("{flag} takes no --examples"));
     }
     let patterns = settings.select.iter().chain(filters).chain(&settings.skip);
     if patterns.into_iter().any(String::is_empty) {
@@ -324,7 +387,8 @@ fn libtest_value(flag: &str, text: &str) -> Result<Option<bool>, String> {
 }
 
 /// Set the value `text` of `flag`, one of the flags of how a run is
-/// evaluated and reported: `--output`, `--jobs` or `--color`.
+/// evaluated and reported: `--output`, `--jobs`, `--examples` or
+/// `--color`.
 fn report_flag(
     settings: &mut Settings,
     flag: &str,
@@ -337,6 +401,7 @@ fn report_flag(
             })?;
         }
         "--jobs" => settings.jobs = Some(jobs(text)?),
+        "--examples" => settings.examples = Some(example_count(text)?),
         _ => {
             settings.color = Color::parse(text).ok_or_else(|| {
                 format!("--color expects auto, always or never, got '{text}'")
@@ -639,6 +704,12 @@ pub fn main(modules: &[Module], default_budget: f64) -> ExitCode {
         }
         Ok(Parsed::ListModules) => exit_code(list_modules(modules)),
         Ok(Parsed::Run(settings)) => exit_code(run(modules, &settings)),
+        Ok(Parsed::Examples { count, settings }) => exit_code(show_examples(
+            modules,
+            &settings,
+            count,
+            &mut Out::Stdout,
+        )),
         Err(message) => {
             eprintln!("error: {message}\n\n{USAGE}");
             ExitCode::from(2)
@@ -827,6 +898,76 @@ fn refuse((errors, note): Refusal, out: &mut Out) -> bool {
     }
     out.line("Tests: FAIL");
     false
+}
+
+/// Show the arguments of the first `count` attempts of each property
+/// `settings` selects in `modules`, as a run with its seed draws them,
+/// without evaluating any law, as minigun-py's `show_examples`; whether
+/// every selected property's arguments were drawn. Errors a run reports
+/// before it starts, a broken module and a generator that discards
+/// nearly every draw are printed instead and fail.
+fn show_examples(
+    modules: &[Module],
+    settings: &Settings,
+    count: usize,
+    out: &mut Out,
+) -> bool {
+    let fail = |errors: Vec<String>, out: &mut Out| {
+        for error in errors {
+            out.line(&format!("ERROR {error}"));
+        }
+        false
+    };
+    let seed = settings.seed.unwrap_or_else(fresh_seed);
+    let modules = match select_modules(modules, &settings.modules) {
+        Ok(modules) => modules,
+        Err((errors, note)) => {
+            // The note of the modules there are is plain, as a run's.
+            fail(errors, out);
+            if let Some(note) = note {
+                out.line(&note);
+            }
+            return false;
+        }
+    };
+    let mut specs = Vec::new();
+    let mut broken = Vec::new();
+    for (name, spec) in build(&modules) {
+        match spec {
+            Ok(spec) => specs.push((name, spec)),
+            Err(message) => {
+                broken.push(format!("[{name}] its spec() panicked: {message}"));
+            }
+        }
+    }
+    if !broken.is_empty() {
+        return fail(broken, out);
+    }
+    let all: Vec<Spec> = specs.iter().map(|(_, spec)| spec.clone()).collect();
+    if let Err(error) = check_run_unique(&all) {
+        return fail(vec![error.to_string()], out);
+    }
+    let specs = match select_properties(specs, settings) {
+        // No property is ignored, so --ignored shows none.
+        Ok(_) if settings.ignored => Vec::new(),
+        Ok(specs) => specs,
+        Err(errors) => return fail(errors, out),
+    };
+    let mut shown = Vec::new();
+    for (name, spec) in &specs {
+        for prop in specify::collect(spec) {
+            match specify::first_arguments(prop, seed, count) {
+                Ok(examples) => shown.push((*name, prop.desc(), examples)),
+                Err(error) => return fail(vec![error.to_string()], out),
+            }
+        }
+    }
+    out.line(&if settings.output == Output::Json {
+        examples_json(seed, &shown)
+    } else {
+        examples_text(seed, &shown)
+    });
+    true
 }
 
 /// Run `modules` with `settings`; whether every module holds.
@@ -1695,5 +1836,132 @@ mod tests {
             .expect("a shrink count");
         assert!(json.contains("\"path\": ["), "{json}");
         assert_eq!(json.matches("\"_0\"").count(), shrinks + 2, "{json}");
+    }
+
+    /// The output and verdict of `--examples` with `args`.
+    fn examples_run(modules: &[Module], args: &[&str]) -> (bool, String) {
+        let Ok(Parsed::Examples { count, settings }) = parsed(args) else {
+            panic!("{args:?} parse as --examples");
+        };
+        let mut out = super::Out::Captured(String::new());
+        let shown = super::show_examples(modules, &settings, count, &mut out);
+        let super::Out::Captured(text) = out else {
+            unreachable!()
+        };
+        (shown, text)
+    }
+
+    #[test]
+    fn examples_take_a_positive_count_and_refuse_running_flags() {
+        let examples = |args: &[&str]| match parsed(args) {
+            Ok(Parsed::Examples { count, settings }) => {
+                Ok((count, settings.seed))
+            }
+            Ok(other) => panic!("expected --examples, got {other:?}"),
+            Err(error) => Err(error),
+        };
+        assert_eq!(examples(&["-e", "3"]), Ok((3, None)));
+        assert_eq!(examples(&["--examples=2", "-s", "7"]), Ok((2, Some(7))));
+        assert_eq!(examples(&["-e", "1", "-j", "1"]), Ok((1, None)));
+        for text in ["0", "-1", "two", ""] {
+            assert_eq!(
+                examples(&["--examples", text]),
+                Err(format!(
+                    "--examples expects a positive integer, got '{text}'"
+                ))
+            );
+        }
+        assert_eq!(
+            examples(&["-e", "1", "-t", "5", "-j", "2", "--verbose"]),
+            Err("--examples runs no tests and takes no --time-budget, \
+                 --jobs, --verbose"
+                .to_string())
+        );
+        // A listing shows no examples: refused, not dropped.
+        for (given, listing) in [("-l", "--list-modules"), ("--list", "--list")]
+        {
+            assert_eq!(
+                parsed(&["-e", "1", given]),
+                Err(format!("{listing} takes no --examples"))
+            );
+        }
+    }
+
+    fn named() -> Spec {
+        crate::conj![
+            crate::prop("small", crate::generate::int_range(0, 9), |x: i32| {
+                x < 10
+            }),
+            crate::prop(
+                "never drawn",
+                crate::generate::int_range(0, 9),
+                |_: i32| -> bool { panic!("--examples evaluates no law") }
+            ),
+        ]
+    }
+
+    fn discarding() -> Spec {
+        crate::prop(
+            "discards",
+            crate::generate::int_range(0, 9).filter(|_| false),
+            |_: i32| true,
+        )
+        .into()
+    }
+
+    #[test]
+    fn examples_show_what_a_run_draws_without_evaluating() {
+        let modules: [Module; 2] = [("a", named), ("b", holding)];
+        let (shown, text) =
+            examples_run(&modules, &["-e", "2", "--seed", "5", "-m", "a"]);
+        assert!(shown, "{text}");
+        let first = crate::specify::first_arguments(
+            crate::specify::collect(&named())[0],
+            5,
+            2,
+        )
+        .unwrap();
+        assert!(
+            in_order(
+                &text,
+                &[
+                    "Seed: 5\n\n[a] small\n  Example 1:\n",
+                    &format!("    {}\n  Example 2:\n", first[0].args),
+                    "[a] never drawn",
+                ]
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("[b]"), "{text}");
+        let (_, json) = examples_run(
+            &modules,
+            &["-e", "1", "-s", "5", "-o", "json", "-k", "small"],
+        );
+        assert!(json.starts_with("{\n  \"seed\": 5,"), "{json}");
+        assert!(json.contains("\"_0\""), "{json}");
+        assert!(!json.contains("never drawn"), "{json}");
+    }
+
+    #[test]
+    fn examples_fail_on_what_would_stop_a_run() {
+        let modules: [Module; 3] =
+            [("a", named), ("b", broken), ("c", discarding)];
+        let (shown, text) = examples_run(&modules, &["-e", "1", "-m", "z"]);
+        assert!(!shown && text.starts_with("ERROR "), "{text}");
+        assert!(text.contains("\nAvailable modules: "), "{text}");
+        let (shown, text) = examples_run(&modules, &["-e", "1", "-m", "b"]);
+        assert!(!shown, "{text}");
+        assert!(text.contains("ERROR [b] its spec() panicked"), "{text}");
+        let (shown, text) =
+            examples_run(&modules, &["-e", "2", "-m", "c", "-s", "1"]);
+        assert!(!shown, "{text}");
+        assert_eq!(
+            text,
+            "ERROR The generators of \"discards\" discarded all but 0 of 20 \
+             draws; 2 arguments were requested\n"
+        );
+        let (shown, text) =
+            examples_run(&modules, &["-e", "1", "-m", "a", "-k", "nope"]);
+        assert!(!shown && text.contains("nope"), "{text}");
     }
 }

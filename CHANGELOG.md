@@ -73,6 +73,13 @@
   report and indented in the quiet one; the JSON report writes each
   counterexample's `path`, every step's arguments. `check` shows no
   shrink paths yet.
+- `-e`/`--examples COUNT` shows the arguments of each selected
+  property's first COUNT attempts with the seed, the ones a run tests
+  it with, without evaluating any law, as minigun-py's: text, or a JSON
+  document under `-o json`. It refuses `--time-budget`, `--jobs` and
+  `--verbose`. `specify::first_arguments` returns the same arguments as
+  text (`specify::Example`). The JSON report writes the arguments of a
+  property without parameters as an empty object, as minigun-py's.
 - `-j`/`--jobs N|auto` evaluates N properties at once (`auto`: one per
   CPU), as minigun-py's. The time budget is worker time, the run still
   ending when it runs out. Reports keep the order of a sequential run.

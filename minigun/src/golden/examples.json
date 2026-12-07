@@ -1,0 +1,36 @@
+{
+  "seed": 42,
+  "properties": [
+    {
+      "module": "m",
+      "name": "pairs",
+      "examples": [
+        {
+          "x": "3",
+          "xs": "[1, 2]"
+        },
+        {
+          "x": "0",
+          "xs": "[]"
+        }
+      ]
+    },
+    {
+      "module": "m",
+      "name": "no arguments",
+      "examples": [
+        {},
+        {}
+      ]
+    },
+    {
+      "module": "n",
+      "name": "quoted \"name\"",
+      "examples": [
+        {
+          "s": "'caf\u00e9\\n'"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+Seed: 42
+
+[m] pairs
+  Example 1:
+    x = 3
+    xs = [1, 2]
+  Example 2:
+    x = 0
+    xs = []
+
+[m] no arguments
+  Example 1:
+    (no arguments)
+  Example 2:
+    (no arguments)
+
+[n] quoted "name"
+  Example 1:
+    s = 'café\n'

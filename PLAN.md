@@ -13,7 +13,7 @@ as work lands, and record a decision here when it changes.
 | 1     | First end-to-end version | 0.0.1   | Done (2026-12-06) |
 | 2     | Generators               |         | Done (2026-12-07) |
 | 3     | Macros                   | 0.0.2   | Done (2026-12-07) |
-| 4     | Runner parity            |         | In progress       |
+| 4     | Runner parity            |         | Done (2026-12-07) |
 | 5     | Docs, CI                 | 0.1.0   | Not started       |
 | 6     | Debugging aids           | 0.2.0   | Not started       |
 | 7     | Stateful testing         | 0.3.0   | Not started       |
@@ -439,8 +439,8 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   (minigun-py's run stops on a worker's failed loader). `auto` is
   `available_parallelism`, which respects affinity and quotas, where
   minigun-py's is `os.cpu_count()`. minigun-py refuses `--jobs`,
-  `--time-budget`, `--verbose` and `--regressions` with `--examples`:
-  keep that when `--examples` lands.
+  `--time-budget`, `--verbose` and `--regressions` with `--examples`,
+  and so does minigun-rs (see below).
   `--test-threads` still changes nothing: it is libtest's, and cargo
   passes it to every target.
 - Decided in phase 4: the label recorder is per thread, installed by
@@ -506,6 +506,38 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   from minigun-py's reporters with `verbose=True` compare all three.
   A step whose changed arguments print as before reads "(the arguments
   print as before)", as minigun-py's.
+- Decided in phase 4: `-e`/`--examples COUNT` shows the arguments of
+  each selected property's first COUNT attempts with the seed
+  (`specify::first_arguments`, returning each attempt's arguments as
+  text, `Example`), as minigun-py's `show_examples`: text under rich
+  and quiet, a JSON document under json, golden files from minigun-py
+  comparing both. It refuses `--time-budget`, `--jobs` (other than 1)
+  and `--verbose`, as minigun-py's; `--regressions` and the change
+  flags do not exist yet. Errors that stop a run, a broken module and
+  a generator discarding all but a few draws print `ERROR` lines
+  (minigun-rs's prefix, where minigun-py prints `Error:`) and fail,
+  showing nothing. A property without parameters shows "(no
+  arguments)", and its arguments are an empty JSON object, as
+  minigun-py's; the JSON report's counterexample arguments now follow
+  the same rule. Self-test laws check that the examples are the
+  arguments the run's attempts draw, and that a `#[prop]`'s are named
+  as its counterexample's. A listing (`-l`, `--list`) refuses
+  `--examples` rather than drop it. Differences from minigun-py: a flag
+  conflict is an argument error (exit 2, usage on stderr) where
+  minigun-py prints `Error:` on stdout and exits 1, and example errors
+  go to stdout under `-o json` too; an empty selection (`--ignored`,
+  or `--skip` leaving nothing) prints the seed alone and succeeds, as
+  minigun-py's. Like minigun-py's, `--examples` can show attempts a run
+  never reaches, past its attempt limit or first failure.
+- Golden files (phase 4): `tools/golden/reports.py` and
+  `tools/golden/examples.py` write every report golden from minigun-py's
+  own reporters; all eight matched minigun-py beb0789 byte for byte on
+  2026-12-07. No golden holds a value longer than 72 characters, so the
+  multi-line forms (`{:#?}` here, `pprint` at width 72 there) are
+  uncompared and differ.
+- Open after phase 4: `--version` (minigun-py's `-v`) is not scheduled;
+  before 0.1.0, check the name `specify::Example` beside
+  `generate::examples`, which returns values rather than text.
 - Decided in phase 4: `-m` and `-k` take one value per occurrence and
   repeat (minigun-py's `nargs="+"` would make `-m a sort` ambiguous next
   to cargo's positional filter). A positional filter is a `--select`
