@@ -76,6 +76,8 @@ fn failed(entry: &Entry, why: &str) -> Outcome {
         )),
         labels: BTreeMap::new(),
         coverage: Vec::new(),
+        replayed: 0,
+        stale: Vec::new(),
     }
 }
 

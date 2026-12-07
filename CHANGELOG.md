@@ -12,6 +12,18 @@
   the file whole through a temporary file; `check_properties` refuses
   entries of properties a specification does not define. The runner
   does not use them yet.
+- Replays of recorded draws, as minigun-py's: `specify::Recorded` (a
+  run's seed, an attempt index and the text of what it drew) and
+  `specify::evaluate_recorded`, which draws each recorded attempt again
+  and replays it before the property's own attempts. A replay that
+  still fails is the counterexample, shrunk and marked with the recorded
+  seed (`CounterExample::seed`), and no attempt is made; replays are
+  not attempts, and their labels are not counted (`Search::replayed`,
+  `Outcome::replayed`). A recorded draw whose attempt now draws
+  arguments with other `Debug` text (maps and sets compared whatever
+  their order) is stale (`Outcome::stale`): it is not replayed, and the
+  property fails, naming it. `Observer::recorded` gives `evaluate` the
+  draws to replay, none by default.
 
 ## 0.1.0 (2026-12-07)
 

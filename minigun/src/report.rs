@@ -807,6 +807,8 @@ mod tests {
 
     fn outcome(desc: &str, holds: bool, seconds: f64) -> Outcome {
         Outcome {
+            replayed: 0,
+            stale: Vec::new(),
             desc: desc.into(),
             negated: false,
             holds,
@@ -830,6 +832,7 @@ mod tests {
             })
             .collect();
         CounterExample {
+            seed: None,
             args: String::new(),
             arguments,
             attempt,
@@ -851,6 +854,8 @@ mod tests {
             declared: false,
         };
         let holds = Outcome {
+            replayed: 0,
+            stale: Vec::new(),
             attempts: 100,
             discards: 3,
             labels: BTreeMap::from([("even".into(), 50), ("odd".into(), 47)]),
@@ -863,8 +868,11 @@ mod tests {
         let step =
             |x: &str, xs: &str| example(&[("x", x), ("xs", xs)], 0).arguments;
         let fails = Outcome {
+            replayed: 0,
+            stale: Vec::new(),
             attempts: 5,
             counter_example: Some(CounterExample {
+                seed: None,
                 shrinks: 2,
                 args: "(3, [1, 2])".into(),
                 path: vec![
@@ -882,15 +890,20 @@ mod tests {
             ..outcome("fails 'x'", false, 0.5)
         };
         let errs = Outcome {
+            replayed: 0,
+            stale: Vec::new(),
             attempts: 10,
             error: Some("Property \"errs\" did not reach its coverage".into()),
             ..outcome("errs", false, 2.5e-7)
         };
         let negated = Outcome {
+            replayed: 0,
+            stale: Vec::new(),
             negated: true,
             attempts: 7,
             discards: 1,
             counter_example: Some(CounterExample {
+                seed: None,
                 minimal: false,
                 args: "0".into(),
                 path: vec!["0".into()],
@@ -1020,6 +1033,7 @@ mod tests {
     #[test]
     fn shrink_paths_show_what_each_step_changed() {
         let named = |steps: &[&[(&str, &str)]]| CounterExample {
+            seed: None,
             path: steps.iter().map(|_| String::new()).collect(),
             path_arguments: steps
                 .iter()
@@ -1030,6 +1044,7 @@ mod tests {
         assert_eq!(describe_path(&named(&[&[("x", "1")]])), None);
         assert_eq!(describe_path(&named(&[])), None);
         let repeated = CounterExample {
+            seed: None,
             path: vec!["(2, 3)".into(), "(2, 3)".into()],
             ..example(&[], 0)
         };
@@ -1048,6 +1063,7 @@ mod tests {
             )
         );
         let unnamed = CounterExample {
+            seed: None,
             path: vec!["(2, 3)".into(), "(0, 3)".into()],
             ..example(&[], 0)
         };
@@ -1089,6 +1105,8 @@ mod tests {
     #[test]
     fn failures_are_described_as_minigun_py_describes_them() {
         let outcome = |failure: Failure, minimal: bool| Outcome {
+            replayed: 0,
+            stale: Vec::new(),
             desc: "p".into(),
             negated: false,
             holds: false,
@@ -1096,6 +1114,7 @@ mod tests {
             attempts: 1,
             discards: 0,
             counter_example: Some(CounterExample {
+                seed: None,
                 args: "3".into(),
                 arguments: Vec::new(),
                 attempt: 0,
@@ -1132,6 +1151,7 @@ mod tests {
     #[test]
     fn named_arguments_are_written_as_minigun_py_writes_them() {
         let example = CounterExample {
+            seed: None,
             args: "(3, [1, 2])".into(),
             arguments: vec![
                 Argument {
@@ -1154,6 +1174,7 @@ mod tests {
         };
         assert_eq!(format_arguments(&example), "x = 3\nxs =\n  [1,\n   2]");
         let unnamed = CounterExample {
+            seed: None,
             arguments: Vec::new(),
             ..example
         };
@@ -1163,6 +1184,8 @@ mod tests {
     #[test]
     fn distributions_are_written_as_minigun_py_writes_them() {
         let mut outcome = Outcome {
+            replayed: 0,
+            stale: Vec::new(),
             desc: "p".into(),
             negated: false,
             holds: true,

@@ -1,18 +1,18 @@
 //! Properties of specifications and their evaluation.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use minigun::generate::{
-    EXAMPLE_DRAWS_PER_VALUE, bools, bounded_btree_maps, bounded_vecs,
-    float_range, int_range, one_of, tuples, vecs,
+    EXAMPLE_DRAWS_PER_VALUE, bools, bounded_btree_maps, bounded_hash_sets,
+    bounded_vecs, float_range, int_range, one_of, tuples, vecs,
 };
 use minigun::search::Coverage;
 use minigun::specify::{
-    self, Allowance, COVERAGE_Z, Observer, Outcome, Prop, check_unique,
-    combine, coverage_shortfalls, coverage_upper_bound, evaluate,
-    evaluate_property, first_arguments, leaves, select,
+    self, Allowance, COVERAGE_Z, Observer, Outcome, Prop, Recorded,
+    check_unique, combine, coverage_shortfalls, coverage_upper_bound, evaluate,
+    evaluate_property, evaluate_recorded, first_arguments, leaves, select,
 };
 use minigun::{Spec, assume, conj, cover, neg, prop};
 
@@ -529,5 +529,338 @@ pub fn spec() -> Spec {
         coverage_precedence(),
         first_arguments_drawn(),
         first_arguments_named(),
+        recorded_replays(),
+        stale_fails(),
+        recorded_holds(),
+        recorded_assumed(),
+        observer_recorded(),
+        recorded_discards_and_sets(),
+        renamed_stale(),
+        stale_error_first(),
+        replays_in_order(),
     ]
+}
+
+/// What attempt `attempt` of `prop` drew in a run seeded with `seed`, by
+/// parameter name, as a regressions file records it (`_0` for a
+/// property that does not name its arguments). The property's generator
+/// discards nothing, so the attempt's draw is its `attempt`-th example.
+fn drawn_by(prop: &Prop, seed: u64, attempt: usize) -> Vec<(String, String)> {
+    let examples =
+        first_arguments(prop, seed, attempt + 1).expect("nothing discarded");
+    let example = &examples[attempt];
+    if example.arguments.is_empty() {
+        vec![("_0".to_string(), example.args.clone())]
+    } else {
+        example
+            .arguments
+            .iter()
+            .map(|argument| (argument.name.clone(), argument.value.clone()))
+            .collect()
+    }
+}
+
+/// A property failing on about one value in seven.
+fn sevens() -> Prop {
+    prop("not three mod seven", int_range(0u32, 1000), |x: u32| {
+        x % 7 != 3
+    })
+}
+
+#[minigun::prop(
+    "pairs sum to three mod seven",
+    a = int_range(0u32, 100),
+    b = int_range(0u32, 100)
+)]
+fn named_sevens(a: u32, b: u32) -> bool {
+    (a + b) % 7 != 3
+}
+
+#[minigun::prop(
+    "a recorded failing draw replays first, shrinking as in its run",
+    seed = seeds(),
+    other = seeds(),
+    named = bools()
+)]
+fn recorded_replays(seed: u64, other: u64, named: bool) -> bool {
+    let prop = if named {
+        specify::collect(&named_sevens())[0].clone()
+    } else {
+        sevens()
+    };
+    let found = evaluate_property(seed, &prop, false, &attempts(1000), None)
+        .counter_example
+        .expect("one value in seven fails");
+    let recorded = Recorded::new(
+        seed,
+        found.attempt,
+        drawn_by(&prop, seed, found.attempt),
+    );
+    // From another run's seed: the replay is the counterexample, marked
+    // with the recorded seed, and no attempt is made.
+    let outcome = evaluate_recorded(
+        other,
+        &prop,
+        false,
+        &attempts(1000),
+        None,
+        &[recorded],
+    );
+    let Some(replayed) = outcome.counter_example else {
+        return false;
+    };
+    !outcome.holds
+        && outcome.error.is_none()
+        && outcome.attempts == 0
+        && outcome.replayed == 1
+        && outcome.stale.is_empty()
+        && replayed.seed == Some(seed)
+        && replayed.attempt == found.attempt
+        && replayed.args == found.args
+        && replayed.path == found.path
+}
+
+#[minigun::prop(
+    "a stale recorded draw fails its property, naming the draw",
+    seed = seeds(),
+    attempt = int_range(0usize, 20),
+    holds = bools()
+)]
+fn stale_fails(seed: u64, attempt: usize, holds: bool) -> bool {
+    let prop = if holds {
+        prop("holds", int_range(0u32, 1000), |_: u32| true)
+    } else {
+        sevens()
+    };
+    // Text no attempt draws.
+    let recorded = Recorded::new(
+        seed,
+        attempt,
+        vec![("_0".to_string(), "not drawn".to_string())],
+    );
+    let outcome = evaluate_recorded(
+        seed,
+        &prop,
+        false,
+        &attempts(1000),
+        None,
+        std::slice::from_ref(&recorded),
+    );
+    let stale = format!(
+        "Property \"{}\" has recorded counter examples that no longer draw \
+         the arguments they drew when recorded, so one of its generators \
+         changed: attempt {} of seed {seed}. They no longer cover the \
+         failures they recorded; remove them from the regressions file",
+        prop.desc(),
+        attempt + 1
+    );
+    // The property's own attempts still run, and its counterexample is
+    // its own.
+    !outcome.holds
+        && outcome.stale == [recorded]
+        && outcome.replayed == 0
+        && outcome.error.as_deref() == Some(stale.as_str())
+        && outcome.attempts > 0
+        && outcome
+            .counter_example
+            .is_none_or(|example| example.seed.is_none())
+}
+
+#[minigun::prop(
+    "a recorded draw that holds lets the attempts run, its labels uncounted",
+    seed = seeds(),
+    attempt = int_range(0usize, 20)
+)]
+fn recorded_holds(seed: u64, attempt: usize) -> bool {
+    let prop = prop("labelled", int_range(0u32, 1000), |_: u32| {
+        minigun::label("seen");
+    });
+    let recorded = Recorded::new(seed, attempt, drawn_by(&prop, seed, attempt));
+    let outcome =
+        evaluate_recorded(seed, &prop, false, &attempts(50), None, &[recorded]);
+    outcome.holds
+        && outcome.replayed == 1
+        && outcome.attempts == 50
+        && outcome.labels.get("seen") == Some(&50)
+}
+
+#[minigun::prop(
+    "a recorded draw the law rejects with assume is skipped",
+    seed = seeds(),
+    attempt = int_range(0usize, 20)
+)]
+fn recorded_assumed(seed: u64, attempt: usize) -> bool {
+    let probe = prop("rejects", int_range(0u32, 1000), |_: u32| true);
+    let drawn = drawn_by(&probe, seed, attempt);
+    let rejected: u32 = drawn[0].1.parse().expect("a number");
+    let prop = prop("rejects", int_range(0u32, 1000), move |x: u32| {
+        assume(x != rejected);
+    });
+    let recorded = Recorded::new(seed, attempt, drawn);
+    let outcome =
+        evaluate_recorded(seed, &prop, false, &attempts(50), None, &[recorded]);
+    outcome.replayed == 0 && outcome.stale.is_empty() && outcome.attempts == 50
+}
+
+#[minigun::prop(
+    "evaluate replays the draws its observer gives",
+    seed = seeds(),
+    other = seeds()
+)]
+fn observer_recorded(seed: u64, other: u64) -> bool {
+    struct Replaying(Vec<Recorded>, Vec<Outcome>);
+    impl Observer for Replaying {
+        fn allowance(&mut self, _prop: &Prop) -> Allowance {
+            Allowance::new(1000)
+        }
+        fn recorded(&mut self, _prop: &Prop) -> Vec<Recorded> {
+            self.0.clone()
+        }
+        fn on_outcome(&mut self, outcome: &Outcome) {
+            self.1.push(outcome.clone());
+        }
+    }
+    let prop = sevens();
+    let found = evaluate_property(seed, &prop, false, &attempts(1000), None)
+        .counter_example
+        .expect("one value in seven fails");
+    let recorded = Recorded::new(
+        seed,
+        found.attempt,
+        drawn_by(&prop, seed, found.attempt),
+    );
+    let mut observer = Replaying(vec![recorded], Vec::new());
+    let spec: Spec = prop.into();
+    evaluate(other, &spec, &mut observer) == Ok(false)
+        && observer.1.len() == 1
+        && observer.1[0].replayed == 1
+        && observer.1[0]
+            .counter_example
+            .as_ref()
+            .is_some_and(|example| example.seed == Some(seed))
+}
+
+/// The draw a counterexample was found at, from its run's own record,
+/// by parameter name.
+fn found_drawn(
+    example: &minigun::search::CounterExample,
+) -> Vec<(String, String)> {
+    match example.path_arguments.first() {
+        Some(arguments) => arguments
+            .iter()
+            .map(|argument| (argument.name.clone(), argument.value.clone()))
+            .collect(),
+        None => vec![("_0".to_string(), example.path[0].clone())],
+    }
+}
+
+#[minigun::prop(
+    "a recorded draw replays past discarded attempts and unordered sets",
+    seed = seeds(),
+    other = seeds(),
+    sets = bools()
+)]
+fn recorded_discards_and_sets(seed: u64, other: u64, sets: bool) -> bool {
+    let prop = if sets {
+        prop(
+            "big sets",
+            bounded_hash_sets(0, 12, int_range(0u32, 1000)),
+            |xs: HashSet<u32>| xs.len() < 6,
+        )
+    } else {
+        let evens = int_range(0u32, 1000).filter(|x: &u32| x.is_multiple_of(2));
+        prop("evens", evens, |x: u32| x % 7 != 3)
+    };
+    let Some(found) =
+        evaluate_property(seed, &prop, false, &attempts(1000), None)
+            .counter_example
+    else {
+        return true;
+    };
+    let recorded = Recorded::new(seed, found.attempt, found_drawn(&found));
+    let outcome = evaluate_recorded(
+        other,
+        &prop,
+        false,
+        &attempts(1000),
+        None,
+        &[recorded],
+    );
+    outcome.replayed == 1
+        && outcome.stale.is_empty()
+        && outcome
+            .counter_example
+            .is_some_and(|example| example.seed == Some(seed))
+}
+
+#[minigun::prop(
+    "a recorded draw under another name is stale",
+    seed = seeds(),
+    attempt = int_range(0usize, 20)
+)]
+fn renamed_stale(seed: u64, attempt: usize) -> bool {
+    let prop = specify::collect(&named_sevens())[0].clone();
+    let mut drawn = drawn_by(&prop, seed, attempt);
+    drawn[1].0 = "c".to_string();
+    let recorded = Recorded::new(seed, attempt, drawn);
+    let outcome =
+        evaluate_recorded(seed, &prop, false, &attempts(50), None, &[recorded]);
+    outcome.stale.len() == 1 && outcome.replayed == 0
+}
+
+#[minigun::prop(
+    "a stale draw's error comes before the property's own",
+    seed = seeds(),
+    attempt = int_range(0usize, 20)
+)]
+fn stale_error_first(seed: u64, attempt: usize) -> bool {
+    let holds = prop("holds", int_range(0u32, 1000), |_: u32| true);
+    let recorded = Recorded::new(
+        seed,
+        attempt,
+        vec![("_0".to_string(), "not drawn".to_string())],
+    );
+    // Negated, the property expects a counterexample and finds none.
+    let outcome =
+        evaluate_recorded(seed, &holds, true, &attempts(50), None, &[recorded]);
+    let expected = format!(
+        "Property \"holds\" has recorded counter examples that no longer \
+         draw the arguments they drew when recorded, so one of its \
+         generators changed: attempt {} of seed {seed}. They no longer \
+         cover the failures they recorded; remove them from the \
+         regressions file\nFound no counter example for \"holds\" however \
+         one was expected",
+        attempt + 1
+    );
+    !outcome.holds && outcome.error.as_deref() == Some(expected.as_str())
+}
+
+#[minigun::prop(
+    "replays run in order: holding ones counted, the first failing one wins",
+    seed = seeds(),
+    other = seeds()
+)]
+fn replays_in_order(seed: u64, other: u64) -> bool {
+    let prop = sevens();
+    let examples = first_arguments(&prop, seed, 200).expect("no discards");
+    let fails = |k: &usize| {
+        examples[*k].args.parse::<u32>().expect("a number") % 7 == 3
+    };
+    let failing: Vec<usize> =
+        (0..examples.len()).filter(fails).take(2).collect();
+    let Some(holding) = (0..examples.len()).find(|k| !fails(k)) else {
+        return true;
+    };
+    if failing.len() < 2 {
+        return true;
+    }
+    let entry = |k: usize| Recorded::new(seed, k, drawn_by(&prop, seed, k));
+    let entries = [entry(holding), entry(failing[1]), entry(failing[0])];
+    let outcome =
+        evaluate_recorded(other, &prop, false, &attempts(50), None, &entries);
+    outcome.replayed == 2
+        && outcome.attempts == 0
+        && outcome.counter_example.is_some_and(|example| {
+            example.seed == Some(seed) && example.attempt == failing[1]
+        })
 }

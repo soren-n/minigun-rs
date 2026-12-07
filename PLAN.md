@@ -692,6 +692,25 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   `version: true` is not taken for version 1. `record` loads, appends
   and saves through one temporary name, unlocked: the runner item must
   record from one thread, as minigun-py records from the main process.
+- Done in phase 6: the replay. `specify::Recorded` and
+  `evaluate_recorded` (beside `evaluate_property`, which replays
+  nothing, so the internals' signatures stay); `Observer::recorded`,
+  defaulted. A recorded attempt is drawn again by drawing attempts 0 to
+  k from the property's source, its text compared by parameter name
+  (`_0` for `prop()`); the search evaluates the replays first, labels
+  unrecorded, a failing one marked with its seed and its shrink the
+  same as in its run; `judge` exempts a replayed counterexample from the
+  not-tested check, as minigun-py's does. Drawn texts are compared with
+  the items of every brace sorted (`layout::canonical`), since a
+  `HashMap`'s or `HashSet`'s `Debug` order varies between processes;
+  minigun-py compares its canonical text for the same reason. For the
+  runner item: record a failure by drawing its attempt again on the main
+  thread through the same `drawn_text`, as minigun-py does, so a
+  property without parameters records `[]`; skip a counterexample whose
+  `seed` is set.
+- Open, both versions: a recorded attempt index is drawn up to with no
+  bound, so a hand-edited huge index runs for as long. A cap at load, or
+  the deadline checked while redrawing, would bound it.
 
 ### Phase 7: stateful testing (0.3.0)
 

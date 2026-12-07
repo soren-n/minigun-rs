@@ -60,6 +60,48 @@ pub(crate) fn layout(text: &str) -> Option<String> {
     out.contains('\n').then_some(out)
 }
 
+/// `text` with the items of every brace sorted, for comparing the
+/// `Debug` text of values whose maps and sets iterate in an order that
+/// varies between processes (`HashMap`, `HashSet`): two such values with
+/// the same entries give the same text. A struct's fields are sorted too.
+/// Text that does not read as balanced brackets is returned as it is.
+pub(crate) fn canonical(text: &str) -> String {
+    match item(text, 0, None, 0) {
+        Some((item, _)) => {
+            let mut out = String::with_capacity(text.len());
+            canonical_item(&item, &mut out);
+            out
+        }
+        None => text.to_string(),
+    }
+}
+
+/// Write the canonical text of `item` to `out`.
+fn canonical_item(item: &Item<'_>, out: &mut String) {
+    for piece in &item.pieces {
+        match piece {
+            Piece::Text(text) => out.push_str(text),
+            Piece::Group(group) => {
+                let mut items: Vec<String> = group
+                    .items
+                    .iter()
+                    .map(|item| {
+                        let mut text = String::new();
+                        canonical_item(item, &mut text);
+                        text
+                    })
+                    .collect();
+                if group.open.starts_with('{') {
+                    items.sort();
+                }
+                out.push_str(group.open);
+                out.push_str(&items.join(", "));
+                out.push_str(group.close);
+            }
+        }
+    }
+}
+
 /// The item of `text` from `start`, up to a `, ` separating it from the
 /// next or the closing bracket `close` (`" }"` for a padded brace), or
 /// the end when `close` is `None`; and where it ends. `None` when the
@@ -298,7 +340,37 @@ fn piece_width(piece: &Piece<'_>) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::layout;
+    use super::{canonical, layout};
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn canonical_text_sorts_braces() {
+        assert_eq!(canonical("{3, 1, 2}"), "{1, 2, 3}");
+        assert_eq!(
+            canonical(r#"{"b": [2, 1], "a": {9, 8}}"#),
+            r#"{"a": {8, 9}, "b": [2, 1]}"#
+        );
+        assert_eq!(canonical("S { b: 1, a: (2, 1) }"), "S { a: (2, 1), b: 1 }");
+        assert_eq!(canonical(r#"{"}, ", "a"}"#), r#"{"a", "}, "}"#);
+        assert_eq!(canonical("[3, 1]"), "[3, 1]");
+        assert_eq!(canonical("{1, ]"), "{1, ]");
+        // Equal sets and maps give the same text whatever their order.
+        for n in 0..20 {
+            let a: HashSet<u32> = (0..n).collect();
+            let b: HashSet<u32> = (0..n).rev().collect();
+            assert_eq!(
+                canonical(&format!("{a:?}")),
+                canonical(&format!("{b:?}"))
+            );
+            let a: HashMap<u32, u32> = (0..n).map(|k| (k, k * 3)).collect();
+            let b: HashMap<u32, u32> =
+                (0..n).rev().map(|k| (k, k * 3)).collect();
+            assert_eq!(
+                canonical(&format!("{a:?}")),
+                canonical(&format!("{b:?}"))
+            );
+        }
+    }
 
     /// `text` laid out, or itself when it stays on one line.
     fn laid(text: &str) -> String {

@@ -47,6 +47,14 @@
 //! counted. The labels are recorded per thread, and a search run by a
 //! law records its own, apart from the search evaluating the law.
 //!
+//! A search can be given replays: failing draws recorded by earlier
+//! runs, drawn again (see [`crate::specify::evaluate_recorded`]). They
+//! are evaluated before the search's own attempts, and one that still
+//! fails is shrunk and reported like a counterexample the search drew,
+//! marked with the seed of the run that recorded it
+//! ([`CounterExample::seed`]). Replays are not attempts, and their labels
+//! are not counted.
+//!
 //! Every counterexample keeps its shrink path: the arguments found and
 //! those of every accepted shrink step, so a report can show how it was
 //! reached.
@@ -525,6 +533,10 @@ pub struct CounterExample {
     /// The arguments of each step of `path` by parameter name, when the
     /// property names them; empty otherwise.
     pub path_arguments: Vec<Vec<Argument>>,
+    /// The seed of the earlier run whose recorded draw this
+    /// counterexample replays, `attempt` being its index in that run;
+    /// `None` when the search drew it.
+    pub seed: Option<u64>,
 }
 
 /// An argument of a counterexample, by its parameter's name.
@@ -578,6 +590,20 @@ pub struct Search {
     /// The requirements made with [`cover`], in the order they were first
     /// made.
     pub coverage: Vec<Coverage>,
+    /// Replays of recorded draws on which the law was evaluated; a replay
+    /// whose arguments the law rejects with [`assume`] is skipped.
+    pub replayed: usize,
+}
+
+/// A failing draw recorded by an earlier run, drawn again, to evaluate
+/// before a search's own attempts.
+pub(crate) struct Replay<A> {
+    /// The seed of the run that recorded it.
+    pub(crate) seed: u64,
+    /// The zero-based index of the attempt that drew it.
+    pub(crate) attempt: usize,
+    /// The arguments drawn again.
+    pub(crate) dissection: Dissection<A>,
 }
 
 impl Search {
@@ -631,7 +657,7 @@ where
         max_attempts,
         (deadline, shrink_deadline),
         on_found,
-        None,
+        (None, Vec::new()),
     )
 }
 
@@ -645,7 +671,7 @@ pub(crate) fn search_rendered<A, V>(
     max_attempts: usize,
     (deadline, shrink_deadline): (Option<Instant>, Option<Instant>),
     on_found: Option<&mut dyn FnMut(&CounterExample)>,
-    render: Option<&Render<A>>,
+    (render, replays): (Option<&Render<A>>, Vec<Replay<A>>),
 ) -> Search
 where
     A: Clone + Debug + 'static,
@@ -654,11 +680,34 @@ where
     let arguments =
         |value: &A| render.map_or_else(Vec::new, |render| render(value));
     let _hook = HookGuard::acquire();
-    let recording = Recording::start(Some(Recorder::default()));
-    let mut attempts = max_attempts;
-    let mut discards = 0;
+    // Replays come first, their labels unrecorded; the first that still
+    // fails is the counterexample, and no attempt is made.
+    let mut replayed = 0;
     let mut failed = None;
-    for attempt in 0..max_attempts {
+    {
+        let _replaying = Recording::start(None);
+        for replay in replays {
+            match evaluate(&law, replay.dissection.head.clone()) {
+                Evaluation::Discarded => {}
+                Evaluation::Holds => replayed += 1,
+                Evaluation::Fails(failure) => {
+                    replayed += 1;
+                    failed = Some((
+                        replay.dissection,
+                        replay.attempt,
+                        failure,
+                        Some(replay.seed),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    let recording = Recording::start(Some(Recorder::default()));
+    let limit = if failed.is_some() { 0 } else { max_attempts };
+    let mut attempts = limit;
+    let mut discards = 0;
+    for attempt in 0..limit {
         if attempt > discards
             && deadline.is_some_and(|deadline| Instant::now() >= deadline)
         {
@@ -679,7 +728,7 @@ where
             Evaluation::Discarded => discards += 1,
             Evaluation::Fails(failure) => {
                 attempts = attempt + 1;
-                failed = Some((dissection, attempt, failure));
+                failed = Some((dissection, attempt, failure, None));
                 break;
             }
         }
@@ -687,7 +736,7 @@ where
     let recorder = recording
         .finish()
         .expect("the search's recorder is installed until finished");
-    let counter_example = failed.map(|(dissection, attempt, failure)| {
+    let counter_example = failed.map(|(dissection, attempt, failure, seed)| {
         if let Some(on_found) = on_found {
             on_found(&CounterExample {
                 args: format!("{:?}", dissection.head),
@@ -698,15 +747,18 @@ where
                 minimal: true,
                 path: Vec::new(),
                 path_arguments: Vec::new(),
+                seed,
             });
         }
-        trim(
+        let mut found = trim(
             &law,
             dissection,
             (attempt, failure),
             shrink_deadline,
             &arguments,
-        )
+        );
+        found.seed = seed;
+        found
     });
     Search {
         attempts,
@@ -714,6 +766,7 @@ where
         counter_example,
         labels: recorder.counts,
         coverage: recorder.coverage,
+        replayed,
     }
 }
 
@@ -763,6 +816,7 @@ where
         failure,
         shrinks: path.len() - 1,
         minimal,
+        seed: None,
         path,
         // Nothing is named without a renderer.
         path_arguments: if path_arguments.iter().all(Vec::is_empty) {

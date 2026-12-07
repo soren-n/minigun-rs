@@ -15,6 +15,16 @@
 //! requirement unmet: when it lies above the upper bound of the Wilson
 //! score interval at [`COVERAGE_Z`] of the label's share.
 //!
+//! A property can be given recorded draws to replay ([`Recorded`]): the
+//! run seed and attempt index of failing draws from earlier runs, with
+//! the text of what they drew. A property's draws depend only on the seed
+//! and its description, so each is drawn again and evaluated before the
+//! property's own attempts. One whose attempt now draws arguments with
+//! other `Debug` text (maps and sets compared whatever their order) is
+//! stale, and the property fails: usually a generator changed, but a
+//! generator that is not deterministic, or a value whose `Debug` text
+//! differs between runs (an address), is stale too.
+//!
 //! ```
 //! use minigun::generate::{int_range, tuples, vecs};
 //! use minigun::specify::{Spec, prop};
@@ -48,7 +58,7 @@ use crate::cardinality::Cardinality;
 use crate::generate::{EXAMPLE_DRAWS_PER_VALUE, Generator};
 use crate::rng::Rng;
 use crate::search::{
-    self, Argument, CounterExample, Coverage, Search, Verdict,
+    self, Argument, CounterExample, Coverage, Replay, Search, Verdict,
 };
 
 /// A specification: a tree of properties under negation and conjunction.
@@ -70,12 +80,15 @@ impl From<Prop> for Spec {
 
 /// The search a property runs, its law and generator erased.
 trait Law {
+    /// The search, after the replays of the `recorded` draws that still
+    /// draw what they recorded, and the stale ones.
     fn search(
         &self,
         rng: &mut Rng,
         allowance: &Allowance,
         on_found: Option<&mut dyn FnMut(&CounterExample)>,
-    ) -> Search;
+        replaying: (&str, &[Recorded]),
+    ) -> (Search, Vec<Recorded>);
 
     /// The arguments of one draw from `rng`, or `None` when the
     /// generator discards it.
@@ -100,16 +113,45 @@ where
         rng: &mut Rng,
         allowance: &Allowance,
         on_found: Option<&mut dyn FnMut(&CounterExample)>,
-    ) -> Search {
-        search::search_rendered(
+        (desc, recorded): (&str, &[Recorded]),
+    ) -> (Search, Vec<Recorded>) {
+        let mut replays = Vec::new();
+        let mut stale = Vec::new();
+        for entry in recorded {
+            // The attempts of a run draw in sequence from the property's
+            // source, and the law never draws from it: the attempts
+            // before the recorded one are drawn and dropped.
+            let mut source = property_rng(entry.seed, desc);
+            let mut drawn = None;
+            for _ in 0..=entry.attempt {
+                drawn = self.generator.sample(&mut source);
+            }
+            match drawn {
+                Some(dissection)
+                    if same_drawn(
+                        &self.drawn_text(&dissection.head),
+                        &entry.drawn,
+                    ) =>
+                {
+                    replays.push(Replay {
+                        seed: entry.seed,
+                        attempt: entry.attempt,
+                        dissection,
+                    });
+                }
+                _ => stale.push(entry.clone()),
+            }
+        }
+        let search = search::search_rendered(
             rng,
             &self.law,
             &self.generator,
             allowance.max_attempts,
             (allowance.deadline, allowance.shrink_deadline),
             on_found,
-            self.render.as_deref(),
-        )
+            (self.render.as_deref(), replays),
+        );
+        (search, stale)
     }
 
     fn draw(&self, rng: &mut Rng) -> Option<Example> {
@@ -121,6 +163,34 @@ where
                 .as_ref()
                 .map_or_else(Vec::new, |render| render(&value)),
         })
+    }
+}
+
+/// Whether two drawn texts name the same parameters in the same order
+/// with the same values, maps and sets compared whatever their order
+/// (see [`layout::canonical`](crate::layout::canonical)).
+fn same_drawn(a: &[(String, String)], b: &[(String, String)]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|((name_a, text_a), (name_b, text_b))| {
+            name_a == name_b
+                && (text_a == text_b
+                    || crate::layout::canonical(text_a)
+                        == crate::layout::canonical(text_b))
+        })
+}
+
+impl<A: Debug, F> TypedLaw<A, F> {
+    /// The text of drawn arguments by parameter name, as a regressions
+    /// file records them: `_0` for the one value of a property that does
+    /// not name its arguments.
+    fn drawn_text(&self, value: &A) -> Vec<(String, String)> {
+        match &self.render {
+            Some(render) => render(value)
+                .into_iter()
+                .map(|argument| (argument.name, argument.value))
+                .collect(),
+            None => vec![("_0".to_string(), format!("{value:?}"))],
+        }
     }
 }
 
@@ -453,6 +523,48 @@ pub struct Outcome {
     /// The requirements made with [`cover`](crate::cover), in the order
     /// they were first made.
     pub coverage: Vec<Coverage>,
+    /// Recorded draws replayed before the attempts, counting only those
+    /// on which the law was evaluated.
+    pub replayed: usize,
+    /// Recorded draws that no longer draw the arguments they drew when
+    /// recorded, so a generator changed; they are not replayed, and the
+    /// property does not hold.
+    pub stale: Vec<Recorded>,
+}
+
+/// A failing draw recorded by an earlier run, for a property to replay
+/// before its own attempts (see [`evaluate_recorded`]).
+///
+/// Fields may be added in any 0.x release: outside minigun, build one
+/// with [`Recorded::new`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Recorded {
+    /// The seed of the run that drew it.
+    pub seed: u64,
+    /// The zero-based index of the attempt that drew it.
+    pub attempt: usize,
+    /// The text of the arguments it drew, by parameter name in order
+    /// (`_0` for a property that does not name them), which its replay
+    /// must draw again.
+    pub drawn: Vec<(String, String)>,
+}
+
+impl Recorded {
+    /// The draw of attempt `attempt` in a run seeded with `seed`, which
+    /// drew `drawn`.
+    #[must_use]
+    pub fn new(
+        seed: u64,
+        attempt: usize,
+        drawn: Vec<(String, String)>,
+    ) -> Recorded {
+        Recorded {
+            seed,
+            attempt,
+            drawn,
+        }
+    }
 }
 
 impl Allowance {
@@ -502,6 +614,8 @@ impl Outcome {
             error: None,
             labels: BTreeMap::new(),
             coverage: Vec::new(),
+            replayed: 0,
+            stale: Vec::new(),
         }
     }
 
@@ -704,8 +818,15 @@ fn describe_shortfalls(
 /// not when the reason is not a counterexample.
 #[allow(clippy::cast_precision_loss)]
 fn judge(desc: &str, search: &Search, negated: bool) -> (bool, Option<String>) {
-    if search.evaluations() == 0
-        || search.discards as f64 > MAX_DISCARD_RATIO * search.attempts as f64
+    // A replayed counterexample was found before any attempt was made.
+    let replayed = search
+        .counter_example
+        .as_ref()
+        .is_some_and(|example| example.seed.is_some());
+    if !replayed
+        && (search.evaluations() == 0
+            || search.discards as f64
+                > MAX_DISCARD_RATIO * search.attempts as f64)
     {
         return (
             false,
@@ -756,12 +877,46 @@ pub fn evaluate_property(
     allowance: &Allowance,
     on_found: Option<&mut dyn FnMut(&CounterExample)>,
 ) -> Outcome {
+    evaluate_recorded(seed, prop, negated, allowance, on_found, &[])
+}
+
+/// [`evaluate_property`], replaying the `recorded` draws of earlier runs
+/// in order before the property's own attempts. One whose attempt no
+/// longer draws the arguments it recorded is stale: it is not replayed,
+/// and the property does not hold, its error naming the stale draws. A
+/// replay that still fails is the counterexample, shrunk and marked with
+/// the recorded seed ([`CounterExample::seed`]), and no attempt is made;
+/// `on_found` is called with it, the seed set. A recorded attempt index
+/// is drawn up to, so a huge one takes as long.
+///
+/// One of the runner's internals, public for tools built on minigun:
+/// it may change in any 0.x release.
+#[must_use]
+pub fn evaluate_recorded(
+    seed: u64,
+    prop: &Prop,
+    negated: bool,
+    allowance: &Allowance,
+    on_found: Option<&mut dyn FnMut(&CounterExample)>,
+    recorded: &[Recorded],
+) -> Outcome {
     let started = Instant::now();
     let mut rng = property_rng(seed, &prop.desc);
     let on_found = if negated { None } else { on_found };
-    let search = prop.law.search(&mut rng, allowance, on_found);
+    let (search, stale) =
+        prop.law
+            .search(&mut rng, allowance, on_found, (&prop.desc, recorded));
     let duration = started.elapsed();
-    let (holds, error) = judge(&prop.desc, &search, negated);
+    let (mut holds, mut error) = judge(&prop.desc, &search, negated);
+    if !stale.is_empty() {
+        holds = false;
+        let mut text = stale_error(&prop.desc, &stale);
+        if let Some(error) = error {
+            text.push('\n');
+            text.push_str(&error);
+        }
+        error = Some(text);
+    }
     Outcome {
         desc: prop.desc.clone(),
         negated,
@@ -773,13 +928,39 @@ pub fn evaluate_property(
         error,
         labels: search.labels,
         coverage: search.coverage,
+        replayed: search.replayed,
+        stale,
     }
+}
+
+/// The error of a property with stale recorded draws, as minigun-py
+/// words it.
+fn stale_error(desc: &str, stale: &[Recorded]) -> String {
+    let entries: Vec<String> = stale
+        .iter()
+        .map(|entry| {
+            format!("attempt {} of seed {}", entry.attempt + 1, entry.seed)
+        })
+        .collect();
+    format!(
+        "Property \"{desc}\" has recorded counter examples that no longer \
+         draw the arguments they drew when recorded, so one of its \
+         generators changed: {}. They no longer cover the failures they \
+         recorded; remove them from the regressions file",
+        entries.join(", ")
+    )
 }
 
 /// Callbacks of [`evaluate`].
 pub trait Observer {
     /// The allowance of a property about to start.
     fn allowance(&mut self, prop: &Prop) -> Allowance;
+
+    /// The draws recorded by earlier runs that a property about to start
+    /// replays first (see [`evaluate_recorded`]); none by default.
+    fn recorded(&mut self, _prop: &Prop) -> Vec<Recorded> {
+        Vec::new()
+    }
 
     /// A property starts.
     fn on_start(&mut self, _prop: &Prop) {}
@@ -814,14 +995,16 @@ pub fn evaluate(
     for (prop, negated) in leaves(spec) {
         observer.on_start(prop);
         let allowance = observer.allowance(prop);
+        let recorded = observer.recorded(prop);
         let mut on_found =
             |example: &CounterExample| observer.on_found(prop, example);
-        let outcome = evaluate_property(
+        let outcome = evaluate_recorded(
             seed,
             prop,
             negated,
             &allowance,
             Some(&mut on_found),
+            &recorded,
         );
         held.insert(prop.desc.clone(), outcome.holds);
         observer.on_outcome(&outcome);
