@@ -7,8 +7,9 @@ from a seed.
 
 This is the Rust counterpart of
 [minigun for Python](https://github.com/soren-n/minigun-py). It is under
-development: 0.0.1 is a first end-to-end version, and its API will change
-before 0.1.0. [PLAN.md](PLAN.md) holds the plan.
+development: 0.0.2 adds the generators and the `#[prop]` and
+`#[derive(Generate)]` macros to the first end-to-end version, and the API
+will change before 0.1.0. [PLAN.md](PLAN.md) holds the plan.
 
 ## Getting started
 
@@ -17,7 +18,7 @@ libtest harness:
 
 ```toml
 [dev-dependencies]
-minigun = "0.0.1"
+minigun = "0.0.2"
 
 [[test]]
 name = "props"
@@ -25,22 +26,50 @@ harness = false
 ```
 
 Then write `tests/props/main.rs`: one module per area, each with a
-`spec()` of properties.
+`spec()` of properties. A property is a function of its arguments, which
+are drawn from named generators or from their types' default ones.
 
 ```rust
 mod arithmetic {
-    use minigun::generate::{int_range, tuples};
-    use minigun::{Spec, conj, prop};
+    use minigun::generate::int_range;
+    use minigun::{Generate, Spec, conj, prop};
+
+    // A named generator for each argument.
+    #[prop("addition commutes", a = int_range(-99, 99), b = int_range(-99, 99))]
+    fn addition_commutes(a: i32, b: i32) -> bool {
+        a + b == b + a
+    }
+
+    // Arguments drawn from their types' default generators. A panic, here
+    // from assert_eq!, is a failure.
+    #[prop("reversing twice is the identity")]
+    fn reverse_twice(xs: Vec<u8>) {
+        let mut ys = xs.clone();
+        ys.reverse();
+        ys.reverse();
+        assert_eq!(ys, xs);
+    }
+
+    // Your own types draw through derive(Generate).
+    #[derive(Clone, Debug, Generate)]
+    enum Shape {
+        Square { side: u8 },
+        Rectangle { width: u8, height: u8 },
+    }
+
+    #[prop("an area fits in a u16")]
+    fn area_fits(shape: Shape) -> bool {
+        let area = match shape {
+            Shape::Square { side } => u32::from(side).pow(2),
+            Shape::Rectangle { width, height } => {
+                u32::from(width) * u32::from(height)
+            }
+        };
+        area <= u32::from(u16::MAX)
+    }
 
     pub fn spec() -> Spec {
-        conj![
-            prop("zero is neutral", int_range(-99, 99), |x: i32| x + 0 == x),
-            prop(
-                "addition commutes",
-                tuples((int_range(-99, 99), int_range(-99, 99))),
-                |(a, b): (i32, i32)| a + b == b + a,
-            ),
-        ]
+        conj![addition_commutes(), reverse_twice(), area_fits()]
     }
 }
 
@@ -50,7 +79,10 @@ minigun::main!(time_budget = 10, modules = [arithmetic]);
 `cargo test --test props` runs every property within the time budget,
 prints the seed, and shrinks each counterexample it finds;
 `-- --seed N` repeats a run and `-- --time-budget S` changes the budget.
-Inside an ordinary `#[test]`, `minigun::check(spec)` runs a spec.
+A property left out of its module's `conj![...]` is reported as unused
+code. The `prop()` function builds the same property from a generator and
+a closure, for properties built from data. Inside an ordinary `#[test]`,
+`minigun::check(spec)` runs a spec.
 
 ## License
 

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.0.2 (2026-12-07)
+
+The generators, and the first release of `minigun-macros`: `#[prop]`
+and `#[derive(Generate)]`.
+
 - `ints::<T>()` for every integer type: `u8` and `i8` uniformly; wider
   types draw a boundary value (`0`, `1`, `-1`, `MIN`, `MAX`) with
   probability 10% and otherwise minigun-py's `ints` tiers, shrinking
