@@ -3,3 +3,9 @@
 
 # Backup files written by rustfmt
 **/*.rs.bk
+
+# The smoke crate's generated files
+/tools/smoke/Cargo.lock
+/tools/smoke/target
+/tools/smoke/tests
+/tools/smoke/*.log

@@ -82,6 +82,10 @@
   coverage_shortfalls, evaluate_property}`,
   `search::find_counter_example`) say they may change in any 0.x
   release.
+- The README's example passes clippy (its `a + b == b + a` tripped the
+  deny-by-default `eq_op` lint), and CI checks it from a crate of its
+  own (`tools/smoke/`) with the libtest flags cargo passes. The release
+  workflow passes the crates.io token in `CARGO_REGISTRY_TOKEN`.
 - The harness accepts `--no-capture`, as libtest's help now spells
   `--nocapture`, and a filter matching no property says how to run one
   target (`--lib`, `--test NAME`), since `cargo test <filter>` passes it

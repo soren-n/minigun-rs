@@ -101,9 +101,10 @@ jobs:
           | python3 -c 'import json, sys; json.load(sys.stdin)'
 
   # Line coverage of the unit tests and the self-tests together, at least
-  # 60%. cargo-llvm-cov is installed from its release archive, as its
-  # README describes; doctests need nightly to be measured and are left
-  # out. The self-tests run as the tutorial's Measuring coverage shows.
+  # 90% (it measured 97.8% when the floor was set). cargo-llvm-cov is
+  # installed from its release archive, as its README describes; doctests
+  # need nightly to be measured and are left out. The self-tests run as
+  # the tutorial's Measuring coverage shows.
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
@@ -136,7 +137,35 @@ jobs:
         cargo llvm-cov --no-report -p minigun --test self -- --time-budget 30 \
           | tee self.log
         grep -qx 'Tests: PASS' self.log
-        cargo llvm-cov report --summary-only --fail-under-lines 60
+        cargo llvm-cov report --summary-only --fail-under-lines 90
+
+  # minigun used as a user uses it, from a crate of its own: the README's
+  # example as a harness target under clippy's pedantic lints, check()
+  # inside #[test]s, the libtest flags cargo passes to every target, and a
+  # filter matching no property. Its Cargo.lock is not kept: it resolves
+  # minigun's dependencies fresh, as a user's new crate does.
+  smoke:
+    name: Consumer smoke test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: stable
+        components: clippy
+
+    - name: Setup Rust cache
+      uses: Swatinem/rust-cache@v2
+      with:
+        key: smoke
+        workspaces: tools/smoke
+
+    - name: Run the smoke test
+      run: bash tools/smoke/run.sh
 
   # The workspace under cargo-nextest, which runs the self-test harness
   # as the one test `minigun` (see the run module's docs). nextest is

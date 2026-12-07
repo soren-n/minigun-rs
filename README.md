@@ -37,7 +37,8 @@ mod arithmetic {
     // A named generator for each argument.
     #[prop("addition commutes", a = int_range(-99, 99), b = int_range(-99, 99))]
     fn addition_commutes(a: i32, b: i32) -> bool {
-        a + b == b + a
+        // Not `a + b == b + a`, which clippy's eq_op lint refuses.
+        a.checked_add(b) == b.checked_add(a)
     }
 
     // Arguments drawn from their types' default generators. A panic, here
@@ -65,7 +66,7 @@ mod arithmetic {
                 u32::from(width) * u32::from(height)
             }
         };
-        area <= u32::from(u16::MAX)
+        u16::try_from(area).is_ok()
     }
 
     pub fn spec() -> Spec {

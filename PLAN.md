@@ -566,10 +566,15 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   fmt, clippy, docs and `cargo publish --dry-run` on Linux stable, and
   tests on Linux stable, Linux 1.88 and Windows stable; every job
   time-limited. cargo-deny on every change and weekly. Added in this
-  phase: coverage (`cargo llvm-cov`, 60% minimum of lines, the unit
-  tests and the self-tests, which it runs as the tutorial's Measuring
-  coverage shows) and a cargo-nextest job, each installing its tool
-  from its release archive with curl, no new action.
+  phase: coverage (`cargo llvm-cov`, 90% minimum of lines, raised from
+  60% after the milestone review, the unit tests and the self-tests,
+  which it runs as the tutorial's Measuring coverage shows) and a
+  cargo-nextest job, each installing its tool from its release archive
+  with curl, no new action; and a consumer smoke test
+  (`tools/smoke/`, from the milestone review), a crate of its own that
+  uses minigun as a user does: the README's example as its harness
+  target, `check` in `#[test]`s, `--no-capture` and a filter matching
+  no property.
 - A release workflow (also set up early) that refuses a tag not matching
   the workspace version or lacking a changelog entry, publishes, and
   creates the GitHub release with the changelog entry as notes. From

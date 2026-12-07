@@ -1,0 +1,17 @@
+# A crate that uses minigun as a user would, run by tools/smoke/run.sh in
+# CI: its own workspace, so it is not part of minigun's.
+[package]
+name = "smoke"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dev-dependencies]
+minigun = { path = "../../minigun" }
+
+# The README's example, which run.sh writes to tests/props/main.rs.
+[[test]]
+name = "props"
+harness = false

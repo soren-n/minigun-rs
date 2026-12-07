@@ -73,8 +73,11 @@ jobs:
 
     # Both crates at the workspace version: --workspace publishes
     # minigun-macros first, since minigun pins it.
+    # The token in cargo's environment variable, not on the command line.
     - name: Publish to crates.io
-      run: cargo publish --workspace --token ${{ secrets.CRATES_API_TOKEN }}
+      env:
+        CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_API_TOKEN }}
+      run: cargo publish --workspace
 
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v3
