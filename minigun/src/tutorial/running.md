@@ -119,6 +119,11 @@ replay that still fails is shrunk and reported like any counterexample,
 marked with the recorded seed and attempt; a replay that holds, because
 the bug was fixed, lets the property go on to its attempts. A failure
 found by a replay is not recorded again.
+`check_with(spec, &CheckOptions::new().regressions("tests/regressions/spec.json"))`
+does the same with one file per specification: a file recording another
+specification's properties is refused, so give each `#[test]` its own.
+The flag is given on every run, so add it wherever the tests run, in CI
+as at the desk: `main!` does not take a directory of its own.
 
 An entry records the seed of the run that found the failure and the
 index of the attempt that drew it, the arguments that attempt drew, and
@@ -153,7 +158,8 @@ since a `HashMap`'s or `HashSet`'s `Debug` text lists them in an order
 that changes from one process to the next; but a value whose `Debug`
 text shows other per-process state, such as an address, makes its
 entries stale in every other run, so give its type a `Debug` of its
-own. Keep the directory in version control so that everyone replays
+own. For the same reason, a change to a type's `Debug`, the standard
+library's included, makes its entries stale. Keep the directory in version control so that everyone replays
 the same failures. Entries are only removed by hand, and an entry
 naming a property its module no longer defines is an error reported
 before anything runs, so renaming a property cannot silently drop the
@@ -195,9 +201,8 @@ so the time budget holds; to select properties, use `cargo test`.
 Modules are ordinary Rust modules, so helpers shared between test modules
 go in a module of the target that `main!` does not list.
 
-minigun-py's regressions files, which replay recorded failures on every
-run, and its selection of the properties a change can affect, have no
-counterpart in this version: replay a failure with its seed.
+minigun-py's selection of the properties a change can affect has no
+counterpart in this version.
 
 ## Measuring coverage
 

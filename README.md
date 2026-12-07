@@ -89,7 +89,8 @@ recorded ones first in every later run.
 A property left out of its module's `conj![...]` is reported as unused
 code. The `prop()` function builds the same property from a generator and
 a closure, for properties built from data. Inside an ordinary `#[test]`,
-`minigun::check(spec)` runs a spec.
+`minigun::check(spec)` runs a spec, and `minigun::check_with` takes a
+seed, shrink paths and a regressions file.
 
 The [tutorial](https://docs.rs/minigun/latest/minigun/tutorial/index.html)
 (the `minigun::tutorial` module) introduces property-based testing and

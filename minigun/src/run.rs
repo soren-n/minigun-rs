@@ -104,8 +104,8 @@ use crate::parallel;
 use crate::regressions::{self, Regression, RegressionsError};
 use crate::report::{
     Color, ModuleReport, Output, Painter, Report, arguments_text,
-    describe_found, describe_outcome, examples_json, examples_text,
-    exception_text, format_distribution, indent, short_of_limit,
+    describe_found, describe_outcome, describe_path, examples_json,
+    examples_text, exception_text, format_distribution, indent, short_of_limit,
 };
 use crate::search::CounterExample;
 use crate::specify::{
@@ -610,17 +610,25 @@ impl Reporter<'_> {
             self.out
                 .line(&format!("FAIL [{}] {}", self.module, outcome.desc));
             self.out.line(&indent(&describe_outcome(outcome)));
+            let path = outcome.counter_example.as_ref().and_then(describe_path);
+            if let (true, Some(path)) = (self.verbose, path) {
+                self.out.line(&indent(&path));
+            }
         }
     }
 }
 
 impl Reporter<'_> {
-    /// The new counterexample of the property that just ended was
-    /// recorded in the regressions file `file`. Quiet and JSON reports
-    /// say so at the end; a check keeps no regressions yet.
-    fn recorded(&mut self, file: &str) {
-        if self.output == Output::Rich {
-            self.out.line(&self.painter.recorded(file));
+    /// The new counterexample of the property described by `desc`, which
+    /// just ended, was recorded in the regressions file `file`. Quiet and
+    /// JSON reports say so at the end.
+    fn recorded(&mut self, desc: &str, file: &str) {
+        match self.output {
+            Output::Rich => self.out.line(&self.painter.recorded(file)),
+            Output::Plain => self
+                .out
+                .line(&format!("RECORDED [{}] {desc} in {file}", self.module)),
+            Output::Quiet | Output::Json => {}
         }
     }
 }
@@ -641,13 +649,12 @@ struct Regressions {
 }
 
 impl Regressions {
-    /// Load the regressions file of each module of `specs` from
-    /// `directory`, refusing one that cannot be read or records a
-    /// property its module does not define.
-    fn load(
+    /// Load the regressions file of each specification of `files`,
+    /// refusing one that cannot be read or records a property its
+    /// specification does not define.
+    fn load<'s>(
         seed: u64,
-        directory: &Path,
-        specs: &[(&str, Spec)],
+        files: impl IntoIterator<Item = (&'s Spec, PathBuf)>,
     ) -> Result<Regressions, RegressionsError> {
         let mut kept = Regressions {
             seed,
@@ -656,8 +663,7 @@ impl Regressions {
             recorded_in: BTreeMap::new(),
             errors: Vec::new(),
         };
-        for (name, spec) in specs {
-            let path = regressions::module_file(directory, name);
+        for (spec, path) in files {
             let entries = regressions::load(&path)?;
             let props = specify::collect(spec);
             regressions::check_properties(
@@ -721,7 +727,7 @@ impl Regressions {
         match regressions::record(path, &regression) {
             Ok(true) => {
                 let file = path.display().to_string();
-                reporter.recorded(&file);
+                reporter.recorded(&outcome.desc, &file);
                 self.recorded_in.insert(outcome.desc.clone(), file);
             }
             Ok(false) => {}
@@ -730,15 +736,25 @@ impl Regressions {
     }
 }
 
-/// The observer of a check: its allowances and its reporter.
+/// The observer of a check: its allowances, its reporter, and its
+/// regressions with the properties they record.
 struct Checker<'a> {
     allowance: &'a mut dyn FnMut(&Prop) -> Allowance,
     reporter: Reporter<'a>,
+    regressions: Option<(Regressions, BTreeMap<String, Prop>)>,
 }
 
 impl Observer for Checker<'_> {
     fn allowance(&mut self, prop: &Prop) -> Allowance {
         (self.allowance)(prop)
+    }
+
+    fn recorded(&mut self, prop: &Prop) -> Vec<Recorded> {
+        self.regressions
+            .as_ref()
+            .and_then(|(kept, _)| kept.recorded.get(prop.desc()))
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn on_start(&mut self, prop: &Prop) {
@@ -751,6 +767,9 @@ impl Observer for Checker<'_> {
 
     fn on_outcome(&mut self, outcome: &Outcome) {
         self.reporter.outcome(outcome);
+        if let Some((kept, props)) = &mut self.regressions {
+            kept.record(&props[&outcome.desc], outcome, &mut self.reporter);
+        }
     }
 }
 
@@ -1207,10 +1226,12 @@ fn run_to(
     }
     // Every module's file is read and checked against all its
     // properties, selected or not, before any property runs.
-    let loaded = settings
-        .regressions
-        .as_deref()
-        .map(|directory| Regressions::load(seed, directory, &specs));
+    let loaded = settings.regressions.as_deref().map(|directory: &Path| {
+        let files = specs.iter().map(|(name, spec)| {
+            (spec, regressions::module_file(directory, name))
+        });
+        Regressions::load(seed, files)
+    });
     let regressions = match loaded.transpose() {
         Ok(regressions) => regressions,
         Err(error) => {
@@ -1449,7 +1470,140 @@ pub fn check(spec: impl Into<Spec>) {
 /// a description, and when a generator panics, after printing the seed.
 #[track_caller]
 pub fn check_with_seed(spec: impl Into<Spec>, seed: u64) {
-    let spec = spec.into();
+    check_with(spec, &CheckOptions::new().seed(seed));
+}
+
+/// Why an empty regressions file is refused.
+const EMPTY_REGRESSIONS: &str =
+    "CheckOptions::regressions requires a file, got an empty path";
+
+/// The options of [`check_with`], as minigun-py's `check` takes them.
+///
+/// ```
+/// use minigun::CheckOptions;
+///
+/// let options = CheckOptions::new().seed(42).verbose(true);
+/// assert_eq!(options.seed, Some(42));
+/// ```
+///
+/// Fields may be added in any 0.x release: build one with
+/// [`CheckOptions::new`] and its setters.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CheckOptions {
+    /// The seed; a fresh one, printed on failure, when `None`.
+    pub seed: Option<u64>,
+    /// Whether each failure shows its shrink path.
+    pub verbose: bool,
+    /// A regressions file (see [`regressions`]): its
+    /// counterexamples are replayed before each property's own attempts,
+    /// and the counterexample of every new failure is recorded in it. It
+    /// is created when missing.
+    pub regressions: Option<PathBuf>,
+}
+
+impl CheckOptions {
+    /// No seed (a fresh one), no shrink paths and no regressions file.
+    #[must_use]
+    pub fn new() -> CheckOptions {
+        CheckOptions::default()
+    }
+
+    /// Check with `seed`, to repeat a failing check.
+    #[must_use]
+    pub fn seed(mut self, seed: u64) -> CheckOptions {
+        self.seed = Some(seed);
+        self
+    }
+
+    /// Whether each failure shows its shrink path.
+    #[must_use]
+    pub fn verbose(mut self, verbose: bool) -> CheckOptions {
+        self.verbose = verbose;
+        self
+    }
+
+    /// Replay and record counterexamples in the regressions file `file`,
+    /// one file per specification: a file recording another
+    /// specification's properties is refused.
+    ///
+    /// # Panics
+    ///
+    /// When `file` is empty.
+    #[must_use]
+    pub fn regressions(mut self, file: impl Into<PathBuf>) -> CheckOptions {
+        let file = file.into();
+        assert!(!file.as_os_str().is_empty(), "{EMPTY_REGRESSIONS}");
+        self.regressions = Some(file);
+        self
+    }
+}
+
+/// [`check`] with `options`: a seed, shrink paths, and a regressions
+/// file whose counterexamples are replayed first and in which new
+/// failures are recorded.
+///
+/// ```no_run
+/// use minigun::CheckOptions;
+/// use minigun::generate::int_range;
+///
+/// let spec = minigun::prop("small", int_range(0, 99), |x: u8| x < 100);
+/// minigun::check_with(
+///     spec,
+///     &CheckOptions::new().regressions("tests/regressions/small.json"),
+/// );
+/// ```
+///
+/// # Panics
+///
+/// When the specification does not hold, two of its properties share a
+/// description, or the regressions file cannot be read or records a
+/// property the specification does not define; and when a generator
+/// panics, after printing the seed.
+#[track_caller]
+pub fn check_with(spec: impl Into<Spec>, options: &CheckOptions) {
+    let mut out = Out::Stdout;
+    if let Err(message) = check_to(&spec.into(), options, &mut out) {
+        panic!("{message}");
+    }
+}
+
+/// The call that repeats a failed check seeded with `seed`: with its
+/// regressions file, when it has one, since a replay may be the failure.
+fn reproduce_check(seed: u64, regressions: Option<&Path>) -> String {
+    match regressions {
+        None => format!("minigun::check_with_seed(spec, {seed})"),
+        Some(file) => format!(
+            "minigun::check_with(spec, &CheckOptions::new().seed({seed})\
+             .regressions({:?}))",
+            file.display().to_string()
+        ),
+    }
+}
+
+/// [`check_with`], writing its report to `out`; why it fails.
+fn check_to(
+    spec: &Spec,
+    options: &CheckOptions,
+    out: &mut Out,
+) -> Result<(), String> {
+    let seed = options.seed.unwrap_or_else(fresh_seed);
+    specify::check_unique(spec).map_err(|error| error.to_string())?;
+    let regressions = match &options.regressions {
+        Some(file) if file.as_os_str().is_empty() => {
+            return Err(EMPTY_REGRESSIONS.to_string());
+        }
+        Some(file) => {
+            let kept = Regressions::load(seed, [(spec, file.clone())])
+                .map_err(|error| error.message().to_string())?;
+            let props = specify::collect(spec)
+                .into_iter()
+                .map(|prop| (prop.desc().to_string(), prop.clone()))
+                .collect();
+            Some((kept, props))
+        }
+        None => None,
+    };
     let mut allowance = |prop: &Prop| Allowance {
         max_attempts: prop
             .declared_attempts()
@@ -1457,7 +1611,6 @@ pub fn check_with_seed(spec: impl Into<Spec>, seed: u64) {
         deadline: None,
         shrink_deadline: None,
     };
-    let mut out = Out::Stdout;
     let mut checker = Checker {
         allowance: &mut allowance,
         reporter: Reporter {
@@ -1468,17 +1621,17 @@ pub fn check_with_seed(spec: impl Into<Spec>, seed: u64) {
                 styled: false,
                 width: 80,
             },
-            // A check's options gain verbose with its regressions (phase 6).
-            verbose: false,
+            verbose: options.verbose,
             plans: &[],
-            out: &mut out,
+            out,
             outcomes: Vec::new(),
         },
+        regressions,
     };
     // A law's panic is a failure, caught by the search; any other panic
     // (a generator's, say) ends the check, so name the seed first.
     let evaluated = panic::catch_unwind(AssertUnwindSafe(|| {
-        specify::evaluate(seed, &spec, &mut checker)
+        specify::evaluate(seed, spec, &mut checker)
     }));
     let evaluated = evaluated.unwrap_or_else(|payload| {
         eprintln!(
@@ -1487,27 +1640,175 @@ pub fn check_with_seed(spec: impl Into<Spec>, seed: u64) {
         );
         panic::resume_unwind(payload)
     });
+    let errors = checker
+        .regressions
+        .map(|(kept, _)| kept.errors)
+        .unwrap_or_default();
+    for error in &errors {
+        checker.reporter.out.line(&format!("ERROR {error}"));
+    }
+    // Only failures are recorded, so a check with errors has failed.
     match evaluated {
-        Err(error) => panic!("{error}"),
-        Ok(false) => panic!(
+        Err(error) => Err(error.to_string()),
+        Ok(false) => Err(format!(
             "{} of the specification's properties failed; reproduce with \
-             minigun::check_with_seed(spec, {seed})",
+             {}",
             checker
                 .reporter
                 .outcomes
                 .iter()
                 .filter(|o| !o.holds)
-                .count()
-        ),
-        Ok(true) => {}
+                .count(),
+            reproduce_check(seed, options.regressions.as_deref())
+        )),
+        Ok(true) => Ok(()),
     }
 }
 
 #[cfg(test)]
 mod check_tests {
-    use super::check_with_seed;
+    use super::{CheckOptions, Out, check_to, check_with_seed};
     use crate::generate::int_range;
     use crate::prop;
+    use crate::regressions::{Regression, load, record};
+    use crate::specify::Spec;
+
+    /// The verdict and report of a check of `spec` with `options`.
+    fn checked(
+        spec: &Spec,
+        options: &CheckOptions,
+    ) -> (Result<(), String>, String) {
+        let mut out = Out::Captured(String::new());
+        let verdict = check_to(spec, options, &mut out);
+        let Out::Captured(text) = out else {
+            unreachable!()
+        };
+        (verdict, text)
+    }
+
+    /// A fresh regressions file for a test.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir()
+            .join("minigun-unit")
+            .join(format!("check-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("spec.json")
+    }
+
+    fn small() -> Spec {
+        prop("small", int_range(0, 99), |x: i32| x < 50).into()
+    }
+
+    #[test]
+    fn options_are_built_with_setters() {
+        let options = CheckOptions::new()
+            .seed(3)
+            .verbose(true)
+            .regressions("f.json");
+        assert_eq!(options.seed, Some(3));
+        assert!(options.verbose);
+        assert_eq!(options.regressions, Some("f.json".into()));
+        assert_eq!(CheckOptions::new(), CheckOptions::default());
+    }
+
+    #[test]
+    fn a_check_records_then_replays_failures() {
+        let file = scratch("replays");
+        let options = CheckOptions::new().seed(1).regressions(&file);
+        let (verdict, text) = checked(&small(), &options);
+        assert!(verdict.is_err());
+        let recorded = format!("RECORDED [check] small in {}", file.display());
+        assert!(text.contains(&recorded), "{text}");
+        let entries = load(&file).unwrap();
+        assert_eq!(entries.len(), 1);
+        let (verdict, text) = checked(&small(), &options.clone().seed(2));
+        assert!(verdict.is_err());
+        assert!(
+            text.contains("It replays a recorded failure: attempt"),
+            "{text}"
+        );
+        assert!(!text.contains("RECORDED"), "{text}");
+        assert_eq!(load(&file).unwrap(), entries);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_check_reports_a_file_it_cannot_write() {
+        let file = scratch("unwritable");
+        let temporary = format!("spec.json.{}.tmp", std::process::id());
+        std::fs::create_dir_all(file.with_file_name(temporary)).unwrap();
+        let options = CheckOptions::new().seed(1).regressions(&file);
+        let (verdict, text) = checked(&small(), &options);
+        let error = format!(
+            "ERROR Cannot write the regressions file {}: ",
+            file.display()
+        );
+        assert!(text.contains(&error), "{text}");
+        assert!(!text.contains("RECORDED"), "{text}");
+        let reproduce = format!(
+            "reproduce with minigun::check_with(spec, \
+             &CheckOptions::new().seed(1).regressions({:?}))",
+            file.display().to_string()
+        );
+        assert!(verdict.is_err_and(|message| message.ends_with(&reproduce)));
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn a_check_refuses_duplicates_before_reading_its_file() {
+        let file = scratch("duplicates");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "not json").unwrap();
+        let twice: Spec = crate::conj![small(), small()];
+        let (verdict, text) =
+            checked(&twice, &CheckOptions::new().regressions(&file));
+        assert!(
+            verdict
+                .as_ref()
+                .is_err_and(|message| message.contains("small")
+                    && !message.contains("regressions file")),
+            "{verdict:?}"
+        );
+        assert_eq!(text, "");
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "CheckOptions::regressions requires a file, got an empty path"
+    )]
+    fn an_empty_regressions_file_is_refused() {
+        let _ = CheckOptions::new().regressions("");
+    }
+
+    #[test]
+    fn a_verbose_check_shows_shrink_paths() {
+        let (_, text) = checked(&small(), &CheckOptions::new().seed(1));
+        assert!(!text.contains("Shrink path"), "{text}");
+        let (_, text) =
+            checked(&small(), &CheckOptions::new().seed(1).verbose(true));
+        assert!(text.contains("\n  Shrink path, "), "{text}");
+    }
+
+    #[test]
+    fn a_check_refuses_a_file_of_other_properties() {
+        let file = scratch("undefined");
+        let gone = Regression::new("gone", 1, 0, Vec::new(), Vec::new(), None);
+        assert_eq!(record(&file, &gone), Ok(true));
+        let (verdict, text) =
+            checked(&small(), &CheckOptions::new().regressions(&file));
+        assert_eq!(
+            verdict,
+            Err(format!(
+                "The regressions file {} records counterexamples of \
+                 properties the specification does not define: \"gone\"; \
+                 rename or remove their entries",
+                file.display()
+            ))
+        );
+        assert_eq!(text, "");
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
 
     #[test]
     fn a_generator_panic_passes_through_check() {
@@ -2094,7 +2395,8 @@ mod tests {
     fn a_file_that_cannot_be_written_is_reported() {
         let dir = scratch("unwritable");
         // A directory where the file is written first.
-        std::fs::create_dir_all(dir.join("c.json.tmp")).unwrap();
+        let temporary = format!("c.json.{}.tmp", std::process::id());
+        std::fs::create_dir_all(dir.join(temporary)).unwrap();
         let d = dir.to_str().unwrap();
         let modules: [Module; 1] = [("c", failing)];
         let (holds, text) =

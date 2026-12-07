@@ -10,8 +10,10 @@
   file strictly, with minigun-py's messages (JSON syntax errors are
   worded differently); `record` adds an entry once per draw, writing
   the file whole through a temporary file; `check_properties` refuses
-  entries of properties a specification does not define. The runner
-  does not use them yet.
+  entries of properties a specification does not define. `record` holds
+  a process-wide lock and writes through a temporary file named for the
+  process, so threads recording into one file keep each other's
+  entries.
 - Replays of recorded draws, as minigun-py's: `specify::Recorded` (a
   run's seed, an attempt index and the text of what it drew) and
   `specify::evaluate_recorded`, which draws each recorded attempt again
@@ -38,6 +40,13 @@
   `--regressions`. The tutorial's section on running tests explains
   regressions files: what an entry holds, why it replays exactly, and
   when it goes stale.
+- `check_with(spec, &CheckOptions)`, as minigun-py's `check` takes its
+  options: `CheckOptions` (non-exhaustive, built with `new()` and the
+  setters `seed`, `verbose` and `regressions`) gives a seed, shrink
+  paths in the failures, and a regressions file replayed first and
+  recorded in (`RECORDED [check] desc in FILE`), one file per
+  specification; a failed check with a file names it in the call that
+  reproduces it. `check` and `check_with_seed` are unchanged.
 
 ## 0.1.0 (2026-12-07)
 

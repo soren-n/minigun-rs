@@ -37,6 +37,11 @@ evaluate a specification without a time budget, each property making as
 many attempts as its domain is worth (or its declared count), print the
 failures and panic when the specification does not hold, naming the
 seed, so they suit an ordinary `#[test]`.
+[`check_with`](crate::check_with) takes a
+[`CheckOptions`](crate::CheckOptions): a seed, shrink paths
+(`verbose`), and a regressions file, which works as `--regressions`
+does for a module, with one file per specification:
+`minigun::check_with(spec(), &CheckOptions::new().regressions("tests/regressions/spec.json"))`.
 
 Below that, [`specify::evaluate`](crate::specify::evaluate) runs a
 specification with allowances of your choosing and hands every

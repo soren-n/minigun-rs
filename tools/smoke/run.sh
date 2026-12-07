@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The consumer smoke test, run by CI: the README's example as a user's
-# harness target, check() inside #[test]s, the libtest flags cargo passes
-# to every target, and the error for a filter that matches no property.
+# harness target, check() inside #[test]s, check_with's regressions file
+# recorded and replayed, the libtest flags cargo passes to every target,
+# and the error for a filter that matches no property.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -28,13 +29,26 @@ grep -qx 'Tests: PASS' props.log
 # Every target, with a flag libtest's help spells this way.
 cargo test -- --no-capture | tee all.log
 grep -qx 'Tests: PASS' all.log
-grep -q 'test result: ok. 3 passed' all.log
+grep -q 'test result: ok. 4 passed' all.log
 
 # A failing check points at the test that called it: the last check( in
 # src/lib.rs, in sorted_set_keeps_its_length.
 line=$(grep -n 'minigun::check(' src/lib.rs | tail -1 | cut -d: -f1)
 cargo test --lib sorted_set_keeps_its_length -- --no-capture 2>&1 | tee check.log
 grep -q "panicked at src/lib.rs:$line:" check.log
+
+# check_with records a failure in its regressions file, and the next run
+# replays it.
+rm -rf target/smoke-regressions
+cargo test --lib keeps_its_length_recorded -- --no-capture | tee record.log
+grep -q 'RECORDED \[check\] a sorted set keeps the length, recorded in' record.log
+test -f target/smoke-regressions/length.json
+cargo test --lib keeps_its_length_recorded -- --no-capture | tee replay.log
+grep -q 'It replays a recorded failure' replay.log
+if grep -q 'RECORDED' replay.log; then
+  echo "a replayed failure was recorded again" >&2
+  exit 1
+fi
 
 # A filter naming a unit test runs with --lib, and fails the harness
 # target without it, saying how to run one target.

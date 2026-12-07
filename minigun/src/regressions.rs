@@ -34,6 +34,7 @@ use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::json::{self, Json, float_text};
 
@@ -477,8 +478,10 @@ fn save(
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory).map_err(failed)?;
     }
+    // Named for the process, so that runs in two processes do not write
+    // one temporary file; within a process, `record` holds a lock.
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
+    name.push(format!(".{}.tmp", std::process::id()));
     let temporary = path.with_file_name(name);
     let written = fs::write(&temporary, document.document())
         .and_then(|()| fs::rename(&temporary, path));
@@ -493,7 +496,11 @@ fn save(
 /// directory when missing.
 ///
 /// Returns whether it was added: `false` when the file already records
-/// the same draw (the same [`Regression::key`]).
+/// the same draw (the same [`Regression::key`]). The file is read and
+/// written whole under a lock held by every `record` of the process, so
+/// threads recording into one file, such as `#[test]`s calling
+/// [`check_with`](crate::check_with), keep each other's entries;
+/// processes recording into one file at once are not coordinated.
 ///
 /// # Errors
 ///
@@ -502,6 +509,12 @@ pub fn record(
     path: &Path,
     regression: &Regression,
 ) -> Result<bool, RegressionsError> {
+    static RECORDING: Mutex<()> = Mutex::new(());
+    // A panic while holding the lock leaves no file half written: the
+    // file is replaced by a rename.
+    let _held = RECORDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut regressions = load(path)?;
     if regressions
         .iter()
@@ -560,6 +573,38 @@ mod tests {
             .iter()
             .map(|(name, text)| ((*name).to_string(), (*text).to_string()))
             .collect()
+    }
+
+    #[test]
+    fn threads_recording_into_one_file_keep_every_entry() {
+        let dir = std::env::temp_dir()
+            .join("minigun-unit")
+            .join(format!("threads-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("m.json");
+        let threads: Vec<_> = (0..8u64)
+            .map(|thread| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for attempt in 0..10 {
+                        let entry = super::Regression::new(
+                            "p",
+                            thread,
+                            attempt,
+                            Vec::new(),
+                            Vec::new(),
+                            None,
+                        );
+                        assert_eq!(super::record(&path, &entry), Ok(true));
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("no thread panicked");
+        }
+        assert_eq!(super::load(&path).map(|entries| entries.len()), Ok(80));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

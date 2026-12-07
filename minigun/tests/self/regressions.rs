@@ -15,7 +15,8 @@ use minigun::generate::{
 use minigun::regressions::{
     self, Regression, check_properties, load, module_file, record,
 };
-use minigun::{Spec, conj};
+use minigun::specify::first_arguments;
+use minigun::{CheckOptions, Spec, check_with, conj, prop};
 
 use crate::support::panic_message;
 
@@ -318,7 +319,10 @@ fn record_refuses_duplicates(entry: Regression) -> bool {
     record(&path, &entry).map_err(|error| error.message().to_string())
         == Err(message)
         && !scratch.0.join("m.json").exists()
-        && !scratch.0.join("m.json.tmp").exists()
+        && !scratch
+            .0
+            .join(format!("m.json.{}.tmp", std::process::id()))
+            .exists()
 }
 
 #[minigun::prop(
@@ -367,6 +371,48 @@ fn names_distinct() -> bool {
             == Some("Regression::new requires distinct names in arguments")
 }
 
+#[minigun::prop(
+    "check replays a recorded draw that now holds, recording nothing",
+    seed = int_range(0u64, u64::MAX),
+    attempt = int_range(0usize, 30)
+)]
+fn check_replays(seed: u64, attempt: usize) -> bool {
+    let scratch = Scratch::new();
+    let path = module_file(&scratch.0, "check");
+    let holds = prop("holds", int_range(0u32, 1000), |_: u32| true);
+    let examples = first_arguments(&holds, seed, attempt + 1).expect("drawn");
+    let drawn = vec![("_0".to_string(), examples[attempt].args.clone())];
+    let entry =
+        Regression::new("holds", seed, attempt, drawn, Vec::new(), None);
+    if record(&path, &entry) != Ok(true) {
+        return false;
+    }
+    let before = fs::read(&path).expect("recorded");
+    // Quiet when it holds, so the check prints nothing here.
+    check_with(holds, &CheckOptions::new().seed(seed).regressions(&path));
+    fs::read(&path).is_ok_and(|after| after == before)
+}
+
+#[minigun::prop("check refuses a regressions file of undefined properties")]
+fn check_refuses_undefined() -> bool {
+    let scratch = Scratch::new();
+    let path = module_file(&scratch.0, "check");
+    let gone = Regression::new("gone", 1, 0, Vec::new(), Vec::new(), None);
+    if record(&path, &gone) != Ok(true) {
+        return false;
+    }
+    let holds = prop("holds", int_range(0u32, 9), |_: u32| true);
+    let options = CheckOptions::new().regressions(&path);
+    let message = panic_message(|| check_with(holds.clone(), &options));
+    message
+        == Some(format!(
+            "The regressions file {} records counterexamples of properties \
+             the specification does not define: \"gone\"; rename or remove \
+             their entries",
+            path.display()
+        ))
+}
+
 #[minigun::prop("the format tag and version are minigun-py's")]
 fn format_and_version() -> bool {
     regressions::FORMAT == "minigun-regressions" && regressions::VERSION == 2
@@ -382,5 +428,7 @@ pub fn spec() -> Spec {
         undefined_refused(),
         names_distinct(),
         format_and_version(),
+        check_replays(),
+        check_refuses_undefined(),
     ]
 }

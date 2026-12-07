@@ -666,7 +666,30 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   moved to phase 4 on 2026-12-07: phase 5's tutorial uses both).
 - One options type for `check` (seed, verbose, regressions), as
   minigun-py's `check` takes them; until then `check` shows no shrink
-  paths (the maintainer's choice, 2026-12-07).
+  paths (the maintainer's choice, 2026-12-07). Done: `CheckOptions` and
+  `check_with`, `check` and `check_with_seed` kept beside them as
+  shorthands; the plain report gains the shrink path (indented, as the
+  plain report indents a failure) and `RECORDED [check] desc in FILE`,
+  minigun-py's `RECORDED: desc in path` in the plain report's own
+  style. A file that cannot be written is printed as `ERROR` and fails
+  the check, as a run does.
+- Milestone review of phase 6 (Fable, 2026-12-07), applied: `record`
+  locks process-wide and names its temporary file for the process,
+  since `check_with` runs on libtest's threads (the review lost entries
+  and corrupted a file with four threads); docs say one file per
+  specification; stale statements in the tutorial and CHANGELOG fixed;
+  `check_to`'s error path and check order tested, its unreachable arm
+  dropped; an empty regressions path refused; a failed check with a
+  file names `check_with` and the file in its reproduce hint.
+- Open (milestone review): `main!` takes no regressions directory, so
+  plain `cargo test` replays nothing unless `-- -r DIR` is given, and a
+  runner that passes no flags (cargo-nextest) cannot replay; an optional
+  `regressions = "..."` arm in `main!`, overridden by `-r`, is the
+  candidate. Tools can replay through `evaluate_recorded` but not
+  record: `Prop::drawn_at` stays crate-private, unlike minigun-py's
+  exported `redraw` and `from_outcome`. Both versions: a module's file
+  is not read once the module is renamed or removed, so its entries are
+  lost silently. The consumer smoke test does not run `-r`.
 - Order (decided under devloop auto, 2026-12-07): the file module; the
   replay of recorded attempts in the search, stale entries failing;
   the runner's `-r`, recording new failures and the report fields

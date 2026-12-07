@@ -40,4 +40,21 @@ mod tests {
             |xs: Vec<u8>| sorted_set(&xs).len() == xs.len(),
         ));
     }
+
+    // A regressions file: the first run records the failure, later runs
+    // replay it before their own attempts.
+    #[test]
+    #[should_panic(expected = "reproduce with minigun::check_with")]
+    fn sorted_set_keeps_its_length_recorded() {
+        let options = minigun::CheckOptions::new()
+            .regressions("target/smoke-regressions/length.json");
+        minigun::check_with(
+            prop(
+                "a sorted set keeps the length, recorded",
+                vecs(int_range(0u8, 9)),
+                |xs: Vec<u8>| sorted_set(&xs).len() == xs.len(),
+            ),
+            &options,
+        );
+    }
 }

@@ -165,7 +165,7 @@ look at the diff.
   each a Linux job installing its tool from a release archive; and a
   consumer smoke test on Linux (`tools/smoke/run.sh`: the README's
   example as a user's harness target under clippy pedantic, `check` in
-  `#[test]`s, `--no-capture` and a filter matching no property; its
+  `#[test]`s, `check_with` recording and replaying a regressions file, `--no-capture` and a filter matching no property; its
   `Cargo.lock` is not kept, so it resolves dependencies as a new user
   does). `deny.yml` runs cargo-deny
   (`deny.toml`) on every change and weekly. CI does not replace the local

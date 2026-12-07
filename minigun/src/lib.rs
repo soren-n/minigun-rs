@@ -25,7 +25,8 @@
 //! - [`budget`]: the attempt policy and the time budget.
 //! - [`regressions`]: regressions files, the recorded failing draws a
 //!   run replays first.
-//! - [`run`]: the harness behind [`main!`], and [`check`].
+//! - [`run`]: the harness behind [`main!`], and [`check`] and
+//!   [`check_with`].
 //! - [`report`]: how a run writes its outcomes: the rich, quiet and JSON
 //!   reports.
 //! - [`tutorial`]: the tutorial, ported from minigun-py's.
@@ -101,7 +102,7 @@ pub use float::Float;
 pub use generate::{Generate, Generator};
 pub use integer::Integer;
 pub use rng::Rng;
-pub use run::{check, check_with_seed};
+pub use run::{CheckOptions, check, check_with, check_with_seed};
 pub use search::{Failure, Verdict, assume, cover, discard, label};
 pub use shrink::Dissection;
 pub use specify::{Outcome, Prop, Spec, neg, prop};
