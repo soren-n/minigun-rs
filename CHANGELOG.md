@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 (2026-12-07)
 
 The core, the runner and the docs: minigun-py's runner (rich, quiet and
 JSON reports, worker threads with `--jobs`, shrink paths with
