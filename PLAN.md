@@ -787,6 +787,10 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   `HashSet` follows a per-process random order, so an entry whose
   arguments contain one could be flagged stale falsely. Start with
   `Debug` and document it; add a canonical-text trait if it bites.
+  Decided in phase 6 (2026-12-07): it bit at once (a review found every
+  property drawing a `HashSet` stale), so drawn texts are compared with
+  the items of every brace sorted (`layout::canonical`); no trait. Text
+  showing addresses stays a documented limitation.
 - **Stateful API (phase 7).** A closure builder mirroring minigun-py
   (per-command argument generators, erased internally), or a trait over a
   user command enum, in the style of proptest-state-machine. Leaning to
