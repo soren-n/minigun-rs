@@ -118,32 +118,46 @@ fn alike(seed: u64, written: &Spec, by_hand: &Prop) -> bool {
         && failure(&a) == failure(&b)
 }
 
+#[prop(
+    "parameters drawn from their types evaluate as a tuple",
+    seed = seeds()
+)]
+fn types_as_tuple(seed: u64) -> bool {
+    alike(seed, &short(), &short_by_hand())
+}
+
+#[prop(
+    "borrowed parameters draw owned values, with overrides",
+    seed = seeds()
+)]
+fn borrowed_owned(seed: u64) -> bool {
+    alike(seed, &borrowed(), &borrowed_by_hand())
+}
+
+#[prop("a single parameter draws from its generator alone", seed = seeds())]
+fn single_alone(seed: u64) -> bool {
+    alike(seed, &single(), &single_by_hand())
+}
+
+#[prop("a named generator draws for its own parameter only", seed = seeds())]
+fn named_generator_own(seed: u64) -> bool {
+    alike(seed, &second(), &second_by_hand())
+}
+
+#[prop(
+    "a law without parameters is evaluated on the unit value",
+    seed = seeds()
+)]
+fn no_parameters_unit(seed: u64) -> bool {
+    alike(seed, &nothing(), &nothing_by_hand())
+}
+
 pub fn spec() -> Spec {
     conj![
-        prop(
-            "parameters drawn from their types evaluate as a tuple",
-            seeds(),
-            |seed| alike(seed, &short(), &short_by_hand())
-        ),
-        prop(
-            "borrowed parameters draw owned values, with overrides",
-            seeds(),
-            |seed| alike(seed, &borrowed(), &borrowed_by_hand())
-        ),
-        prop(
-            "a single parameter draws from its generator alone",
-            seeds(),
-            |seed| alike(seed, &single(), &single_by_hand())
-        ),
-        prop(
-            "a named generator draws for its own parameter only",
-            seeds(),
-            |seed| alike(seed, &second(), &second_by_hand())
-        ),
-        prop(
-            "a law without parameters is evaluated on the unit value",
-            seeds(),
-            |seed| alike(seed, &nothing(), &nothing_by_hand())
-        ),
+        types_as_tuple(),
+        borrowed_owned(),
+        single_alone(),
+        named_generator_own(),
+        no_parameters_unit(),
     ]
 }

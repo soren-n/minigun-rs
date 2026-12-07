@@ -146,62 +146,69 @@ fn depth(tree: &Tree) -> usize {
     }
 }
 
+#[prop("a derived struct draws its fields as a tuple", seed = seeds())]
+fn derived_struct(seed: u64) -> bool {
+    alike(seed, &Point::generator(), &point_by_hand())
+}
+
+#[prop("a derived enum draws a variant by choice", seed = seeds())]
+fn derived_enum(seed: u64) -> bool {
+    alike(seed, &Shape::generator(), &shape_by_hand())
+}
+
+#[prop("declared weights draw a variant by weighted choice", seed = seeds())]
+fn declared_weights(seed: u64) -> bool {
+    alike(seed, &Weighted::generator(), &weighted_by_hand())
+        && samples(&Weighted::generator(), seed, 50)
+            .iter()
+            .all(|drawn| drawn.head != Weighted::Never)
+}
+
+#[prop("past twelve fields the last fields nest", seed = seeds())]
+fn past_twelve_fields(seed: u64) -> bool {
+    alike(seed, &Wide::generator(), &wide_by_hand())
+}
+
+#[prop(
+    "a type without recursion keeps its exact cardinality",
+    _seed = seeds()
+)]
+fn exact_cardinality(_seed: u64) -> bool {
+    Colour::generator().cardinality() == Cardinality::finite(3)
+        && Wrapped::generator().cardinality() == Cardinality::finite(2)
+}
+
+#[prop(
+    "a recursive type draws finite values that shrink within it",
+    seed = seeds()
+)]
+fn recursive_type(seed: u64) -> bool {
+    let trees = Tree::generator();
+    trees.cardinality() == Cardinality::INFINITE
+        && samples(&trees, seed, 10).iter().all(|drawn| {
+            every_node(drawn, 2, &|tree| depth(tree) <= depth(&drawn.head))
+        })
+}
+
+#[prop(
+    "a generic recursive type draws as its hand-written knot",
+    seed = seeds()
+)]
+fn generic_recursive_type(seed: u64) -> bool {
+    alike(seed, &List::<u8>::generator(), &list_by_hand())
+        && samples(&List::<u8>::generator(), seed, 10)
+            .iter()
+            .all(|drawn| drawn.head.len() < 1000)
+}
+
 pub fn spec() -> Spec {
     conj![
-        prop(
-            "a derived struct draws its fields as a tuple",
-            seeds(),
-            |seed| alike(seed, &Point::generator(), &point_by_hand())
-        ),
-        prop(
-            "a derived enum draws a variant by choice",
-            seeds(),
-            |seed| alike(seed, &Shape::generator(), &shape_by_hand())
-        ),
-        prop(
-            "declared weights draw a variant by weighted choice",
-            seeds(),
-            |seed| {
-                alike(seed, &Weighted::generator(), &weighted_by_hand())
-                    && samples(&Weighted::generator(), seed, 50)
-                        .iter()
-                        .all(|drawn| drawn.head != Weighted::Never)
-            }
-        ),
-        prop("past twelve fields the last fields nest", seeds(), |seed| {
-            alike(seed, &Wide::generator(), &wide_by_hand())
-        }),
-        prop(
-            "a type without recursion keeps its exact cardinality",
-            seeds(),
-            |_| {
-                Colour::generator().cardinality() == Cardinality::finite(3)
-                    && Wrapped::generator().cardinality()
-                        == Cardinality::finite(2)
-            }
-        ),
-        prop(
-            "a recursive type draws finite values that shrink within it",
-            seeds(),
-            |seed| {
-                let trees = Tree::generator();
-                trees.cardinality() == Cardinality::INFINITE
-                    && samples(&trees, seed, 10).iter().all(|drawn| {
-                        every_node(drawn, 2, &|tree| {
-                            depth(tree) <= depth(&drawn.head)
-                        })
-                    })
-            }
-        ),
-        prop(
-            "a generic recursive type draws as its hand-written knot",
-            seeds(),
-            |seed| {
-                alike(seed, &List::<u8>::generator(), &list_by_hand())
-                    && samples(&List::<u8>::generator(), seed, 10)
-                        .iter()
-                        .all(|drawn| drawn.head.len() < 1000)
-            }
-        ),
+        derived_struct(),
+        derived_enum(),
+        declared_weights(),
+        past_twelve_fields(),
+        exact_cardinality(),
+        recursive_type(),
+        generic_recursive_type(),
     ]
 }

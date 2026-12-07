@@ -119,6 +119,10 @@ serializable, so a process mode stays possible.
 - minigun tests itself with its own harness: one module per library
   module, plus `algebra` (end-to-end laws) and `examples` (the tutorial
   examples).
+- Laws are `#[prop]` functions listed in their module's `conj![...]`,
+  each naming every generator (`x = gen`) rather than relying on a
+  type's `Generate` default; properties built from data inside a law or
+  a helper use `prop()`.
 - A test of a generator draws its inputs from another generator: a
   mutated generator would also draw the test's own arguments.
 - A law that must see boundary values, or every case of a list, checks

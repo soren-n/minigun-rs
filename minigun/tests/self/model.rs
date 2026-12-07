@@ -1069,133 +1069,147 @@ fn same(x: Cardinality, y: Cardinality) -> bool {
                 <= 1e-9 * x.size().abs().max(y.size().abs()))
 }
 
+#[prop(
+    "drawn values lie in the program's domain",
+    program = programs(),
+    seed = seeds()
+)]
+fn draws_in_domain(program: Program, seed: u64) -> bool {
+    interpret(&program)
+        .sample(&mut Rng::seed(seed))
+        .is_none_or(|drawn| member(&program, &drawn.head))
+}
+
+#[prop(
+    "every shrink tree node lies in the program's domain",
+    program = programs(),
+    seed = seeds()
+)]
+fn shrinks_in_domain(program: Program, seed: u64) -> bool {
+    interpret(&program)
+        .sample(&mut Rng::seed(seed))
+        .is_none_or(|drawn| {
+            breadth_first(drawn, 30)
+                .iter()
+                .all(|value| member(&program, value))
+        })
+}
+
+#[prop(
+    "sampling is a function of the random source",
+    program = programs(),
+    seed = seeds()
+)]
+fn sampling_deterministic(program: Program, seed: u64) -> bool {
+    let generator = interpret(&program);
+    let first = generator.sample(&mut Rng::seed(seed));
+    let second = generator.sample(&mut Rng::seed(seed));
+    match (first, second) {
+        (None, None) => true,
+        (Some(first), Some(second)) => {
+            breadth_first(first, 10) == breadth_first(second, 10)
+        }
+        _ => false,
+    }
+}
+
+#[prop(
+    "a finite cardinality bounds the number of distinct values",
+    program = programs(),
+    seed = seeds()
+)]
+fn cardinality_bounds_values(program: Program, seed: u64) -> bool {
+    let generator = interpret(&program);
+    let cardinality = generator.cardinality();
+    if !cardinality.is_finite() || cardinality.size() > 64.0 {
+        return true;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let size = cardinality.size() as usize;
+    let mut rng = Rng::seed(seed);
+    let distinct: BTreeSet<Value> = (0..4 * size + 8)
+        .filter_map(|_| generator.sample(&mut rng))
+        .map(|drawn| drawn.head)
+        .collect();
+    distinct.len() <= size
+}
+
+#[prop(
+    "greedy shrinking terminates",
+    program = programs(),
+    seed = seeds()
+)]
+fn greedy_terminates(program: Program, seed: u64) -> bool {
+    interpret(&program)
+        .sample(&mut Rng::seed(seed))
+        .is_none_or(|drawn| greedy_descent(drawn, 5000) < 5000)
+}
+
+#[prop(
+    "cardinality is monotone under wrapping in a vector",
+    program = programs()
+)]
+fn cardinality_vec_monotone(program: Program) -> bool {
+    let inner = interpret(&program).cardinality();
+    let outer = interpret(&P::Vecs(Box::new(program))).cardinality();
+    outer.size() >= inner.size()
+}
+
+#[prop(
+    "cardinality of tuples multiplies and of choice adds",
+    left = programs(),
+    right = programs()
+)]
+fn cardinality_tuples_choice(left: Program, right: Program) -> bool {
+    let l = interpret(&left).cardinality();
+    let r = interpret(&right).cardinality();
+    let (a, b) = (Box::new(left), Box::new(right));
+    same(
+        interpret(&P::Tuples(a.clone(), b.clone())).cardinality(),
+        l * r,
+    ) && same(interpret(&P::Choice(a.clone(), b)).cardinality(), l + r)
+        && same(
+            interpret(&P::Options(a)).cardinality(),
+            l + Cardinality::ONE,
+        )
+}
+
+#[prop(
+    "examples draw values of the domain, a shorter list a prefix",
+    program = programs(),
+    n = int_range(0usize, 20),
+    m = int_range(0usize, 20),
+    seed = seeds()
+)]
+fn examples_in_domain(program: Program, n: usize, m: usize, seed: u64) -> bool {
+    let generator = interpret(&program);
+    let (shorter, longer) = (n.min(m), n.max(m));
+    // examples gives up past ten draws per value; a generator
+    // that discards nearly everything is skipped.
+    let feasible = |count: usize| {
+        let mut rng = Rng::seed(seed);
+        (0..EXAMPLE_DRAWS_PER_VALUE * count)
+            .filter(|_| generator.sample(&mut rng).is_some())
+            .count()
+            >= count
+    };
+    minigun::assume(feasible(longer) && feasible(shorter));
+    let values = examples(&generator, longer, seed);
+    let prefix = examples(&generator, shorter, seed);
+    values.len() == longer
+        && values.iter().all(|value| member(&program, value))
+        && prefix[..] == values[..shorter]
+}
+
 pub fn spec() -> Spec {
     conj![
-        prop(
-            "drawn values lie in the program's domain",
-            tuples((programs(), seeds())),
-            |(program, seed)| {
-                interpret(&program)
-                    .sample(&mut Rng::seed(seed))
-                    .is_none_or(|drawn| member(&program, &drawn.head))
-            }
-        ),
-        prop(
-            "every shrink tree node lies in the program's domain",
-            tuples((programs(), seeds())),
-            |(program, seed)| {
-                interpret(&program).sample(&mut Rng::seed(seed)).is_none_or(
-                    |drawn| {
-                        breadth_first(drawn, 30)
-                            .iter()
-                            .all(|value| member(&program, value))
-                    },
-                )
-            }
-        ),
-        prop(
-            "sampling is a function of the random source",
-            tuples((programs(), seeds())),
-            |(program, seed)| {
-                let generator = interpret(&program);
-                let first = generator.sample(&mut Rng::seed(seed));
-                let second = generator.sample(&mut Rng::seed(seed));
-                match (first, second) {
-                    (None, None) => true,
-                    (Some(first), Some(second)) => {
-                        breadth_first(first, 10) == breadth_first(second, 10)
-                    }
-                    _ => false,
-                }
-            }
-        ),
-        prop(
-            "a finite cardinality bounds the number of distinct values",
-            tuples((programs(), seeds())),
-            |(program, seed)| {
-                let generator = interpret(&program);
-                let cardinality = generator.cardinality();
-                if !cardinality.is_finite() || cardinality.size() > 64.0 {
-                    return true;
-                }
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss
-                )]
-                let size = cardinality.size() as usize;
-                let mut rng = Rng::seed(seed);
-                let seen: BTreeSet<Value> = (0..4 * size + 8)
-                    .filter_map(|_| generator.sample(&mut rng))
-                    .map(|drawn| drawn.head)
-                    .collect();
-                seen.len() <= size
-            }
-        ),
-        prop(
-            "greedy shrinking terminates",
-            tuples((programs(), seeds())),
-            |(program, seed)| {
-                interpret(&program)
-                    .sample(&mut Rng::seed(seed))
-                    .is_none_or(|drawn| greedy_descent(drawn, 5000) < 5000)
-            }
-        ),
-        prop(
-            "cardinality is monotone under wrapping in a vector",
-            programs(),
-            |program| {
-                let inner = interpret(&program).cardinality();
-                let outer =
-                    interpret(&P::Vecs(Box::new(program))).cardinality();
-                outer.size() >= inner.size()
-            }
-        ),
-        prop(
-            "cardinality of tuples multiplies and of choice adds",
-            tuples((programs(), programs())),
-            |(left, right)| {
-                let l = interpret(&left).cardinality();
-                let r = interpret(&right).cardinality();
-                let (a, b) = (Box::new(left), Box::new(right));
-                same(
-                    interpret(&P::Tuples(a.clone(), b.clone())).cardinality(),
-                    l * r,
-                ) && same(
-                    interpret(&P::Choice(a.clone(), b)).cardinality(),
-                    l + r,
-                ) && same(
-                    interpret(&P::Options(a)).cardinality(),
-                    l + Cardinality::ONE,
-                )
-            }
-        ),
-        prop(
-            "examples draw values of the domain, a shorter list a prefix",
-            tuples((
-                programs(),
-                int_range(0usize, 20),
-                int_range(0usize, 20),
-                seeds()
-            )),
-            |(program, n, m, seed)| {
-                let generator = interpret(&program);
-                let (shorter, longer) = (n.min(m), n.max(m));
-                // examples gives up past ten draws per value; a generator
-                // that discards nearly everything is skipped.
-                let feasible = |count: usize| {
-                    let mut rng = Rng::seed(seed);
-                    (0..EXAMPLE_DRAWS_PER_VALUE * count)
-                        .filter(|_| generator.sample(&mut rng).is_some())
-                        .count()
-                        >= count
-                };
-                minigun::assume(feasible(longer) && feasible(shorter));
-                let values = examples(&generator, longer, seed);
-                let prefix = examples(&generator, shorter, seed);
-                values.len() == longer
-                    && values.iter().all(|value| member(&program, value))
-                    && prefix[..] == values[..shorter]
-            }
-        ),
+        draws_in_domain(),
+        shrinks_in_domain(),
+        sampling_deterministic(),
+        cardinality_bounds_values(),
+        greedy_terminates(),
+        cardinality_vec_monotone(),
+        cardinality_tuples_choice(),
+        examples_in_domain(),
     ]
 }

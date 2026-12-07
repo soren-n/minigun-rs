@@ -377,7 +377,9 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   their expected output is the compiler's.
 - `minigun` depends on `minigun-macros` at the exact version; the first
   `minigun-macros` release, with the maintainer's go-ahead.
-- The self-tests move to the macro style.
+- The self-tests move to the macro style. Done: every law is a `#[prop]`
+  function with explicit generators, so the draws are unchanged;
+  properties built from data inside a law or helper keep `prop()`.
 - Decided in phase 3: `#[prop]` returns a `Spec`, marked `#[must_use]`,
   and keeps the function's other attributes, lint attributes moving to
   the law's body, where the expansion also allows clippy's
