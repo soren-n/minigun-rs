@@ -34,7 +34,9 @@
 //!   none skips nothing, as libtest's;
 //! - `--nocapture`, `--show-output` and `--include-ignored` change
 //!   nothing, and `--test-threads N` (a positive integer) neither;
-//! - `--color auto|always|never` is checked;
+//! - `--color auto|always|never` colours the rich report: `auto`, the
+//!   default, when stdout is a terminal and `NO_COLOR` is unset or
+//!   empty;
 //! - `--format pretty|terse` sets the format of `--list`, and `-q` or
 //!   `--quiet` is the terse format. `json` and `junit` are refused, so a
 //!   test window that asks for libtest's JSON (as some IDEs' do) gets an
@@ -51,13 +53,11 @@
 //! `--list-modules` refuse filters and selections, and any other flag
 //! is an error.
 //!
-//! Counterexamples are announced on stderr as they are found. In the
-//! rich report, failures, with the flags that reproduce them, and the
-//! label distributions of properties that label their attempts, are
-//! printed on stdout when their property ends, and the last line is the
-//! verdict, `Tests: PASS` or `Tests: FAIL`. The exit code follows the
-//! verdict in every report. Errors that stop a run before it starts are
-//! printed as text whatever the report.
+//! Counterexamples are announced as they are found, before they are
+//! shrunk. The rich report shows each property's progress as it runs,
+//! and its last line is the verdict, `Tests: PASS` or `Tests: FAIL`. The
+//! exit code follows the verdict in every report. Errors that stop a run
+//! before it starts are printed as text whatever the report.
 
 use std::fmt::Write as _;
 use std::panic::{self, AssertUnwindSafe};
@@ -66,8 +66,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::budget::{PropertyPlan, TimeBudget, baseline_attempts, plan};
 use crate::report::{
-    ModuleReport, Output, Report, describe_found, describe_outcome,
-    format_distribution, indent, reproduce_flags,
+    Color, ModuleReport, Output, Painter, Report, describe_found,
+    describe_outcome, format_distribution, indent, short_of_limit,
 };
 use crate::search::CounterExample;
 use crate::specify::{
@@ -103,6 +103,8 @@ struct Settings {
     ignored: bool,
     /// `--output`: the report.
     output: Output,
+    /// `--color`: when the rich report is coloured.
+    color: Color,
 }
 
 /// The harness's usage, printed for `--help` and after an argument
@@ -127,7 +129,8 @@ Options:
 Accepted for libtest compatibility: --skip FILTER, --exact, --list,
 --format pretty|terse and -q/--quiet (the listing's format), --ignored,
 --include-ignored, --nocapture, --show-output, --test-threads N,
---color auto|always|never. Options end at --.";
+--color auto|always|never (the rich report's colour). Options end at
+--.";
 
 /// What parsing a command line gave: settings to run with, a request
 /// for help, or an error.
@@ -201,7 +204,15 @@ fn parse(
                     )
                 })?;
             }
-            "--format" | "--color" | "--test-threads" => {
+            "--color" => {
+                let text = value("--color")?;
+                settings.color = Color::parse(&text).ok_or_else(|| {
+                    format!(
+                        "--color expects auto, always or never, got '{text}'"
+                    )
+                })?;
+            }
+            "--format" | "--test-threads" => {
                 let text = value(&flag)?;
                 if let Some(format) = libtest_value(&flag, &text)? {
                     terse = format;
@@ -288,10 +299,6 @@ fn libtest_value(flag: &str, text: &str) -> Result<Option<bool>, String> {
             "terse" => return Ok(Some(true)),
             _ => "pretty or terse",
         },
-        "--color" if matches!(text, "auto" | "always" | "never") => {
-            return Ok(None);
-        }
-        "--color" => "auto, always or never",
         _ if text.parse::<usize>().is_ok_and(|threads| threads > 0) => {
             return Ok(None);
         }
@@ -339,10 +346,46 @@ struct Reporter<'a> {
     seed: u64,
     allowance: &'a mut dyn FnMut(&Prop) -> Allowance,
     output: Output,
-    /// Whether a failure is printed with the flags that reproduce it, as
-    /// in a run (a check names its seed instead).
-    reproduce: bool,
+    painter: Painter,
+    /// The run's plans, for the attempt limits of the rich report.
+    plans: &'a [PropertyPlan],
+    out: &'a mut Out,
     outcomes: Vec<Outcome>,
+}
+
+/// Where a report's stdout goes: stdout, through `print!` so that
+/// libtest captures a check's output, or a string, in tests.
+enum Out {
+    Stdout,
+    #[cfg_attr(not(test), allow(dead_code))]
+    Captured(String),
+}
+
+impl Out {
+    /// Write `text` and end the line.
+    fn line(&mut self, text: &str) {
+        match self {
+            Out::Stdout => println!("{text}"),
+            Out::Captured(captured) => {
+                captured.push_str(text);
+                captured.push('\n');
+            }
+        }
+    }
+
+    /// Write `text` without ending the line, and show it now.
+    fn part(&mut self, text: &str) {
+        match self {
+            Out::Stdout => {
+                use std::io::Write as _;
+                // print! panics on a write error, as println! does; a
+                // flush that fails only delays the text to the next line.
+                print!("{text}");
+                let _ = std::io::stdout().flush();
+            }
+            Out::Captured(captured) => captured.push_str(text),
+        }
+    }
 }
 
 impl Observer for Reporter<'_> {
@@ -350,7 +393,17 @@ impl Observer for Reporter<'_> {
         (self.allowance)(prop)
     }
 
+    fn on_start(&mut self, prop: &Prop) {
+        if self.output == Output::Rich {
+            self.out.part(&self.painter.running(prop.desc()));
+        }
+    }
+
     fn on_found(&mut self, prop: &Prop, found: &CounterExample) {
+        if self.output == Output::Rich {
+            self.out.part(&self.painter.found(prop.desc(), found));
+            return;
+        }
         eprintln!(
             "FOUND [{}] {} (seed {})",
             self.module,
@@ -362,27 +415,29 @@ impl Observer for Reporter<'_> {
 
     fn on_outcome(&mut self, outcome: &Outcome) {
         self.outcomes.push(outcome.clone());
-        if self.output != Output::Rich {
+        if self.output == Output::Rich {
+            let limit = short_of_limit(self.plans, outcome);
+            let ended =
+                self.painter.ended(outcome, limit, self.module, self.seed);
+            self.out.line(&ended);
+            return;
+        }
+        if self.output != Output::Plain {
             return;
         }
         if let Some(distribution) = format_distribution(outcome) {
-            println!(
+            self.out.line(&format!(
                 "LABELS [{}] {} ({} tested)",
                 self.module,
                 outcome.desc,
                 outcome.evaluations()
-            );
-            println!("{}", indent(&distribution));
+            ));
+            self.out.line(&indent(&distribution));
         }
         if !outcome.holds {
-            println!("FAIL [{}] {}", self.module, outcome.desc);
-            println!("{}", indent(&describe_outcome(outcome)));
-            if self.reproduce {
-                println!(
-                    "  Reproduce with: {}",
-                    reproduce_flags(self.seed, self.module, &outcome.desc)
-                );
-            }
+            self.out
+                .line(&format!("FAIL [{}] {}", self.module, outcome.desc));
+            self.out.line(&indent(&describe_outcome(outcome)));
         }
     }
 }
@@ -616,25 +671,37 @@ fn select_properties<'a>(
 
 /// Print errors that stop a run before it starts, a note, and the
 /// verdict.
-fn refuse((errors, note): Refusal) -> bool {
+fn refuse((errors, note): Refusal, out: &mut Out) -> bool {
     for error in errors {
-        println!("ERROR {error}");
+        out.line(&format!("ERROR {error}"));
     }
     if let Some(note) = note {
-        println!("{note}");
+        out.line(&note);
     }
-    println!("Tests: FAIL");
+    out.line("Tests: FAIL");
     false
 }
 
 /// Run `modules` with `settings`; whether every module holds.
 fn run(modules: &[Module], settings: &Settings) -> bool {
+    let painter = Painter::detect(settings.color);
+    run_to(modules, settings, painter, &mut Out::Stdout)
+}
+
+/// Run `modules` with `settings`, drawing the rich report with `painter`
+/// and writing stdout's report to `out`; whether every module holds.
+fn run_to(
+    modules: &[Module],
+    settings: &Settings,
+    painter: Painter,
+    out: &mut Out,
+) -> bool {
     let started = Instant::now();
     let seed = settings.seed.unwrap_or_else(fresh_seed);
     let output = settings.output;
     let modules = match select_modules(modules, &settings.modules) {
         Ok(modules) => modules,
-        Err(refusal) => return refuse(refusal),
+        Err(refusal) => return refuse(refusal, out),
     };
     let built = build(&modules);
     let broken: Vec<(&str, &String)> = built
@@ -646,12 +713,12 @@ fn run(modules: &[Module], settings: &Settings) -> bool {
         .filter_map(|(name, spec)| Some((*name, spec.as_ref().ok()?.clone())))
         .collect();
     // On stderr under quiet and JSON, so stdout holds their report.
-    let report_broken = || {
+    let report_broken = |out: &mut Out| {
         for (name, message) in &broken {
             let line =
                 format!("BROKEN [{name}] its spec() panicked: {message}");
             if output == Output::Rich {
-                println!("{line}");
+                out.line(&painter.broken(&line));
             } else {
                 eprintln!("{line}");
             }
@@ -659,14 +726,14 @@ fn run(modules: &[Module], settings: &Settings) -> bool {
     };
     let all: Vec<Spec> = specs.iter().map(|(_, spec)| spec.clone()).collect();
     if let Err(error) = check_run_unique(&all) {
-        report_broken();
-        return refuse((vec![error.to_string()], None));
+        report_broken(out);
+        return refuse((vec![error.to_string()], None), out);
     }
     let specs = match select_properties(specs, settings) {
         Ok(specs) => specs,
         Err(errors) => {
-            report_broken();
-            return refuse((errors, None));
+            report_broken(out);
+            return refuse((errors, None), out);
         }
     };
     // The modules run, broken ones included, in their declared order.
@@ -693,42 +760,49 @@ fn run(modules: &[Module], settings: &Settings) -> bool {
     };
     if settings.ignored {
         // A broken module fails the run whatever runs.
-        report_broken();
+        report_broken(out);
         if output == Output::Rich {
-            println!("minigun: no property is ignored, so --ignored runs none");
+            out.line("minigun: no property is ignored, so --ignored runs none");
         }
-        return finish(&report(Vec::new(), Vec::new()), output);
+        return finish(&report(Vec::new(), Vec::new()), output, painter, out);
     }
     let props: Vec<Prop> = specs
         .iter()
         .flat_map(|(_, spec)| specify::collect(spec).into_iter().cloned())
         .collect();
-    if output == Output::Rich {
-        println!(
-            "minigun: seed {seed}, time budget {:.1}s, {} in {}",
-            settings.time_budget.as_secs_f64(),
-            plural(props.len(), "property", "properties"),
-            plural(specs.len() + broken.len(), "module", "modules"),
-        );
-    }
-    report_broken();
     let prop_refs: Vec<&Prop> = props.iter().collect();
     let plans = plan(&prop_refs);
-    let modules = evaluate_modules(&specs, seed, settings, &plans);
-    finish(&report(modules, plans), output)
+    if output == Output::Rich {
+        out.line(&painter.header(seed, settings.time_budget, &plans));
+    }
+    report_broken(out);
+    let modules =
+        evaluate_modules(&specs, seed, settings, &plans, painter, out);
+    finish(&report(modules, plans), output, painter, out)
 }
 
 /// Print the end of a run's report; whether the run holds.
-fn finish(report: &Report, output: Output) -> bool {
+fn finish(
+    report: &Report,
+    output: Output,
+    painter: Painter,
+    out: &mut Out,
+) -> bool {
     match output {
         Output::Rich => {
-            verdict(report.holds(), report.seed);
+            out.line(&painter.summary(report, report.started.elapsed()));
+            out.line(if report.holds() {
+                "Tests: PASS"
+            } else {
+                "Tests: FAIL"
+            });
         }
-        Output::Quiet => println!("{}", report.quiet()),
-        Output::Json => println!(
-            "{}",
-            report.json(SystemTime::now(), report.started.elapsed())
-        ),
+        Output::Quiet => out.line(&report.quiet()),
+        Output::Json => {
+            let elapsed = report.started.elapsed();
+            out.line(&report.json(SystemTime::now(), elapsed));
+        }
+        Output::Plain => unreachable!("a check reports as it goes"),
     }
     report.holds()
 }
@@ -740,39 +814,40 @@ fn evaluate_modules(
     seed: u64,
     settings: &Settings,
     plans: &[PropertyPlan],
+    painter: Painter,
+    out: &mut Out,
 ) -> Vec<ModuleReport> {
     let mut budget = TimeBudget::new(settings.time_budget, plans, 1);
     let mut allowance = |prop: &Prop| budget.allowance(prop.desc());
     let mut modules = Vec::new();
+    let rich = settings.output == Output::Rich;
     for (name, spec) in specs {
+        if rich {
+            out.line(&painter.module_start(name));
+        }
         let mut reporter = Reporter {
             module: name,
             seed,
             allowance: &mut allowance,
             output: settings.output,
-            reproduce: true,
+            painter,
+            plans,
+            out: &mut *out,
             outcomes: Vec::new(),
         };
         specify::evaluate(seed, spec, &mut reporter)
             .expect("descriptions were checked unique across the run");
-        modules.push(ModuleReport {
+        let module = ModuleReport {
             name: (*name).to_string(),
             outcomes: reporter.outcomes,
             broken: false,
-        });
+        };
+        if rich {
+            out.line(&painter.module_end(&module));
+        }
+        modules.push(module);
     }
     modules
-}
-
-/// Print the verdict line and, on failure, how to reproduce the run.
-fn verdict(holds: bool, seed: u64) -> bool {
-    if holds {
-        println!("Tests: PASS");
-    } else {
-        println!("Tests: FAIL");
-        println!("Reproduce with: --seed {seed}");
-    }
-    holds
 }
 
 /// Check a specification inside an ordinary `#[test]`, with a fresh seed.
@@ -822,8 +897,13 @@ pub fn check_with_seed(spec: impl Into<Spec>, seed: u64) {
         module: "check",
         seed,
         allowance: &mut allowance,
-        output: Output::Rich,
-        reproduce: false,
+        output: Output::Plain,
+        painter: Painter {
+            styled: false,
+            width: 80,
+        },
+        plans: &[],
+        out: &mut Out::Stdout,
         outcomes: Vec::new(),
     };
     match specify::evaluate(seed, &spec, &mut reporter) {
@@ -843,6 +923,7 @@ mod tests {
         Module, Output, Parsed, Settings, parse, select_modules,
         select_properties,
     };
+    use crate::report::Color;
     use crate::specify::{self, Spec};
     use std::time::Duration;
 
@@ -914,7 +995,6 @@ mod tests {
             "--quiet",
             "--test-threads",
             "4",
-            "--color=never",
             "--format",
             "pretty",
         ]);
@@ -925,6 +1005,10 @@ mod tests {
                 ..Settings::default()
             }
         );
+        // --color chooses the rich report's colour.
+        assert_eq!(run(&["--color=never"]).color, Color::Never);
+        assert_eq!(run(&["--color", "always"]).color, Color::Always);
+        assert_eq!(run(&[]).color, Color::Auto);
         assert!(run(&["--ignored"]).ignored);
         // Options end at --; a lone - is a filter.
         let settings = run(&["-k", "a", "--", "-m", "--seed", "-"]);
@@ -1231,5 +1315,110 @@ mod tests {
             crate::prop("small", crate::generate::int_range(0, 99), |x| x < 50),
             1,
         );
+    }
+
+    /// The rich report of running `modules` with `args`, uncoloured.
+    fn rich_run(modules: &[Module], args: &[&str]) -> (bool, String) {
+        let Ok(Parsed::Run(settings)) = parsed(args) else {
+            panic!("{args:?} parse as a run");
+        };
+        let painter = crate::report::Painter {
+            styled: false,
+            width: 80,
+        };
+        let mut out = super::Out::Captured(String::new());
+        let holds = super::run_to(modules, &settings, painter, &mut out);
+        let super::Out::Captured(text) = out else {
+            unreachable!()
+        };
+        (holds, text)
+    }
+
+    /// Whether `pieces` occur in `text` in this order.
+    fn in_order(text: &str, pieces: &[&str]) -> bool {
+        let mut rest = text;
+        pieces.iter().all(|piece| match rest.find(piece) {
+            Some(at) => {
+                rest = &rest[at + piece.len()..];
+                true
+            }
+            None => false,
+        })
+    }
+
+    fn holding() -> Spec {
+        crate::prop("holds", crate::generate::int_range(0, 9), |_: i32| true)
+            .into()
+    }
+
+    fn failing() -> Spec {
+        crate::prop("fails", crate::generate::int_range(0, 99), |x: i32| x < 50)
+            .into()
+    }
+
+    fn broken() -> Spec {
+        panic!("no spec")
+    }
+
+    #[test]
+    fn the_rich_report_prints_its_pieces_in_order() {
+        let modules: [Module; 3] =
+            [("a", holding), ("b", broken), ("c", failing)];
+        let (holds, text) = rich_run(&modules, &["--seed", "1", "-t", "1"]);
+        assert!(!holds);
+        assert!(
+            in_order(
+                &text,
+                &[
+                    "Minigun Property-Based Testing",
+                    "Seed: 1",
+                    "Properties",
+                    "BROKEN [b] its spec() panicked: no spec",
+                    "Testing module: a",
+                    "  Running: holds PASS (",
+                    "ALL PASSED (1/1 tests",
+                    "Testing module: c",
+                    "  Running: fails counter example found on attempt",
+                    "Found",
+                    "  Shrinking: fails FAIL (",
+                    "Failure",
+                    "Reproduce with: --seed 1 --modules=c --select=fails",
+                    "1 FAILED (0/1 tests",
+                    "Test Summary",
+                    "│ b ",
+                    "TOTAL",
+                    "1 of 2 tests failed",
+                    "1 module broken: its spec() panicked",
+                    "Run time:",
+                    "Reproduce with: --seed 1",
+                ]
+            ),
+            "{text}"
+        );
+        assert!(text.ends_with("\nTests: FAIL\n"), "{text}");
+        assert!(!text.contains('\x1b'));
+    }
+
+    #[test]
+    fn a_passing_rich_report_ends_with_its_verdict() {
+        let modules: [Module; 1] = [("a", holding)];
+        let (holds, text) = rich_run(&modules, &["--seed", "1"]);
+        assert!(holds);
+        assert!(in_order(&text, &["All 1 tests passed", "Run time:"]));
+        assert!(!text.contains("Reproduce with"), "{text}");
+        assert!(text.ends_with("╯\nTests: PASS\n"), "{text}");
+    }
+
+    #[test]
+    fn a_run_of_nothing_draws_one_rule_above_the_totals() {
+        let modules: [Module; 1] = [("a", holding)];
+        let (holds, text) = rich_run(&modules, &["--ignored"]);
+        assert!(holds);
+        let rules = text.lines().filter(|line| line.starts_with('├')).count();
+        assert_eq!(rules, 2, "{text}");
+        assert!(in_order(
+            &text,
+            &["--ignored runs none", "All 0 tests passed"]
+        ));
     }
 }

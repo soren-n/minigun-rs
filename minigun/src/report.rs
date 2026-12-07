@@ -3,20 +3,34 @@
 //! The harness writes one of three reports, chosen with `-o` or
 //! `--output`:
 //!
-//! - `rich`, the default: the run header, then each property's label
-//!   distribution and failure as it ends, each failure with the flags
-//!   that reproduce it, and the verdict;
+//! - `rich`, the default: minigun-py's rich report, drawn with box
+//!   characters and coloured on a terminal (see below): the run header
+//!   and the table of properties, a progress line per property with its
+//!   label distribution, each counterexample as it is found and each
+//!   failure with the flags that reproduce it, a summary per module, the
+//!   summary table, the verdict panel, and last the verdict line,
+//!   `Tests: PASS` or `Tests: FAIL`;
 //! - `quiet`: the verdict, then each failure, why it failed and the flags
 //!   that reproduce it;
 //! - `json`: one JSON document with minigun-py's schema, printed at the
 //!   end.
 //!
-//! In every report, counterexamples are announced on stderr as they are
-//! found, before they are shrunk; under `quiet` and `json`, broken
-//! modules are reported on stderr too, so stdout holds the report alone
+//! Counterexamples are announced as they are found, before they are
+//! shrunk: in the rich report on stdout, in the others on stderr, where
+//! broken modules are reported too, so stdout holds the report alone
 //! (errors that stop a run before it starts are printed as text in
-//! every report). The rich report is plain text for now; minigun-py's is
-//! styled.
+//! every report).
+//!
+//! The rich report is coloured when stdout is a terminal and `NO_COLOR`
+//! is unset or empty, or as `--color always` or `never` says. Uncoloured
+//! it has the layout and text of minigun-py's but for a few details: its
+//! width is `COLUMNS` or 80 rather than the terminal's, a line too long
+//! for a panel widens the panel rather than wraps, the verdict panel
+//! names broken modules, and the verdict line follows it. On
+//! the legacy Windows console, which shows escape codes unless a program
+//! turns their processing on (std cannot, and minigun has no unsafe
+//! code), set `NO_COLOR` or pass `--color never`; Windows Terminal shows
+//! colours.
 
 use std::fmt::Write as _;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -25,13 +39,20 @@ use crate::budget::PropertyPlan;
 use crate::search::{CounterExample, Failure};
 use crate::specify::{Outcome, general};
 
+mod rich;
+
+pub(crate) use rich::{Color, Painter};
+
 /// A run's report, `-o`/`--output`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Output {
-    /// The run header, distributions and failures as properties end, and
-    /// the verdict.
+    /// minigun-py's rich report.
     #[default]
     Rich,
+    /// The report of [`check`](crate::check), not an `--output` mode: each
+    /// counterexample on stderr as it is found, and each label
+    /// distribution and failure on stdout as its property ends.
+    Plain,
     /// The verdict, then each failure.
     Quiet,
     /// One JSON document, printed at the end.
@@ -228,6 +249,20 @@ fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\"'\"'"))
 }
 
+/// The attempt limit of a property, planned in `plans`, that held without
+/// reaching it, as one whose time share ran out: it passed without
+/// trying as much of its domain as it is worth.
+pub(crate) fn short_of_limit(
+    plans: &[PropertyPlan],
+    outcome: &Outcome,
+) -> Option<usize> {
+    let plan = plans.iter().find(|plan| plan.desc == outcome.desc)?;
+    (outcome.holds
+        && outcome.counter_example.is_none()
+        && outcome.attempts < plan.attempt_limit)
+        .then_some(plan.attempt_limit)
+}
+
 /// The outcomes of one module of a run.
 pub(crate) struct ModuleReport {
     /// The module's name.
@@ -255,7 +290,7 @@ impl ModuleReport {
     }
 }
 
-/// A run's outcomes, for the quiet and JSON reports.
+/// A run's outcomes, for the end of every report.
 pub(crate) struct Report {
     pub(crate) seed: u64,
     pub(crate) time_budget: Duration,
@@ -269,6 +304,12 @@ impl Report {
     /// Whether the run holds: every module built and held.
     pub(crate) fn holds(&self) -> bool {
         self.modules.iter().all(ModuleReport::holds)
+    }
+
+    /// The attempt limit of a property that held without reaching it, as
+    /// one whose time share ran out, as minigun-py's `short_of_limit`.
+    pub(crate) fn short_of_limit(&self, outcome: &Outcome) -> Option<usize> {
+        short_of_limit(&self.plans, outcome)
     }
 
     /// The quiet report: the verdict, then each failing property, why it
@@ -708,7 +749,7 @@ mod tests {
 
     /// The outcomes and plans minigun-py's reporters wrote the files in
     /// `src/golden/` from.
-    fn golden_report() -> Report {
+    pub(crate) fn golden_report() -> Report {
         let plan = |desc: &str, cardinality, attempt_limit| PropertyPlan {
             desc: desc.into(),
             cardinality,

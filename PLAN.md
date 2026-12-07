@@ -453,6 +453,24 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   as floats, and `config.time_budget` as the `Duration` it became. The
   `run` module has no self-test module: its parser and selection are
   unit tests, and its reports are the `report` self-tests.
+- Decided in phase 4: the rich report draws minigun-py's `RichReporter`
+  with rounded box characters and SGR colour codes, no colour crate (a
+  golden test compares its uncoloured text with minigun-py's at width
+  80). Colour follows `--color` (libtest's flag, until then only
+  checked), and under `auto` a terminal stdout with `NO_COLOR` unset or
+  empty; `NO_COLOR` drops every style, where `rich` keeps bold and dim,
+  and `TERM` and `FORCE_COLOR` are not read. The legacy Windows console
+  shows the codes (turning their processing on needs unsafe code): set
+  `NO_COLOR` there. Differences std or plain text impose: the width of
+  full panels is `COLUMNS` or 80, not the terminal's; a line or title
+  too long for a panel widens it instead of wrapping or being cut;
+  widths count characters, so double-width characters misalign a
+  border; colour has no automatic highlighting. Differences of the
+  harness: the verdict panel names broken modules (minigun-py stops on
+  one), and the `Tests: PASS` or `Tests: FAIL` line follows it, since
+  CI and the release check it. Counterexamples are announced on stdout
+  in the rich report, as minigun-py's; `check` keeps its plain report
+  (`Output::Plain`, not an `--output` mode), announcing them on stderr.
 - Decided in phase 4: `-m` and `-k` take one value per occurrence and
   repeat (minigun-py's `nargs="+"` would make `-m a sort` ambiguous next
   to cargo's positional filter). A positional filter is a `--select`

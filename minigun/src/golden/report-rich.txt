@@ -1,0 +1,53 @@
+╭────────────────────────────────╮
+│ Minigun Property-Based Testing │
+│ Time Budget: 30.0s | Seed: 42  │
+╰────────────────────────────────╯
+
+                                Properties                                
+╭──────────────────────────────────────────┬─────────────┬───────────────╮
+│ Property                                 │ Domain Size │ Attempt Limit │
+├──────────────────────────────────────────┼─────────────┼───────────────┤
+│ holds                                    │         256 │           200 │
+│ fails 'x'                                │         inf │         10000 │
+│ errs                                     │     1.0e+07 │            50 │
+╰──────────────────────────────────────────┴─────────────┴───────────────╯
+
+Testing module: m
+  Running: holds PASS (100/200 attempts, 3 discarded, 0.012s)
+       51.5% even (50), required 25%
+       48.5% odd (47)
+  Running: fails 'x' counter example found on attempt 5, shrinking
+╭─ Found ──────────────────────────────────────────────────────────────────────╮
+│ x = 7                                                                        │
+│ xs = [1, 2, 3]                                                               │
+╰──────────────────────────────────────────────────────────────────────────────╯
+  Shrinking: fails 'x' FAIL (5 attempts, 0.500s)
+╭─ Failure ────────────────────────────────────────────────────────────────────╮
+│ A test case of "fails 'x'" failed with the following counter example:        │
+│ x = 3                                                                        │
+│ xs = [1, 2]                                                                  │
+│ Reproduce with: --seed 42 --modules=m --select='fails '"'"'x'"'"''           │
+╰──────────────────────────────────────────────────────────────────────────────╯
+  Running: errs FAIL (10 attempts, 0.000s)
+╭─ Failure ────────────────────────────────────────────────────────────────────╮
+│ Property "errs" did not reach its coverage                                   │
+│ Reproduce with: --seed 42 --modules=m --select=errs                          │
+╰──────────────────────────────────────────────────────────────────────────────╯
+  Running: negated PASS (7 attempts, 1 discarded, 1.000s)
+  2 FAILED (2/4 tests, 1.512s)
+
+                      Test Summary                      
+╭────────┬───────┬────────┬────────┬──────────┬────────╮
+│ Module │ Tests │ Passed │ Failed │ Duration │ Status │
+├────────┼───────┼────────┼────────┼──────────┼────────┤
+│ m      │   4   │   2    │   2    │  1.512s  │  FAIL  │
+├────────┼───────┼────────┼────────┼──────────┼────────┤
+│ TOTAL  │   4   │   2    │   2    │  4.000s  │  FAIL  │
+╰────────┴───────┴────────┴────────┴──────────┴────────╯
+
+╭────────────────────────────────────────────────────────╮
+│ 2 of 4 tests failed                                    │
+│ Run time: 4.000s / 30.0s (13.3%)                       │
+│ 1 of 4 properties stopped short of their attempt limit │
+│ Reproduce with: --seed 42                              │
+╰────────────────────────────────────────────────────────╯

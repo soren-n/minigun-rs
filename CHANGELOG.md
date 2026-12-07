@@ -22,10 +22,22 @@
   in the new `report` module (with `report::describe_outcome` and
   `report::reproduce_flags`; `format_arguments` and
   `format_distribution` moved there from `run`). `rich`, the default,
-  is the text report so far, now with the flags that reproduce each
-  failure (`--seed S --modules=M --select=D`, quoted for a POSIX shell,
-  as minigun-py's `reproduce_flags`); minigun-py's styling is still to
-  come. `quiet` prints the verdict, then each failure with its
+  is minigun-py's rich report, drawn with rounded box characters and
+  ANSI colours and no colour crate: a header panel (budget and seed,
+  replacing the `minigun: seed ...` line) and the table of properties
+  with their domain sizes and attempt limits, a progress line per
+  property (`Running:`, then `PASS` or `FAIL` with attempts, discards
+  and duration, out of the attempt limit when it stopped short), each
+  counterexample in a panel as it is found, each failure in a panel
+  with the flags that reproduce it (`--seed S --modules=M --select=D`,
+  quoted for a POSIX shell, as minigun-py's `reproduce_flags`), a line
+  per module, the summary table and the verdict panel, with the run
+  time against the budget, the properties that stopped short and, on
+  failure, the run's seed. The last line is still `Tests: PASS` or
+  `Tests: FAIL`, now always last: `Reproduce with: --seed S` moved into
+  the verdict panel. Uncoloured, it has the layout and text of
+  minigun-py's (a golden test compares them), at the width `COLUMNS`
+  gives or 80. `quiet` prints the verdict, then each failure with its
   reproduce flags. `json` prints one document with minigun-py's schema
   (version 3.0), formatted as Python's `json.dumps(..., indent=2)`:
   labels and coverage as objects, coverage in first-made order,
@@ -35,7 +47,10 @@
   two only after making them alike. A broken module is a failing entry
   without tests, reported on stderr under `quiet` and `json`, so stdout
   holds their report alone; `--ignored` writes an empty report.
-  Counterexamples are announced on stderr in every report.
+  Counterexamples are announced as they are found: on stdout in the rich
+  report, on stderr in the others and in `check`.
+- `--color auto|always|never` colours the rich report: `auto`, the
+  default, when stdout is a terminal and `NO_COLOR` is unset or empty.
 - The harness's selection flags, named as minigun-py's:
   `-m`/`--modules NAME` and `-k`/`--select PATTERN`, each taking one
   value and repeatable (minigun-py's take several), and
@@ -48,8 +63,8 @@
   the one test `minigun` (with `--format terse` or `-q`, and nothing
   with `--ignored`), so cargo-nextest runs it as one unit within its
   budget; `--exact` with that name selects the whole run.
-  `--nocapture`, `--show-output`, `--include-ignored`,
-  `--test-threads N` and `--color` change nothing. `--format json` and
+  `--nocapture`, `--show-output`, `--include-ignored` and
+  `--test-threads N` change nothing. `--format json` and
   `junit` are refused, so IntelliJ's test window gets an error.
   `--ignored` runs nothing, but still fails on a broken module.
 - A duplicate description now fails the run before its header is
