@@ -484,6 +484,10 @@ fn evaluate<A, V: Verdict>(law: &impl Fn(A) -> V, args: A) -> Evaluation {
 pub struct CounterExample {
     /// The counterexample's arguments, rendered with `Debug`.
     pub args: String,
+    /// The counterexample's arguments by parameter name, when the
+    /// property names them (as [`#[prop]`](macro@crate::prop) does);
+    /// empty otherwise.
+    pub arguments: Vec<Argument>,
     /// The zero-based index of the attempt that found it.
     pub attempt: usize,
     /// How the law failed on these arguments.
@@ -497,7 +501,40 @@ pub struct CounterExample {
     /// shrink step, ending with `args`; empty when the counterexample has
     /// not been shrunk yet, as when it is announced.
     pub path: Vec<String>,
+    /// The arguments of each step of `path` by parameter name, when the
+    /// property names them; empty otherwise.
+    pub path_arguments: Vec<Vec<Argument>>,
 }
+
+/// An argument of a counterexample, by its parameter's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Argument {
+    /// The parameter's name.
+    pub name: String,
+    /// The value rendered with `Debug` on one line.
+    pub value: String,
+    /// The value rendered with `Debug` over several lines, when the
+    /// one-line form is longer than 72 characters, as minigun-py renders
+    /// arguments with `pprint` at width 72.
+    pub pretty: Option<String>,
+}
+
+impl Argument {
+    /// The argument `value` of the parameter `name`.
+    #[must_use]
+    pub fn new<T: Debug + ?Sized>(name: &str, value: &T) -> Argument {
+        let line = format!("{value:?}");
+        let pretty = (line.chars().count() > 72).then(|| format!("{value:#?}"));
+        Argument {
+            name: name.to_string(),
+            value: line,
+            pretty,
+        }
+    }
+}
+
+/// Renders arguments by parameter name.
+pub(crate) type Render<A> = dyn Fn(&A) -> Vec<Argument>;
 
 /// The outcome of a counterexample search.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -545,7 +582,6 @@ impl Search {
 /// or `filter`, or `Clone` of a drawn value): such a panic is not a
 /// failure of the law, and it propagates, with any recorder of an outer
 /// search restored.
-#[allow(clippy::needless_pass_by_value)]
 pub fn find_counter_example<A, V>(
     rng: &mut Rng,
     law: impl Fn(A) -> V,
@@ -559,6 +595,35 @@ where
     A: Clone + Debug + 'static,
     V: Verdict,
 {
+    search_rendered(
+        rng,
+        law,
+        generator,
+        max_attempts,
+        (deadline, shrink_deadline),
+        on_found,
+        None,
+    )
+}
+
+/// [`find_counter_example`], naming the counterexample's arguments with
+/// `render`.
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn search_rendered<A, V>(
+    rng: &mut Rng,
+    law: impl Fn(A) -> V,
+    generator: &Generator<A>,
+    max_attempts: usize,
+    (deadline, shrink_deadline): (Option<Instant>, Option<Instant>),
+    on_found: Option<&mut dyn FnMut(&CounterExample)>,
+    render: Option<&Render<A>>,
+) -> Search
+where
+    A: Clone + Debug + 'static,
+    V: Verdict,
+{
+    let arguments =
+        |value: &A| render.map_or_else(Vec::new, |render| render(value));
     let _hook = HookGuard::acquire();
     let recording = Recording::start(Some(Recorder::default()));
     let mut attempts = max_attempts;
@@ -597,14 +662,22 @@ where
         if let Some(on_found) = on_found {
             on_found(&CounterExample {
                 args: format!("{:?}", dissection.head),
+                arguments: arguments(&dissection.head),
                 attempt,
                 failure: failure.clone(),
                 shrinks: 0,
                 minimal: true,
                 path: Vec::new(),
+                path_arguments: Vec::new(),
             });
         }
-        trim(&law, dissection, attempt, failure, shrink_deadline)
+        trim(
+            &law,
+            dissection,
+            (attempt, failure),
+            shrink_deadline,
+            &arguments,
+        )
     });
     Search {
         attempts,
@@ -622,9 +695,9 @@ where
 fn trim<A, V>(
     law: &impl Fn(A) -> V,
     found: Dissection<A>,
-    attempt: usize,
-    found_failure: Failure,
+    (attempt, found_failure): (usize, Failure),
     deadline: Option<Instant>,
+    arguments: &dyn Fn(&A) -> Vec<Argument>,
 ) -> CounterExample
 where
     A: Clone + Debug + 'static,
@@ -635,6 +708,7 @@ where
     let mut node = found;
     let mut failure = found_failure;
     let mut path = vec![format!("{:?}", node.head)];
+    let mut path_arguments = vec![arguments(&node.head)];
     let minimal = 'descend: loop {
         for child in &node.shrinks {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -647,6 +721,7 @@ where
                 node = child;
                 failure = child_failure;
                 path.push(format!("{:?}", node.head));
+                path_arguments.push(arguments(&node.head));
                 continue 'descend;
             }
         }
@@ -654,11 +729,18 @@ where
     };
     CounterExample {
         args: format!("{:?}", node.head),
+        arguments: arguments(&node.head),
         attempt,
         failure,
         shrinks: path.len() - 1,
         minimal,
         path,
+        // Nothing is named without a renderer.
+        path_arguments: if path_arguments.iter().all(Vec::is_empty) {
+            Vec::new()
+        } else {
+            path_arguments
+        },
     }
 }
 

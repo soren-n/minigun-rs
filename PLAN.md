@@ -384,11 +384,12 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   and keeps the function's other attributes, lint attributes moving to
   the law's body, where the expansion also allows clippy's
   `needless_pass_by_value` (laws take owned arguments by design). Several
-  parameters are drawn as a tuple and a counterexample prints them as
-  one; a single parameter is drawn alone; a law without parameters draws
-  `()`. Arguments printed by name, as minigun-py does, belong with the
-  report work of phase 4. The description is a string literal; more than
-  twelve parameters (the largest `tuples`) is a compile error. CI's
+  parameters are drawn and shrunk as a tuple; a single parameter is drawn
+  alone; a law without parameters draws `()`. Arguments printed by name,
+  as minigun-py does, came with the report work of phase 4
+  (`CounterExample::arguments`). The description is a string literal;
+  more than twelve parameters (the largest `tuples`) is a compile error.
+  CI's
   packaging check and the release run `cargo publish --workspace`.
 - Decided in phase 3: `#[derive(Generate)]` draws a struct's fields as
   a tuple (nested past twelve fields) and an enum's variant by `choice`,

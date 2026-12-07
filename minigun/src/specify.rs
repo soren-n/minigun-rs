@@ -79,6 +79,8 @@ trait Law {
 struct TypedLaw<A, F> {
     generator: Generator<A>,
     law: F,
+    /// Renders a counterexample's arguments by parameter name.
+    render: Option<Rc<search::Render<A>>>,
 }
 
 impl<A, V, F> Law for TypedLaw<A, F>
@@ -93,14 +95,14 @@ where
         allowance: &Allowance,
         on_found: Option<&mut dyn FnMut(&CounterExample)>,
     ) -> Search {
-        search::find_counter_example(
+        search::search_rendered(
             rng,
             &self.law,
             &self.generator,
             allowance.max_attempts,
-            allowance.deadline,
-            allowance.shrink_deadline,
+            (allowance.deadline, allowance.shrink_deadline),
             on_found,
+            self.render.as_deref(),
         )
     }
 }
@@ -186,7 +188,36 @@ where
         desc: desc.into(),
         attempts: None,
         cardinality: generator.cardinality(),
-        law: Rc::new(TypedLaw { generator, law }),
+        law: Rc::new(TypedLaw {
+            generator,
+            law,
+            render: None,
+        }),
+    }
+}
+
+/// [`prop()`] with a renderer of the arguments by parameter name, for
+/// [`#[prop]`](macro@crate::prop)'s expansion.
+#[doc(hidden)]
+pub fn named_prop<A, V>(
+    desc: impl Into<String>,
+    generator: Generator<A>,
+    render: impl Fn(&A) -> Vec<search::Argument> + 'static,
+    law: impl Fn(A) -> V + 'static,
+) -> Prop
+where
+    A: Clone + Debug + 'static,
+    V: Verdict + 'static,
+{
+    Prop {
+        desc: desc.into(),
+        attempts: None,
+        cardinality: generator.cardinality(),
+        law: Rc::new(TypedLaw {
+            generator,
+            law,
+            render: Some(Rc::new(render)),
+        }),
     }
 }
 

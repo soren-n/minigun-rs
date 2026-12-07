@@ -131,9 +131,11 @@ pub use specify::{Outcome, Prop, Spec, neg, prop};
 /// - A parameter of type `&str`, `&[T]` or `&T` draws a `String`, a
 ///   `Vec<T>` or a `T` and the law borrows it; a named generator for it
 ///   draws that owned type. A borrowed parameter's lifetime is left out.
-/// - Several parameters are drawn as a tuple, shrunk as one, and a
-///   counterexample shows them as a tuple; a single parameter is drawn
-///   alone, and a law without parameters is evaluated once per attempt.
+/// - Several parameters are drawn as a tuple and shrunk as one; a single
+///   parameter is drawn alone, and a law without parameters is evaluated
+///   once per attempt. A counterexample shows each argument by its
+///   parameter's name (`xs = [0]`), by its pattern's text for a pattern
+///   parameter, or as `_` and its position (`_1`) for a wildcard.
 /// - The function keeps its visibility and attributes and is marked
 ///   `#[must_use]`. A property left out of its module's `conj![...]` is
 ///   unused code, which the compiler reports; `#[allow(dead_code)]`

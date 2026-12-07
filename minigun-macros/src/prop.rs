@@ -15,17 +15,27 @@
 //!         vecs(ints()),
 //!         <String as ::minigun::Generate>::generator(),
 //!     ));
-//!     let prop = ::minigun::prop("desc", generator, |(a0, a1)| name(a0, &a1));
+//!     let prop = ::minigun::specify::named_prop(
+//!         "desc",
+//!         generator,
+//!         |(a0, a1)| vec![Argument::new("xs", a0), Argument::new("y", a1)],
+//!         |(a0, a1)| name(a0, &a1),
+//!     );
 //!     ::minigun::Spec::from(prop.attempts(20))
 //! }
 //! ```
+//!
+//! The second closure renders a counterexample's arguments by parameter
+//! name, from a reference to the drawn value; a law without parameters
+//! is built with `::minigun::prop` and names nothing.
 //!
 //! The inner function keeps the signature and body as written, so
 //! patterns, `mut` bindings and the return type work as in any function;
 //! it shadows the outer one inside the body.
 
 use proc_macro2::{Span, TokenStream};
-use quote::{format_ident, quote, quote_spanned};
+use quote::{ToTokens, format_ident, quote, quote_spanned};
+use syn::ext::IdentExt;
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
 use syn::{
@@ -93,6 +103,67 @@ impl Parse for Args {
     }
 }
 
+/// A parameter's name as a report shows it: the identifier (`x` for
+/// `&x`), `_` and its position for a wildcard, or the pattern's text.
+fn parameter_name(pat: &Pat, index: usize) -> String {
+    match pat {
+        Pat::Ident(pat) => pat.ident.unraw().to_string(),
+        Pat::Reference(reference) => parameter_name(&reference.pat, index),
+        Pat::Wild(_) => format!("_{index}"),
+        pat => pat.to_token_stream().to_string().replace("& ", "&"),
+    }
+}
+
+/// The parameters' names made unique, for a report keyed by name: a name
+/// given before is followed by its position, as `_` is.
+fn unique_names(names: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    names
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| {
+            if seen.insert(name.clone()) {
+                name
+            } else {
+                let unique = format!("{name}_{index}");
+                seen.insert(unique.clone());
+                unique
+            }
+        })
+        .collect()
+}
+
+/// The property's construction: with the arguments rendered by name from
+/// a reference to the drawn value, or, for a law without parameters,
+/// none.
+fn property(
+    desc: &LitStr,
+    generator: &TokenStream,
+    law: &TokenStream,
+    pattern: &TokenStream,
+    bindings: &[Ident],
+    names: &[(String, Span)],
+) -> TokenStream {
+    if bindings.is_empty() {
+        return quote!(::minigun::prop(#desc, #generator, #law));
+    }
+    // Spanned at the parameter's type, where a missing `Debug` is
+    // reported.
+    let rendered = bindings.iter().zip(names).map(|(binding, (name, span))| {
+        quote_spanned! {*span=>
+            ::minigun::search::Argument::new(#name, #binding)
+        }
+    });
+    quote! {
+        ::minigun::specify::named_prop(
+            #desc,
+            #generator,
+            |#pattern| ::std::vec![#(#rendered),*],
+            #law,
+        )
+    }
+}
+
 /// The expansion of `#[prop(args)] item`.
 pub fn expand(args: Args, item: ItemFn) -> syn::Result<TokenStream> {
     let Args {
@@ -112,6 +183,9 @@ pub fn expand(args: Args, item: ItemFn) -> syn::Result<TokenStream> {
     let mut generators = Vec::new();
     let mut bindings = Vec::new();
     let mut arguments = Vec::new();
+    // Each parameter's name as a report shows it, and its type's span.
+    let mut names = Vec::new();
+    let mut spans = Vec::new();
     let mut patterns = false;
     let mut any_borrowed = false;
     for (index, input) in sig.inputs.iter().enumerate() {
@@ -119,6 +193,8 @@ pub fn expand(args: Args, item: ItemFn) -> syn::Result<TokenStream> {
             unreachable!("receivers are rejected above");
         };
         let (owned, borrowed) = owned_type(&parameter.ty)?;
+        names.push(parameter_name(&parameter.pat, index));
+        spans.push(parameter.ty.span());
         let overridden = if let Pat::Ident(pat) = &*parameter.pat {
             overrides
                 .iter()
@@ -173,6 +249,10 @@ pub fn expand(args: Args, item: ItemFn) -> syn::Result<TokenStream> {
     } else {
         quote!(|#pattern| #name(#(#arguments),*))
     };
+    let names: Vec<(String, Span)> =
+        unique_names(names).into_iter().zip(spans).collect();
+    let property =
+        property(&desc, &generator, &law, &pattern, &bindings, &names);
     let attempts = attempts.map(|attempts| quote!(.attempts(#attempts)));
     // Lint levels apply to both functions, so `allow(dead_code)` reaches
     // the outer one; `expect` only to the body, where it is fulfilled.
@@ -196,14 +276,7 @@ pub fn expand(args: Args, item: ItemFn) -> syn::Result<TokenStream> {
             #[allow(clippy::needless_pass_by_value)]
             #(#lints)*
             #sig #block
-            ::minigun::Spec::from(
-                ::minigun::prop(
-                    #desc,
-                    #generator,
-                    #law,
-                )
-                #attempts
-            )
+            ::minigun::Spec::from(#property #attempts)
         }
     })
 }

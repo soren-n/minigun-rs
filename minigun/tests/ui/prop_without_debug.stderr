@@ -1,0 +1,43 @@
+error[E0277]: `Opaque` doesn't implement `Debug`
+ --> tests/ui/prop_without_debug.rs:9:1
+  |
+9 | #[prop("without debug", o = constant(Opaque))]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `Debug` is not implemented for `Opaque`
+  |
+  = help: the following other types implement trait `Debug`:
+            (T₁, T₂, …, Tₙ) up to tuples of arity 12
+  = note: required for `(u8, Opaque)` to implement `Debug`
+note: required by a bound in `minigun::specify::named_prop`
+ --> src/specify.rs
+  |
+  | pub fn named_prop<A, V>(
+...
+  |     A: Clone + Debug + 'static,
+  |                ^^^^^ required by this bound in `named_prop`
+  = note: this error originates in the attribute macro `prop` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: consider annotating `Opaque` with `#[derive(Debug)]`
+  |
+7 + #[derive(Debug)]
+8 | struct Opaque;
+  |
+
+error[E0277]: `Opaque` doesn't implement `Debug`
+  --> tests/ui/prop_without_debug.rs:9:1
+   |
+ 9 | #[prop("without debug", o = constant(Opaque))]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `Debug` is not implemented for `Opaque`
+10 | fn opaque(n: u8, o: Opaque) -> bool {
+   |                     ------ required by a bound introduced by this call
+   |
+note: required by a bound in `Argument::new`
+  --> src/search.rs
+   |
+   | impl Argument {
+...
+   |     pub fn new<T: Debug + ?Sized>(name: &str, value: &T) -> Argument {
+   |                   ^^^^^ required by this bound in `Argument::new`
+help: consider annotating `Opaque` with `#[derive(Debug)]`
+   |
+ 7 + #[derive(Debug)]
+ 8 | struct Opaque;
+   |

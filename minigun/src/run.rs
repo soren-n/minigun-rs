@@ -330,6 +330,26 @@ fn describe_failure_kind(failure: &Failure) -> String {
     }
 }
 
+/// A counterexample's arguments as `name = value` lines, a value of
+/// several lines indented below its name, as minigun-py's
+/// `format_arguments`; the arguments as one value when the property does
+/// not name them.
+#[must_use]
+pub fn format_arguments(example: &CounterExample) -> String {
+    if example.arguments.is_empty() {
+        return example.args.clone();
+    }
+    example
+        .arguments
+        .iter()
+        .map(|argument| match &argument.pretty {
+            Some(pretty) => format!("{} =\n{}", argument.name, indent(pretty)),
+            None => format!("{} = {}", argument.name, argument.value),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// One paragraph announcing a counterexample found, before shrinking.
 fn describe_found(desc: &str, example: &CounterExample) -> String {
     format!(
@@ -337,7 +357,7 @@ fn describe_found(desc: &str, example: &CounterExample) -> String {
          example:\n{}",
         describe_failure_kind(&example.failure),
         example.attempt + 1,
-        example.args
+        format_arguments(example)
     )
 }
 
@@ -352,13 +372,14 @@ fn describe_outcome(outcome: &Outcome) -> String {
             Failure::False => format!(
                 "A test case of \"{}\" failed with the following counter \
                  example:\n{}",
-                outcome.desc, example.args
+                outcome.desc,
+                format_arguments(example)
             ),
             failure => format!(
                 "A test case of \"{}\" {}\n{}",
                 outcome.desc,
                 describe_failure_kind(failure),
-                example.args
+                format_arguments(example)
             ),
         };
         if !example.minimal {
@@ -865,7 +886,7 @@ mod tests {
         Module, Parsed, Settings, describe_outcome, format_distribution, parse,
         select_modules, select_properties,
     };
-    use crate::search::{CounterExample, Coverage, Failure};
+    use crate::search::{Argument, CounterExample, Coverage, Failure};
     use crate::specify::Outcome;
     use crate::specify::{self, Spec};
     use std::collections::BTreeMap;
@@ -1225,11 +1246,13 @@ mod tests {
             discards: 0,
             counter_example: Some(CounterExample {
                 args: "3".into(),
+                arguments: Vec::new(),
                 attempt: 0,
                 failure,
                 shrinks: 2,
                 minimal,
                 path: vec![],
+                path_arguments: vec![],
             }),
             error: None,
             labels: BTreeMap::new(),
@@ -1253,6 +1276,40 @@ mod tests {
             describe_outcome(&outcome(panic, true)),
             "A test case of \"p\" panicked at a.rs:1:2: boom\n3"
         );
+    }
+
+    #[test]
+    fn named_arguments_are_written_as_minigun_py_writes_them() {
+        let example = CounterExample {
+            args: "(3, [1, 2])".into(),
+            arguments: vec![
+                Argument {
+                    name: "x".into(),
+                    value: "3".into(),
+                    pretty: None,
+                },
+                Argument {
+                    name: "xs".into(),
+                    value: "[1, 2]".into(),
+                    pretty: Some("[\n    1,\n    2,\n]".into()),
+                },
+            ],
+            attempt: 0,
+            failure: Failure::False,
+            shrinks: 0,
+            minimal: true,
+            path: vec![],
+            path_arguments: vec![],
+        };
+        assert_eq!(
+            super::format_arguments(&example),
+            "x = 3\nxs =\n  [\n      1,\n      2,\n  ]"
+        );
+        let unnamed = CounterExample {
+            arguments: Vec::new(),
+            ..example
+        };
+        assert_eq!(super::format_arguments(&unnamed), "(3, [1, 2])");
     }
 
     #[test]

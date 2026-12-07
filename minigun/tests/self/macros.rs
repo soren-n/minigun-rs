@@ -2,8 +2,10 @@
 //! as the property written by hand with `prop()`.
 
 use minigun::generate::{
-    DEFAULT_ALPHABET, Generator, bounded_strings, constant, int_range, tuples,
+    DEFAULT_ALPHABET, Generator, bounded_strings, bounded_vecs, constant,
+    int_range, tuples,
 };
+use minigun::search::{Argument, CounterExample};
 use minigun::specify::{self, Allowance, evaluate_property};
 use minigun::{Failure, Generate, Prop, Spec, conj, prop};
 
@@ -152,6 +154,151 @@ fn no_parameters_unit(seed: u64) -> bool {
     alike(seed, &nothing(), &nothing_by_hand())
 }
 
+#[prop("patterns and raw identifiers", x = int_range(0u8, 9))]
+// A reference pattern names its identifier.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn patterned((a, b): (u8, u8), r#type: u8, &y: &u8, x: u8) -> bool {
+    [a, b, r#type, y, x]
+        .iter()
+        .map(|&v| u16::from(v))
+        .sum::<u16>()
+        < 10
+}
+
+#[prop("wildcards")]
+fn wildcards(_: u8, _x: u8, _: u8) -> bool {
+    false
+}
+
+#[prop(
+    "distinct ranges",
+    a = int_range(0u16, 9),
+    b = int_range(100u16, 109),
+    c = int_range(1000u16, 1009)
+)]
+fn ranges(a: u16, b: u16, c: u16) -> bool {
+    a + b + c < 1115
+}
+
+/// The counterexample `spec`'s one property finds from `seed`, if any,
+/// and every counterexample announced before shrinking.
+fn found(
+    seed: u64,
+    spec: &Spec,
+) -> (Option<CounterExample>, Vec<CounterExample>) {
+    let allowance = Allowance {
+        max_attempts: 1000,
+        deadline: None,
+        shrink_deadline: None,
+    };
+    let mut announced = Vec::new();
+    let mut on_found =
+        |example: &CounterExample| announced.push(example.clone());
+    let outcome = evaluate_property(
+        seed,
+        only(spec),
+        false,
+        &allowance,
+        Some(&mut on_found),
+    );
+    (outcome.counter_example, announced)
+}
+
+/// Whether `arguments` are named `names`, their one-line values making
+/// up `args`, the drawn value's one-line rendering, in order; and each
+/// pretty form is there exactly when the value is longer than 72
+/// characters.
+fn named_as(arguments: &[Argument], args: &str, names: &[&str]) -> bool {
+    let given: Vec<&str> = arguments
+        .iter()
+        .map(|argument| argument.name.as_str())
+        .collect();
+    let values: Vec<&str> = arguments
+        .iter()
+        .map(|argument| argument.value.as_str())
+        .collect();
+    let whole = if values.len() == 1 {
+        values[0].to_string()
+    } else {
+        format!("({})", values.join(", "))
+    };
+    given == names
+        && args == whole
+        && arguments.iter().all(|argument| {
+            argument.pretty.is_some() == (argument.value.chars().count() > 72)
+        })
+}
+
+/// Whether a search of `spec` from `seed` names every counterexample's
+/// arguments `names`: the one announced before shrinking, the shrunk one
+/// and each step of its path.
+fn named(seed: u64, spec: &Spec, names: &[&str]) -> bool {
+    let (example, announced) = found(seed, spec);
+    let Some(example) = example else {
+        return announced.is_empty();
+    };
+    announced.len() == 1
+        && named_as(&announced[0].arguments, &announced[0].args, names)
+        && named_as(&example.arguments, &example.args, names)
+        && example.path_arguments.len() == example.path.len()
+        && example
+            .path_arguments
+            .iter()
+            .zip(&example.path)
+            .all(|(arguments, args)| named_as(arguments, args, names))
+        && example.path_arguments.last() == Some(&example.arguments)
+}
+
+// The laws fail often enough that 1000 attempts find a counterexample
+// but for a vanishing chance; when none is found the law holds.
+#[prop(
+    "a counterexample names its arguments as the law's parameters",
+    seed = seeds()
+)]
+fn arguments_named(seed: u64) -> bool {
+    named(seed, &short(), &["xs", "y"])
+        && named(seed, &borrowed(), &["s", "xs", "n"])
+        && named(seed, &single(), &["x"])
+        && named(seed, &second(), &["a", "b"])
+        && named(seed, &patterned(), &["(a, b)", "type", "y", "x"])
+        && named(seed, &wildcards(), &["_0", "_x", "_2"])
+        && named(seed, &ranges(), &["a", "b", "c"])
+        // Each value is its own parameter's: the ranges do not overlap.
+        && found(seed, &ranges()).0.is_none_or(|example| {
+            let value = |at: usize| -> u16 {
+                example.arguments[at].value.parse().expect("a number")
+            };
+            value(0) < 10 && (100..110).contains(&value(1)) && value(2) >= 1000
+        })
+        // Without parameters, or written by hand, nothing is named.
+        && found(seed, &nothing()).0.is_some_and(|example| {
+            example.arguments.is_empty() && example.path_arguments.is_empty()
+        })
+        && found(seed, &short_by_hand().into()).0.is_none_or(|example| {
+            example.arguments.is_empty() && example.path_arguments.is_empty()
+        })
+}
+
+#[prop(
+    "an argument renders on one line up to 72 characters",
+    xs = bounded_vecs(0, 40, int_range(0u8, 255))
+)]
+fn render_width(xs: Vec<u8>) -> bool {
+    // The boundary, on every attempt: 72 characters of `Debug` text (with
+    // the quotes) stay on one line, 73 do not, and characters count,
+    // not bytes.
+    let at = |text: String| Argument::new("s", &text).pretty.is_none();
+    let line = format!("{xs:?}");
+    let expected = (line.chars().count() > 72).then(|| format!("{xs:#?}"));
+    let argument = Argument::new("xs", &xs);
+    at("a".repeat(70))
+        && !at("a".repeat(71))
+        && at("\u{e9}".repeat(70))
+        && argument.name == "xs"
+        && argument.value == line
+        && argument.pretty == expected
+}
+
 pub fn spec() -> Spec {
     conj![
         types_as_tuple(),
@@ -159,5 +306,7 @@ pub fn spec() -> Spec {
         single_alone(),
         named_generator_own(),
         no_parameters_unit(),
+        arguments_named(),
+        render_width(),
     ]
 }

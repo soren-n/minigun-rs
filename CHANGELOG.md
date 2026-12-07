@@ -10,6 +10,14 @@
   Wilson score interval at `specify::COVERAGE_Z` (6) lies below it. The
   runner and `check` print each labelled property's distribution
   (`run::format_distribution`), most frequent label first.
+- A counterexample of a `#[prop]` property shows its arguments by
+  parameter name, as `name = value` lines, as minigun-py's
+  `format_arguments`: `CounterExample::arguments` and, for each shrink
+  step, `path_arguments` hold `search::Argument`s (the name, the
+  one-line `Debug` text, and the multi-line text past 72 characters).
+  A wildcard parameter is named `_` and its position, so names are
+  unique. A property written with `prop()` has no names and shows its
+  argument as one value. `run::format_arguments` writes them.
 - The harness's selection flags, named as minigun-py's:
   `-m`/`--modules NAME` and `-k`/`--select PATTERN`, each taking one
   value and repeatable (minigun-py's take several), and
