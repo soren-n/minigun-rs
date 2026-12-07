@@ -122,8 +122,19 @@ found by a replay is not recorded again.
 `check_with(spec, &CheckOptions::new().regressions("tests/regressions/spec.json"))`
 does the same with one file per specification: a file recording another
 specification's properties is refused, so give each `#[test]` its own.
-The flag is given on every run, so add it wherever the tests run, in CI
-as at the desk: `main!` does not take a directory of its own.
+So that every run replays them without the flag, plain `cargo test`
+and runners that do not pass your flags on (cargo-nextest) included,
+give the target's `main!` the directory, relative to the package's root
+under `cargo test`; `--regressions` on the command line overrides it.
+Give each target its own directory, since files are named by module:
+
+```rust,ignore
+minigun::main!(
+    time_budget = 10,
+    regressions = "tests/regressions",
+    modules = [lists],
+);
+```
 
 An entry records the seed of the run that found the failure and the
 index of the attempt that drew it, the arguments that attempt drew, and

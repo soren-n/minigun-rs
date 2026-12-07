@@ -261,7 +261,34 @@ pub use minigun_macros::Generate;
 /// Each module is a module name in scope with a `pub fn spec() -> Spec`.
 /// The budget is a number that converts to `f64` without loss: an integer
 /// or float literal, or an `i32`, `u32`, `f32` or `f64`.
+/// An optional `regressions = "DIR"`, a `&str` between the budget and the
+/// modules, keeps regressions files in `DIR` on every run, as
+/// `--regressions DIR` does, so a plain `cargo test`, or a runner that
+/// does not pass your flags on, such as cargo-nextest, replays recorded
+/// failures; `--regressions` on the command line overrides it. A
+/// relative directory is relative to the current directory, the
+/// package's root under `cargo test` and cargo-nextest;
+/// `concat!(env!("CARGO_MANIFEST_DIR"), "/tests/regressions")` gives an
+/// absolute one. Give each target its own directory: files are named by
+/// module, and two targets may have modules of one name.
+///
+/// # Panics
+///
+/// At run time, when `DIR` is empty.
 /// The target must declare `harness = false`. See [`run`] for the flags.
+///
+/// ```no_run
+/// # mod arithmetic {
+/// #     pub fn spec() -> minigun::Spec {
+/// #         minigun::prop("t", minigun::generate::bools(), |_: bool| true).into()
+/// #     }
+/// # }
+/// minigun::main!(
+///     time_budget = 10,
+///     regressions = "tests/regressions",
+///     modules = [arithmetic],
+/// );
+/// ```
 ///
 /// ```no_run
 /// mod arithmetic {
@@ -281,13 +308,32 @@ macro_rules! main {
         time_budget = $budget:expr,
         modules = [$($module:ident),* $(,)?] $(,)?
     ) => {
+        $crate::main!(@main $budget, ::core::option::Option::None, [$($module),*]);
+    };
+    (
+        time_budget = $budget:expr,
+        regressions = $regressions:expr,
+        modules = [$($module:ident),* $(,)?] $(,)?
+    ) => {
+        $crate::main!(
+            @main
+            $budget,
+            ::core::option::Option::Some({
+                let regressions: &::core::primitive::str = $regressions;
+                regressions
+            }),
+            [$($module),*]
+        );
+    };
+    (@main $budget:expr, $regressions:expr, [$($module:ident),*]) => {
         fn main() -> ::std::process::ExitCode {
-            $crate::run::main(
+            $crate::run::main_with(
                 &[$((
                     ::core::stringify!($module),
                     $module::spec as fn() -> $crate::Spec,
                 )),*],
                 ::core::primitive::f64::from($budget),
+                $regressions,
             )
         }
     };

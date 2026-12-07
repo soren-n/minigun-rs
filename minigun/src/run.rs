@@ -888,7 +888,28 @@ fn check_run_unique(specs: &[Spec]) -> Result<(), SpecificationError> {
 /// as broken and fails the run; so do duplicate descriptions, before any
 /// property runs. Argument errors exit with code 2.
 pub fn main(modules: &[Module], default_budget: f64) -> ExitCode {
-    match parse(std::env::args().skip(1), default_budget) {
+    main_with(modules, default_budget, None)
+}
+
+/// [`main`], with the regressions directory `regressions` unless
+/// `--regressions` gives another; the `main` of [`main!`](crate::main!).
+/// A relative directory is relative to the current directory, the
+/// package's root under `cargo test` and cargo-nextest.
+///
+/// # Panics
+///
+/// When `regressions` is empty.
+pub fn main_with(
+    modules: &[Module],
+    default_budget: f64,
+    regressions: Option<&str>,
+) -> ExitCode {
+    assert!(
+        regressions != Some(""),
+        "main!'s regressions expects a directory, got an empty one"
+    );
+    let parsed = parse(std::env::args().skip(1), default_budget);
+    match with_regressions(parsed, regressions) {
         Ok(Parsed::Help) => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -913,6 +934,24 @@ pub fn main(modules: &[Module], default_budget: f64) -> ExitCode {
             eprintln!("error: {message}\n\n{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+/// `parsed` with the regressions directory `regressions` when a run's
+/// command line gives none. Only a run takes it: `--examples` refuses
+/// `--regressions` given on the command line, not this default.
+fn with_regressions(
+    parsed: Result<Parsed, String>,
+    regressions: Option<&str>,
+) -> Result<Parsed, String> {
+    match (parsed, regressions) {
+        (Ok(Parsed::Run(mut settings)), Some(directory)) => {
+            settings
+                .regressions
+                .get_or_insert_with(|| PathBuf::from(directory));
+            Ok(Parsed::Run(settings))
+        }
+        (parsed, _) => parsed,
     }
 }
 
@@ -1839,6 +1878,34 @@ mod tests {
 
     fn parsed(args: &[&str]) -> Result<Parsed, String> {
         parse(args.iter().map(ToString::to_string), 30.0)
+    }
+
+    #[test]
+    fn main_gives_a_default_regressions_directory() {
+        let directory = |args: &[&str]| match super::with_regressions(
+            parsed(args),
+            Some("tests/regressions"),
+        ) {
+            Ok(Parsed::Run(settings)) => settings.regressions,
+            other => panic!("{args:?} gave {other:?}"),
+        };
+        assert_eq!(directory(&[]), Some("tests/regressions".into()));
+        assert_eq!(directory(&["-r", "other"]), Some("other".into()));
+        // --examples refuses only a command line's --regressions, and
+        // gets no directory.
+        assert!(matches!(
+            super::with_regressions(parsed(&["-e", "1"]), Some("dir")),
+            Ok(Parsed::Examples { settings, .. }) if settings.regressions.is_none()
+        ));
+        assert_eq!(super::with_regressions(parsed(&[]), None), parsed(&[]));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "main!'s regressions expects a directory, got an empty one"
+    )]
+    fn main_refuses_an_empty_regressions_directory() {
+        let _ = super::main_with(&[], 1.0, Some(""));
     }
 
     #[test]

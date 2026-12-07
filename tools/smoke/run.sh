@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The consumer smoke test, run by CI: the README's example as a user's
 # harness target, check() inside #[test]s, check_with's regressions file
-# recorded and replayed, the libtest flags cargo passes to every target,
+# and main!'s regressions directory recorded and replayed, the libtest flags cargo passes to every target,
 # and the error for a filter that matches no property.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -49,6 +49,21 @@ if grep -q 'RECORDED' replay.log; then
   echo "a replayed failure was recorded again" >&2
   exit 1
 fi
+
+# main!'s regressions directory: a run without --regressions records,
+# and the next one replays.
+rm -rf target/smoke-main-regressions
+if SMOKE_FAIL=1 cargo test --test replayed > main-record.log 2>&1; then
+  echo "the failing replayed target passed" >&2
+  exit 1
+fi
+grep -q 'Recorded in target/smoke-main-regressions/sets.json' main-record.log
+if SMOKE_FAIL=1 cargo test --test replayed > main-replay.log 2>&1; then
+  echo "the replayed target passed" >&2
+  exit 1
+fi
+grep -q 'It replays a recorded failure' main-replay.log
+grep -q '(1 replayed, 0 attempts' main-replay.log
 
 # A filter naming a unit test runs with --lib, and fails the harness
 # target without it, saying how to run one target.

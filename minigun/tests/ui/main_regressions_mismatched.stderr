@@ -1,0 +1,8 @@
+error[E0308]: mismatched types
+ --> tests/ui/main_regressions_mismatched.rs:8:47
+  |
+8 | minigun::main!(time_budget = 1, regressions = 3, modules = [arithmetic]);
+  | ----------------------------------------------^-------------------------
+  | |                                             |
+  | |                                             expected `&str`, found integer
+  | expected due to this

@@ -1,4 +1,4 @@
-//! The compile errors of `#[prop]` and `#[derive(Generate)]`, each case
+//! The compile errors of `#[prop]`, `#[derive(Generate)]` and `main!`, each case
 //! in `tests/ui/` with its expected output beside it.
 //!
 //! The expected output is the compiler's, so a new Rust release may

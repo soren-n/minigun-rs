@@ -37,7 +37,11 @@
   recorded failure; the JSON report fills `replayed`, `stale`,
   `recorded` and a counterexample's `seed`. A file that cannot be
   written is reported as an error before the verdict. `--examples` refuses
-  `--regressions`. The tutorial's section on running tests explains
+  `--regressions`. `main!` takes an optional `regressions = "DIR"`
+  between the budget and the modules (`run::main_with`), so a plain
+  `cargo test`, or a runner that does not pass your flags on, such as
+  cargo-nextest, replays recorded failures; `--regressions` overrides
+  it. The tutorial's section on running tests explains
   regressions files: what an entry holds, why it replays exactly, and
   when it goes stale.
 - `check_with(spec, &CheckOptions)`, as minigun-py's `check` takes its

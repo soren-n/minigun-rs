@@ -681,11 +681,12 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   `check_to`'s error path and check order tested, its unreachable arm
   dropped; an empty regressions path refused; a failed check with a
   file names `check_with` and the file in its reproduce hint.
-- Open (milestone review): `main!` takes no regressions directory, so
-  plain `cargo test` replays nothing unless `-- -r DIR` is given, and a
-  runner that passes no flags (cargo-nextest) cannot replay; an optional
-  `regressions = "..."` arm in `main!`, overridden by `-r`, is the
-  candidate. Tools can replay through `evaluate_recorded` but not
+- Done (the maintainer's choice, 2026-12-07, after the milestone
+  review): `main!` takes an optional `regressions = "DIR"` between the
+  budget and the modules, through `run::main_with`, so plain
+  `cargo test` and runners that pass no flags replay; `-r` overrides it,
+  and `--examples` refuses only a command line's `-r`.
+- Open (milestone review): tools can replay through `evaluate_recorded` but not
   record: `Prop::drawn_at` stays crate-private, unlike minigun-py's
   exported `redraw` and `from_outcome`. Both versions: a module's file
   is not read once the module is renamed or removed, so its entries are

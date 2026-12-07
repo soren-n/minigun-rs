@@ -15,3 +15,9 @@ minigun = { path = "../../minigun" }
 [[test]]
 name = "props"
 harness = false
+
+# main! with a regressions directory: plain cargo test replays.
+[[test]]
+name = "replayed"
+path = "replayed/main.rs"
+harness = false
