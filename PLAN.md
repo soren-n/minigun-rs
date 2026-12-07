@@ -800,9 +800,15 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   programs made by hand (minigun-py's `Step(cmd, args)` and
   `Program(machine, steps)`). The stack's pop panics on an empty stack,
   as minigun-py's raises `IndexError`, so shrinking keeps two kinds of
-  failure. The laws of the first shrink and of shrinks that could have
-  been drawn wait for the `Stateful` node of the program model; the
-  equality law is not ported (no equality).
+  failure. The equality law is not ported (no equality).
+- Done in phase 7: the `Stateful` node of the generator-program model
+  (`tests/self/model.rs`), as minigun-py's: a put command per argument
+  program under an arbitrary precondition and a take drawing from the
+  model, its value the steps by name and arguments (`Value::Steps`), so
+  the universal laws cover `programs`; with it the stateful laws of the
+  first shrink and of shrinks that could have been drawn. The model
+  holds the values put, where minigun-py holds their canonical texts,
+  and the precondition counts the arguments' `Debug` text.
 
 ## Deferred
 

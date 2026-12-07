@@ -955,6 +955,38 @@ mod tests {
     }
 
     #[test]
+    fn every_step_shrinks_its_arguments_in_place() {
+        // A push's argument never decides validity, so each push above 0
+        // has a full-length shrink differing at its index alone.
+        for seed in 0..40 {
+            let program = sample(seed, 8);
+            let pushed =
+                |program: &Program<Vec<u8>, Stack>| -> Vec<Option<u8>> {
+                    program
+                        .steps()
+                        .iter()
+                        .map(|step| step.arguments::<u8>().copied())
+                        .collect()
+                };
+            let drawn = pushed(&program.head);
+            let shrunk: Vec<Vec<Option<u8>>> = program
+                .shrinks
+                .iter()
+                .map(|shrink| pushed(&shrink.head))
+                .filter(|shrunk| shrunk.len() == drawn.len())
+                .collect();
+            for (index, argument) in drawn.iter().enumerate() {
+                if argument.is_some_and(|x| x > 0) {
+                    assert!(shrunk.iter().any(|candidate| {
+                        (0..drawn.len())
+                            .all(|i| (i == index) != (candidate[i] == drawn[i]))
+                    }));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn removing_a_step_its_successors_depend_on_is_never_offered() {
         let keys: Machine<BTreeSet<u8>, ()> = machine(BTreeSet::new())
             .command(

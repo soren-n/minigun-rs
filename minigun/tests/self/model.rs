@@ -25,6 +25,9 @@ use minigun::generate::{
     strings, subset_of, tuples, uniform_float_range, vec_deques, vec_push,
     vecs, weighted_choice,
 };
+use minigun::stateful::{
+    self as stateful, Machine, Program as StateProgram, command, machine,
+};
 use minigun::{
     Cardinality, Dissection, Generate, Generator, Rng, Spec, conj, prop,
 };
@@ -53,6 +56,9 @@ pub enum Value {
     Opt(Option<Box<Value>>),
     Ok(Box<Value>),
     Err(Box<Value>),
+    /// A program of a `Stateful` machine: its steps by command name and
+    /// arguments.
+    Steps(Vec<(String, Value)>),
 }
 
 fn float(x: f64) -> Value {
@@ -168,7 +174,9 @@ impl Predicate {
         match self {
             Predicate::Even => x % 2 == 0,
             Predicate::Positive => x > 0,
-            Predicate::Small => x.abs() < 50,
+            // A set's values meet the predicates of every element program,
+            // so wide integers reach these.
+            Predicate::Small => x.unsigned_abs() < 50,
         }
     }
 }
@@ -194,11 +202,13 @@ impl Function {
         }
     }
 
+    /// `None` also for a value no mapped program reaches, such as a
+    /// wide integer whose preimage overflows.
     fn inverse(self, y: i128) -> Option<i128> {
         match self {
             Function::Double => (y % 2 == 0).then_some(y / 2),
-            Function::Negate => Some(-y),
-            Function::Succ => Some(y - 1),
+            Function::Negate => y.checked_neg(),
+            Function::Succ => y.checked_sub(1),
         }
     }
 }
@@ -263,6 +273,14 @@ pub enum Program {
     Lazy(Box<Program>),
     /// The inner generator with an unbounded cardinality.
     Unsized(Box<Program>),
+    /// Programs of the machine [`stateful_machine`] builds, with up to
+    /// `max_steps` steps: a put command per argument program and a take
+    /// command drawing from the model.
+    Stateful {
+        puts: Vec<Program>,
+        modulus: usize,
+        max_steps: usize,
+    },
 }
 
 use Program as P;
@@ -460,7 +478,126 @@ pub fn interpret(program: &Program) -> Generator<Value> {
             let inner = (**inner).clone();
             lazy(move || interpret(&inner))
         }
+        P::Stateful {
+            puts,
+            modulus,
+            max_steps,
+        } => stateful::programs(&stateful_machine(puts, *modulus), *max_steps)
+            .map(|program| steps_value(&program)),
     }
+}
+
+/// An arbitrary precondition of `put<index>` over the model and the
+/// arguments, as minigun-py's (over the arguments' `Debug` text, where
+/// minigun-py takes their canonical text).
+fn put_allowed(
+    index: usize,
+    modulus: usize,
+    model: &[Value],
+    arguments: &Value,
+) -> bool {
+    !(model.len() + format!("{arguments:?}").len() + index)
+        .is_multiple_of(modulus)
+}
+
+/// The model with the first occurrence of `taken` removed; its callers
+/// check first that the model holds it.
+fn taken(model: &[Value], taken: &Value) -> Vec<Value> {
+    let mut next = model.to_vec();
+    let index = next
+        .iter()
+        .position(|value| value == taken)
+        .expect("a take of a value the model holds");
+    next.remove(index);
+    next
+}
+
+/// The machine of a `Stateful` program. Its model is what was put and
+/// not yet taken; `put<i>` puts an argument of program `i` when an
+/// arbitrary precondition allows, `take` takes something put, its
+/// arguments drawn from the model.
+pub fn stateful_machine(
+    puts: &[Program],
+    modulus: usize,
+) -> Machine<Vec<Value>, ()> {
+    let mut machine = machine(Vec::new());
+    for (index, inner) in puts.iter().enumerate() {
+        machine = machine.command(
+            command(&format!("put{index}"), interpret(inner), |(), _| ())
+                .precondition(move |model: &Vec<Value>, arguments| {
+                    put_allowed(index, modulus, model, arguments)
+                })
+                .next_state(|model: &Vec<Value>, arguments| {
+                    let mut next = model.clone();
+                    next.push(arguments.clone());
+                    next
+                }),
+        );
+    }
+    machine.command(
+        command("take", constant(Value::Bool(false)), |(), _| ())
+            .arguments_in(|model: &Vec<Value>| {
+                (!model.is_empty()).then(|| one_of(model))
+            })
+            .precondition(|model: &Vec<Value>, arguments| {
+                model.contains(arguments)
+            })
+            .next_state(|model: &Vec<Value>, arguments| {
+                taken(model, arguments)
+            }),
+    )
+}
+
+/// The steps of a program of a `Stateful` machine, as a value.
+pub fn steps_value(program: &StateProgram<Vec<Value>, ()>) -> Value {
+    Value::Steps(
+        program
+            .steps()
+            .iter()
+            .map(|step| {
+                let arguments = step
+                    .arguments::<Value>()
+                    .expect("every command of the machine draws values");
+                (step.name().to_string(), arguments.clone())
+            })
+            .collect(),
+    )
+}
+
+/// Whether `steps` is a program of the machine of a `Stateful` program:
+/// no longer than its bound, every step meeting its precondition and
+/// every put's arguments in its argument program's domain.
+fn runs_in(
+    puts: &[Program],
+    modulus: usize,
+    max_steps: usize,
+    steps: &[(String, Value)],
+) -> bool {
+    if steps.len() > max_steps {
+        return false;
+    }
+    let mut model: Vec<Value> = Vec::new();
+    for (name, arguments) in steps {
+        if name == "take" {
+            if !model.contains(arguments) {
+                return false;
+            }
+            model = taken(&model, arguments);
+            continue;
+        }
+        // A value of another machine may name puts this one lacks.
+        let Some(index) = (0..puts.len()).find(|i| *name == format!("put{i}"))
+        else {
+            return false;
+        };
+        if !(member(&puts[index], arguments)
+            && put_allowed(index, modulus, &model, arguments))
+        {
+            return false;
+        }
+        model.push(arguments.clone());
+    }
+    true
 }
 
 /// The generators `Program::Inferred` names, through `Generate`.
@@ -733,6 +870,14 @@ pub fn member(program: &Program, value: &Value) -> bool {
         (P::Interleave(programs), V::List(values)) => {
             interleaves(programs, values)
         }
+        (
+            P::Stateful {
+                puts,
+                modulus,
+                max_steps,
+            },
+            V::Steps(steps),
+        ) => runs_in(puts, *modulus, *max_steps, steps),
         _ => false,
     }
 }
@@ -1010,6 +1155,21 @@ mod programs {
                 }),
             ),
             (1, sub().map(P::Lazy)),
+            (
+                1,
+                tuples((
+                    bounded_vecs(1, 3, nested(depth - 1)),
+                    int_range(2usize, 4),
+                    int_range(0usize, 8),
+                ))
+                .map(|(puts, modulus, max_steps)| {
+                    P::Stateful {
+                        puts,
+                        modulus,
+                        max_steps,
+                    }
+                }),
+            ),
         ])
     }
 
@@ -1023,7 +1183,7 @@ pub use programs::all as programs;
 
 /// The heads of the first `limit` nodes of a shrink tree in
 /// breadth-first order, the root first.
-fn breadth_first<T: 'static>(
+pub fn breadth_first<T: 'static>(
     dissection: Dissection<T>,
     limit: usize,
 ) -> Vec<T> {

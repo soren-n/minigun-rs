@@ -16,6 +16,10 @@ use minigun::stateful::{
 };
 use minigun::{Failure, Rng, Spec, conj, prop};
 
+use crate::model::{
+    Program as Gen, Value, breadth_first, member,
+    programs as generator_programs, stateful_machine, steps_value,
+};
 use crate::support::{panic_message, seeds};
 
 /// A stack that drops every push beyond `capacity` items, and panics on
@@ -520,6 +524,69 @@ fn mismatch_text(item: u8) -> bool {
         && error.to_string() == expected
 }
 
+/// A program of the machine of a `Stateful` generator program with the
+/// puts `puts`, drawn under `seed`.
+fn stateful_sample(
+    puts: Vec<Gen>,
+    modulus: usize,
+    max_steps: usize,
+    seed: u64,
+) -> (Gen, minigun::Dissection<Program<Vec<Value>, ()>>) {
+    let drawn = programs(&stateful_machine(&puts, modulus), max_steps)
+        .sample(&mut Rng::seed(seed))
+        .expect("programs never discard");
+    let model = Gen::Stateful {
+        puts,
+        modulus,
+        max_steps,
+    };
+    (model, drawn)
+}
+
+#[minigun::prop(
+    "the first shrink of a program is the empty program",
+    put = generator_programs(),
+    modulus = int_range(2usize, 4),
+    max_steps = int_range(1usize, 8),
+    seed = seeds()
+)]
+fn first_shrink(put: Gen, modulus: usize, max_steps: usize, seed: u64) -> bool {
+    let (_, drawn) = stateful_sample(vec![put], modulus, max_steps, seed);
+    // A program of one step has one removal, itself: it would pass
+    // whatever the order of removals.
+    minigun::assume(drawn.head.len() >= 2);
+    drawn
+        .shrinks
+        .iter()
+        .next()
+        .is_some_and(|first| first.head.is_empty())
+}
+
+#[minigun::prop(
+    "every shrink of a program could have been drawn",
+    put = generator_programs(),
+    modulus = int_range(2usize, 4),
+    max_steps = int_range(1usize, 8),
+    seed = seeds()
+)]
+fn shrinks_valid(
+    put: Gen,
+    modulus: usize,
+    max_steps: usize,
+    seed: u64,
+) -> bool {
+    let (model, drawn) =
+        stateful_sample(vec![put.clone(), put], modulus, max_steps, seed);
+    let mut leaf = drawn.clone();
+    while let Some(child) = leaf.shrinks.iter().next() {
+        leaf = child;
+    }
+    breadth_first(drawn, 40)
+        .iter()
+        .all(|node| member(&model, &steps_value(node)))
+        && leaf.head.is_empty()
+}
+
 pub fn spec() -> Spec {
     conj![
         minimal(),
@@ -532,6 +599,8 @@ pub fn spec() -> Spec {
         empty(),
         stuck(),
         retries(),
+        first_shrink(),
+        shrinks_valid(),
         dependent(),
         shown(),
         rejects(),
