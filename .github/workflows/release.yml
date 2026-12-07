@@ -71,11 +71,10 @@ jobs:
         cargo test -p minigun --test self -- --time-budget 30 | tee self.log
         grep -qx 'Tests: PASS' self.log
 
-    # minigun-macros is empty and unpublished until phase 3 gives it
-    # macros; from then on, publish it first (cargo publish --workspace
-    # orders them, since minigun will depend on it).
+    # Both crates at the workspace version: --workspace publishes
+    # minigun-macros first, since minigun pins it.
     - name: Publish to crates.io
-      run: cargo publish -p minigun --token ${{ secrets.CRATES_API_TOKEN }}
+      run: cargo publish --workspace --token ${{ secrets.CRATES_API_TOKEN }}
 
     - name: Create GitHub Release
       uses: softprops/action-gh-release@v3

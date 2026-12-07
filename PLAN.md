@@ -12,7 +12,7 @@ as work lands, and record a decision here when it changes.
 | 0     | Repository reset         |         | Done (2026-12-06) |
 | 1     | First end-to-end version | 0.0.1   | Done (2026-12-06) |
 | 2     | Generators               |         | Done (2026-12-07) |
-| 3     | Macros                   |         | Not started       |
+| 3     | Macros                   |         | In progress       |
 | 4     | Runner parity            |         | Not started       |
 | 5     | Docs, CI                 | 0.1.0   | Not started       |
 | 6     | Debugging aids           | 0.2.0   | Not started       |
@@ -374,6 +374,16 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
 - `minigun` depends on `minigun-macros` at the exact version; the first
   `minigun-macros` release, with the maintainer's go-ahead.
 - The self-tests move to the macro style.
+- Decided in phase 3: `#[prop]` returns a `Spec`, marked `#[must_use]`,
+  and keeps the function's other attributes, lint attributes moving to
+  the law's body, where the expansion also allows clippy's
+  `needless_pass_by_value` (laws take owned arguments by design). Several
+  parameters are drawn as a tuple and a counterexample prints them as
+  one; a single parameter is drawn alone; a law without parameters draws
+  `()`. Arguments printed by name, as minigun-py does, belong with the
+  report work of phase 4. The description is a string literal; more than
+  twelve parameters (the largest `tuples`) is a compile error. CI's
+  packaging check and the release run `cargo publish --workspace`.
 
 ### Phase 4: runner parity
 

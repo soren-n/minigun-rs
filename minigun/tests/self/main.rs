@@ -14,6 +14,7 @@ mod budget;
 mod collections;
 mod combinators;
 mod generate;
+mod macros;
 mod model;
 mod rng;
 mod search;
@@ -31,6 +32,7 @@ minigun::main!(
         generate,
         collections,
         combinators,
+        macros,
         model,
         search,
         specify,

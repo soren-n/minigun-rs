@@ -48,6 +48,15 @@
   universal laws over them (shrinks stay in the domain, sampling is a
   function of the seed, finite cardinalities bound the values drawn,
   greedy shrinking terminates, cardinality arithmetic, `examples`).
+- `#[prop("desc")]`, from the new `minigun-macros` crate, re-exported as
+  `minigun::prop` beside the `prop` function: a law written as a function
+  of its arguments becomes a function returning a `Spec`. Parameters draw
+  from their types' `Generate` generators or from named generators
+  (`xs = vecs(..)`); `attempts = n` declares attempts; `&str`, `&[T]`
+  and `&T` parameters draw owned values and pass borrows. Unsupported
+  functions and unknown or repeated names are compile errors.
+- `minigun` depends on `minigun-macros` at the exact same version; the
+  release workflow publishes both, `minigun-macros` first.
 
 ## 0.0.1 (2026-12-06)
 

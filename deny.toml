@@ -17,11 +17,12 @@ ignore = []
 
 [licenses]
 # Allow-only: anything not listed here is denied. Users compile minigun's
-# dependencies into their tests, so they stay permissive. Phase 3 adds
-# Unicode-3.0 here, for the unicode-ident that syn and proc-macro2 bring.
+# dependencies into their tests, so they stay permissive. Unicode-3.0 is
+# the unicode-ident that syn and proc-macro2 bring (minigun-macros).
 allow = [
     "MIT",
     "Apache-2.0",
+    "Unicode-3.0",
 ]
 confidence-threshold = 0.8
 exceptions = []

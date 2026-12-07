@@ -52,11 +52,12 @@ libtest flags, so `cargo test -p minigun <filter>` fails on it: add
   a dev-dependency and declare a `[[test]]` target with `harness = false`
   whose `main` comes from `minigun::main!`; `minigun::check(spec)` will
   run a spec inside an ordinary `#[test]`.
-- `minigun-macros/` - `#[prop]` and `#[derive(Generate)]`, re-exported by
-  `minigun` (phase 3; empty until then).
+- `minigun-macros/` - `#[prop]` (and, later in phase 3,
+  `#[derive(Generate)]`), re-exported by `minigun`. Its doc examples live
+  on the re-exports in `minigun`, where they run as doctests.
 
-Both crates share the workspace version. From phase 3, `minigun` pins
-`minigun-macros` to the exact version and both are released together.
+Both crates share the workspace version. `minigun` pins `minigun-macros`
+to the exact version and both are released together.
 Each crate directory holds copies of the license files, since cargo does
 not package the root ones.
 
@@ -135,8 +136,11 @@ serializable, so a process mode stays possible.
   not match the workspace version or has no `## X.Y.Z` section in
   `CHANGELOG.md`, tests, publishes with the `CRATES_API_TOKEN` secret and
   creates the GitHub release with that section as its notes. It publishes
-  only `minigun` until phase 3; then it must publish `minigun-macros`
-  first.
+  both crates with `cargo publish --workspace`, `minigun-macros` first.
+  The token needs the `publish-new` scope for the first `minigun-macros`
+  release. If `minigun-macros` is published and `minigun` then fails, a
+  rerun fails on the existing version: publish the rest by hand with
+  `cargo publish -p minigun`.
 - Versions are managed by hand and never bumped, tagged or published
   unprompted. `cargo set-version --workspace X.Y.Z` (from cargo-edit)
   updates both crates and the pinned dependency.

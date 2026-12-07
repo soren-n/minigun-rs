@@ -62,9 +62,11 @@ jobs:
         RUSTDOCFLAGS: -D warnings
       run: cargo doc --workspace --no-deps
 
+    # Both crates, minigun-macros first: minigun pins it, and --workspace
+    # packages it into a local registry when crates.io has no such version.
     - name: Check packaging
       if: matrix.lint
-      run: cargo publish -p minigun --dry-run
+      run: cargo publish --workspace --dry-run
 
     # The unit tests and doctests; the self-test harness is run on its own
     # below, with a budget and the verdict line checked.
