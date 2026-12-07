@@ -11,7 +11,7 @@ as work lands, and record a decision here when it changes.
 |-------|--------------------------|---------|-------------------|
 | 0     | Repository reset         |         | Done (2026-12-06) |
 | 1     | First end-to-end version | 0.0.1   | Done (2026-12-06) |
-| 2     | Generators               |         | In progress       |
+| 2     | Generators               |         | Done (2026-12-07) |
 | 3     | Macros                   |         | Not started       |
 | 4     | Runner parity            |         | Not started       |
 | 5     | Docs, CI                 | 0.1.0   | Not started       |

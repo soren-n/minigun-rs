@@ -41,6 +41,13 @@
   arrays, `Vec`, `VecDeque`, the std maps and sets, and tuples of one to
   twelve (hash maps and sets with any default-constructible hasher);
   re-exported at the crate root.
+- The generator-program model, a port of minigun-py's
+  `tests/_support.py`: programs over every generator and combinator, at
+  representative types, interpreted into
+  generators of a dynamic value with a membership denotation, and the
+  universal laws over them (shrinks stay in the domain, sampling is a
+  function of the seed, finite cardinalities bound the values drawn,
+  greedy shrinking terminates, cardinality arithmetic, `examples`).
 
 ## 0.0.1 (2026-12-06)
 
