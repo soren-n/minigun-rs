@@ -44,6 +44,7 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::budget::PropertyPlan;
+use crate::json::Json;
 use crate::search::{Argument, CounterExample, Failure};
 use crate::specify::{Example, Outcome, general};
 
@@ -745,126 +746,6 @@ fn counter_example_json(example: &CounterExample, verbose: bool) -> Json {
     Json::Object(fields)
 }
 
-/// A JSON value, its objects' keys in the order given.
-#[derive(Debug, PartialEq)]
-enum Json {
-    Null,
-    Bool(bool),
-    Int(u64),
-    Float(f64),
-    Str(String),
-    Array(Vec<Json>),
-    Object(Vec<(String, Json)>),
-}
-
-impl Json {
-    fn count(count: usize) -> Json {
-        Json::Int(u64::try_from(count).expect("a count fits in a u64"))
-    }
-
-    /// Write the value as Python's `json.dumps(value, indent=2)` does,
-    /// at nesting `depth`.
-    fn write(&self, out: &mut String, depth: usize) {
-        match self {
-            Json::Null => out.push_str("null"),
-            Json::Bool(value) => {
-                out.push_str(if *value { "true" } else { "false" });
-            }
-            Json::Int(value) => {
-                let _ = write!(out, "{value}");
-            }
-            Json::Float(value) => out.push_str(&float_text(*value)),
-            Json::Str(text) => write_string(out, text),
-            Json::Array(items) if items.is_empty() => out.push_str("[]"),
-            Json::Object(entries) if entries.is_empty() => out.push_str("{}"),
-            Json::Array(items) => {
-                out.push('[');
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    newline(out, depth + 1);
-                    item.write(out, depth + 1);
-                }
-                newline(out, depth);
-                out.push(']');
-            }
-            Json::Object(entries) => {
-                out.push('{');
-                for (index, (key, value)) in entries.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    newline(out, depth + 1);
-                    write_string(out, key);
-                    out.push_str(": ");
-                    value.write(out, depth + 1);
-                }
-                newline(out, depth);
-                out.push('}');
-            }
-        }
-    }
-}
-
-fn newline(out: &mut String, depth: usize) {
-    out.push('\n');
-    for _ in 0..depth {
-        out.push_str("  ");
-    }
-}
-
-/// A JSON string, ASCII only, as Python's `json.dumps` writes it: every
-/// character outside `' '..='~'` escaped, by its UTF-16 code units.
-fn write_string(out: &mut String, text: &str) {
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            ' '..='~' => out.push(c),
-            _ => {
-                let mut units = [0; 2];
-                for unit in c.encode_utf16(&mut units) {
-                    let _ = write!(out, "\\u{unit:04x}");
-                }
-            }
-        }
-    }
-    out.push('"');
-}
-
-/// A float as Python's `repr` writes it: the shortest text that reads
-/// back as the same value, with a signed exponent of at least two digits.
-/// Where two shortest texts are equally close, above about 1e12, Rust
-/// rounds the last digit up and Python to even; the report's durations
-/// and fractions never come near.
-fn float_text(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".to_string();
-    }
-    if value.is_infinite() {
-        return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
-    }
-    // Rust's Debug and Python's repr switch to an exponent at the same
-    // magnitudes, below 1e-4 and from 1e16.
-    let text = format!("{value:?}");
-    match text.split_once('e') {
-        Some((mantissa, exponent)) => {
-            let (sign, digits) = exponent
-                .strip_prefix('-')
-                .map_or(("+", exponent), |digits| ("-", digits));
-            format!("{mantissa}e{sign}{digits:0>2}")
-        }
-        None => text,
-    }
-}
-
 /// `value` rounded to `digits` decimals, as Python's `round`.
 fn rounded(value: f64, digits: usize) -> f64 {
     format!("{value:.digits$}")
@@ -913,12 +794,12 @@ fn civil(days: u64) -> (u64, u64, u64) {
 mod tests {
     use super::{
         Example, Json, ModuleReport, Report, civil, describe_outcome,
-        describe_path, examples_json, examples_text, float_text,
-        format_arguments, format_distribution, reproduce_flags, rounded,
-        shell_quote, timestamp, write_string,
+        describe_path, examples_json, examples_text, format_arguments,
+        format_distribution, reproduce_flags, rounded, shell_quote, timestamp,
     };
     use crate::budget::PropertyPlan;
     use crate::cardinality::Cardinality;
+    use crate::json::{float_text, write_string};
     use crate::search::{Argument, CounterExample, Coverage, Failure};
     use crate::specify::Outcome;
     use std::collections::BTreeMap;

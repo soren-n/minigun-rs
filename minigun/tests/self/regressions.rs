@@ -1,0 +1,386 @@
+//! Regressions files: what is recorded loads back, each draw once and
+//! in the order given, and a malformed file or an entry of an undefined
+//! property is refused. The file's layout is compared with minigun-py's
+//! by the golden test in the module's unit tests.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use minigun::generate::{
+    Generator, PRINTABLE, bounded_btree_sets, bounded_vecs, int_range, options,
+    strings, tuples,
+};
+use minigun::regressions::{
+    self, Regression, check_properties, load, module_file, record,
+};
+use minigun::{Spec, conj};
+
+use crate::support::panic_message;
+
+/// A fresh directory for one attempt, removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Scratch {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join("minigun-self")
+            .join(format!("regressions-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        Scratch(path)
+    }
+
+    /// The file `m.json` in the directory, holding `text`.
+    fn file(&self, text: &[u8]) -> PathBuf {
+        fs::create_dir_all(&self.0).expect("a scratch directory");
+        let path = module_file(&self.0, "m");
+        fs::write(&path, text).expect("written");
+        path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Text with quotes, backslashes, control and non-ASCII characters.
+fn texts() -> Generator<String> {
+    strings(&format!("{PRINTABLE}\"\\\n\t\u{e9}\u{1f600}"))
+}
+
+/// Texts by distinct names, in the order drawn (not sorted).
+fn named_texts() -> Generator<Vec<(String, String)>> {
+    bounded_vecs(0, 4, tuples((strings("xyz_0"), texts()))).map(
+        |pairs: Vec<(String, String)>| {
+            let mut kept: Vec<(String, String)> = Vec::new();
+            for (name, text) in pairs {
+                if !kept.iter().any(|(seen, _)| *seen == name) {
+                    kept.push((name, text));
+                }
+            }
+            kept
+        },
+    )
+}
+
+/// A property's description: "a", "b" or "c".
+fn descs() -> Generator<String> {
+    strings("abc").map(|desc: String| desc.chars().take(1).collect())
+}
+
+/// The fields of a regression, as drawn.
+type Fields = (
+    String,
+    u64,
+    usize,
+    Vec<(String, String)>,
+    Vec<(String, String)>,
+    Option<String>,
+);
+
+/// Regressions of the properties "a", "b" and "c", seeds and attempts
+/// from small ranges so that keys repeat.
+fn regressions_of() -> Generator<Regression> {
+    tuples((
+        descs(),
+        int_range(0u64, 2),
+        int_range(0usize, 2),
+        named_texts(),
+        named_texts(),
+        options(texts()),
+    ))
+    .map(
+        |(desc, seed, attempt, drawn, arguments, exception): Fields| {
+            Regression::new(desc, seed, attempt, drawn, arguments, exception)
+        },
+    )
+}
+
+#[minigun::prop(
+    "recorded regressions load back in order, each draw once",
+    entries = bounded_vecs(0, 8, regressions_of())
+)]
+fn recorded_load_back(entries: Vec<Regression>) -> bool {
+    let scratch = Scratch::new();
+    // A directory that does not exist yet is created.
+    let directory = scratch.0.join("nested");
+    let path = module_file(&directory, "module");
+    let mut expected: Vec<Regression> = Vec::new();
+    for entry in &entries {
+        let new = !expected.iter().any(|seen| seen.key() == entry.key());
+        if record(&path, entry) != Ok(new) {
+            return false;
+        }
+        if new {
+            expected.push(entry.clone());
+        }
+    }
+    // Nothing is left beside the file.
+    let names: Vec<String> = fs::read_dir(&directory)
+        .map(|dir| {
+            dir.map(|entry| {
+                let entry = entry.expect("an entry");
+                entry.file_name().to_string_lossy().into_owned()
+            })
+            .collect()
+        })
+        .unwrap_or_default();
+    let beside = if entries.is_empty() {
+        names.is_empty()
+    } else {
+        names == ["module.json"]
+    };
+    load(&path) == Ok(expected) && beside
+}
+
+#[minigun::prop("a missing regressions file holds no regressions")]
+fn missing_is_empty() -> bool {
+    let scratch = Scratch::new();
+    load(&module_file(&scratch.0, "absent")) == Ok(Vec::new())
+}
+
+/// What loading `text` as a file says, the file's path written `F`.
+fn refusal(text: &[u8]) -> Option<String> {
+    let scratch = Scratch::new();
+    let path = scratch.file(text);
+    let shown = path.display().to_string();
+    load(&path)
+        .err()
+        .map(|error| error.message().replace(&shown, "F"))
+}
+
+const HEAD: &str = r#""format": "minigun-regressions", "version": 2"#;
+
+/// An entry's fields, `name` holding `value` and the others valid, in a
+/// file of that one entry.
+fn with(name: &str, value: &str) -> String {
+    let mut fields = vec![
+        ("property", r#""p""#),
+        ("seed", "1"),
+        ("attempt", "0"),
+        ("drawn", "{}"),
+        ("arguments", "{}"),
+        ("exception", "null"),
+    ];
+    for field in &mut fields {
+        if field.0 == name {
+            field.1 = value;
+        }
+    }
+    let fields: Vec<String> = fields
+        .iter()
+        .map(|(key, value)| format!(r#""{key}": {value}"#))
+        .collect();
+    format!(r#"{{{HEAD}, "regressions": [{{{}}}]}}"#, fields.join(", "))
+}
+
+/// A file without entries, with the version `version`.
+fn versioned(version: &str) -> String {
+    format!(
+        r#"{{"format": "minigun-regressions", "version": {version}, "regressions": []}}"#
+    )
+}
+
+#[minigun::prop("a malformed regressions file is refused, saying why")]
+fn malformed_refused() -> bool {
+    // Every case on every attempt.
+    let entry = "Entry 0 of the regressions file F";
+    let keys = format!(
+        "{entry} must be an object with the keys arguments, attempt, \
+         drawn, exception, property, seed"
+    );
+    let not_file = "F is not a regressions file: its \"format\" is not \
+                    \"minigun-regressions\"";
+    let version = |shown: &str| {
+        format!(
+            "The regressions file F has version {shown}; this version of \
+             minigun reads version 2"
+        )
+    };
+    let seed = |shown: &str| {
+        format!("{entry} has a seed that is not a natural number: {shown}")
+    };
+    let attempt = |shown: &str| {
+        format!("{entry} has an attempt that is not a natural number: {shown}")
+    };
+    let good = with("exception", "null");
+    let cases: Vec<(String, String)> = vec![
+        (
+            "[1,".into(),
+            "Cannot read the regressions file F: unexpected end of the text \
+             at line 1, column 4"
+                .into(),
+        ),
+        ("[]".into(), not_file.into()),
+        (r#"{"format": "other"}"#.into(), not_file.into()),
+        (
+            format!(r#"{{{HEAD}, "regressions": [], "x": 1, "more": 2}}"#),
+            "The regressions file F has unknown keys: more, x".into(),
+        ),
+        (
+            r#"{"format": "minigun-regressions", "regressions": []}"#.into(),
+            version("None"),
+        ),
+        (
+            versioned("1.0"),
+            version("1.0")
+                + ". Version 1 entries do not record what their attempts \
+                   drew, so a replay cannot tell whether they are stale; \
+                   remove the file and record the failures again",
+        ),
+        (versioned(r#""2""#), version("'2'")),
+        (versioned("[1, 2]"), version("[1, 2]")),
+        (
+            format!("{{{HEAD}}}"),
+            r#"The regressions file F has no list of "regressions""#.into(),
+        ),
+        (format!(r#"{{{HEAD}, "regressions": [1]}}"#), keys.clone()),
+        (good.replace(r#", "exception": null"#, ""), keys.clone()),
+        (good.replace("null", r#"null, "x": 1"#), keys),
+        (
+            with("property", "1"),
+            format!(
+                "{entry} names its property with something other than a \
+                 string"
+            ),
+        ),
+        (with("seed", "-1"), seed("-1")),
+        (with("seed", "true"), seed("True")),
+        (with("seed", "1.0"), seed("1.0")),
+        (with("seed", r#""5""#), seed("'5'")),
+        (with("seed", r#"{"a": 1}"#), seed("{'a': 1}")),
+        (with("attempt", "1.5"), attempt("1.5")),
+        (with("attempt", "-1"), attempt("-1")),
+        (
+            with("attempt", "18446744073709551616"),
+            attempt("18446744073709551616"),
+        ),
+        (
+            with("drawn", r#"{"x": 1}"#),
+            format!("{entry} has drawn arguments that are not strings by name"),
+        ),
+        (
+            with("arguments", "[]"),
+            format!("{entry} has arguments that are not strings by name"),
+        ),
+        (
+            with("exception", "3"),
+            format!(
+                "{entry} has an exception that is neither a string nor null"
+            ),
+        ),
+    ];
+    let refused = cases.iter().all(|(text, message)| {
+        refusal(text.as_bytes()).as_deref() == Some(message.as_str())
+    });
+    // A file that is not UTF-8 cannot be read, and version 2.0 is 2, as
+    // in Python.
+    let binary = refusal(b"\xff\xfe").is_some_and(|message| {
+        message.starts_with("Cannot read the regressions file F: ")
+    });
+    let float_version = refusal(versioned("2.0").as_bytes()).is_none();
+    refused && binary && float_version
+}
+
+#[minigun::prop(
+    "recording into a malformed file fails and leaves it as it was",
+    entry = regressions_of()
+)]
+fn record_keeps_malformed(entry: Regression) -> bool {
+    let scratch = Scratch::new();
+    let text = br#"{"format": "minigun-regressions", "version": 1}"#;
+    let path = scratch.file(text);
+    record(&path, &entry).is_err()
+        && fs::read(&path).is_ok_and(|kept| kept == text)
+}
+
+#[minigun::prop(
+    "an entry naming a parameter twice is refused before writing",
+    entry = regressions_of()
+)]
+fn record_refuses_duplicates(entry: Regression) -> bool {
+    // The fields are public, so new()'s check can be bypassed.
+    let scratch = Scratch::new();
+    let path = module_file(&scratch.0, "m");
+    let mut entry = entry;
+    entry.drawn = vec![("x".into(), "1".into()), ("x".into(), "2".into())];
+    let message = format!(
+        "Cannot write the regressions file {}: the drawn of an entry of \
+         \"{}\" names a parameter twice",
+        path.display(),
+        entry.desc
+    );
+    record(&path, &entry).map_err(|error| error.message().to_string())
+        == Err(message)
+        && !scratch.0.join("m.json").exists()
+        && !scratch.0.join("m.json.tmp").exists()
+}
+
+#[minigun::prop(
+    "entries of properties a specification lacks are refused, by name",
+    entries = bounded_vecs(0, 6, regressions_of()),
+    defined = bounded_btree_sets(0, 3, descs())
+)]
+fn undefined_refused(
+    entries: Vec<Regression>,
+    defined: BTreeSet<String>,
+) -> bool {
+    let path = Path::new("dir/m.json");
+    let unknown: BTreeSet<&str> = entries
+        .iter()
+        .map(|entry| entry.desc.as_str())
+        .filter(|desc| !defined.contains(*desc))
+        .collect();
+    let checked =
+        check_properties(path, &entries, defined.iter().map(String::as_str));
+    if unknown.is_empty() {
+        return checked.is_ok();
+    }
+    let names: Vec<String> =
+        unknown.iter().map(|desc| format!("\"{desc}\"")).collect();
+    let message = format!(
+        "The regressions file {} records counterexamples of properties \
+         the specification does not define: {}; rename or remove their \
+         entries",
+        path.display(),
+        names.join(", ")
+    );
+    checked.map_err(|error| error.message().to_string()) == Err(message)
+}
+
+#[minigun::prop("a regression's names must be distinct")]
+fn names_distinct() -> bool {
+    let twice = || vec![("x".to_string(), "1".to_string()); 2];
+    let drawn = panic_message(|| {
+        let _ = Regression::new("p", 0, 0, twice(), Vec::new(), None);
+    });
+    let arguments = panic_message(|| {
+        let _ = Regression::new("p", 0, 0, Vec::new(), twice(), None);
+    });
+    drawn.as_deref() == Some("Regression::new requires distinct names in drawn")
+        && arguments.as_deref()
+            == Some("Regression::new requires distinct names in arguments")
+}
+
+#[minigun::prop("the format tag and version are minigun-py's")]
+fn format_and_version() -> bool {
+    regressions::FORMAT == "minigun-regressions" && regressions::VERSION == 2
+}
+
+pub fn spec() -> Spec {
+    conj![
+        recorded_load_back(),
+        missing_is_empty(),
+        malformed_refused(),
+        record_keeps_malformed(),
+        record_refuses_duplicates(),
+        undefined_refused(),
+        names_distinct(),
+        format_and_version(),
+    ]
+}

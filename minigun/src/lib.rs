@@ -23,6 +23,8 @@
 //! - The [`#[prop]`](macro@prop) attribute: a property written as a
 //!   function of its arguments.
 //! - [`budget`]: the attempt policy and the time budget.
+//! - [`regressions`]: regressions files, the recorded failing draws a
+//!   run replays first.
 //! - [`run`]: the harness behind [`main!`], and [`check`].
 //! - [`report`]: how a run writes its outcomes: the rich, quiet and JSON
 //!   reports.
@@ -78,8 +80,10 @@ pub mod cardinality;
 pub mod float;
 pub mod generate;
 pub mod integer;
+mod json;
 mod layout;
 mod parallel;
+pub mod regressions;
 pub mod report;
 pub mod rng;
 pub mod run;

@@ -667,6 +667,31 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
 - One options type for `check` (seed, verbose, regressions), as
   minigun-py's `check` takes them; until then `check` shows no shrink
   paths (the maintainer's choice, 2026-12-07).
+- Order (decided under devloop auto, 2026-12-07): the file module; the
+  replay of recorded attempts in the search, stale entries failing;
+  the runner's `-r`, recording new failures and the report fields
+  (`replayed`, `stale`, `recorded`, a counterexample's `seed`); the
+  tutorial's section; the `check` options.
+- Done in phase 6: the module `regressions` (format, strict loading
+  with minigun-py's messages, `record` deduplicating by property, seed
+  and attempt and writing through a temporary file, `check_properties`),
+  over a JSON reader added to the crate's JSON module (`json.rs`, also
+  the reports' writer). The reader is written by hand, not with
+  `serde_json`: a parsed object must keep its keys in order, or
+  recording an entry would reorder the arguments of every entry before
+  it, and `serde_json`'s `preserve_order` brings `indexmap`. It reads
+  RFC 8259 strictly (duplicate keys, lone surrogates and nesting past
+  200 refused, with the line and column), and a unit test reads back
+  what the writer writes. The file keeps minigun-py's layout, tag and
+  version, though its entries belong to one language; a golden test
+  compares the writer with minigun-py's `_save` (`tools/golden/
+  regressions.py`). Messages are minigun-py's, values in them rendered
+  as Python's `repr`, except that JSON syntax errors read differently,
+  a seed must be a natural number (Rust seeds are `u64`), a number too
+  large for an `f64` is refused (Python reads it as infinity), and
+  `version: true` is not taken for version 1. `record` loads, appends
+  and saves through one temporary name, unlocked: the runner item must
+  record from one thread, as minigun-py records from the main process.
 
 ### Phase 7: stateful testing (0.3.0)
 

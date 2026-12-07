@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- The `regressions` module, minigun-py's regressions files: JSON with
+  the format tag `minigun-regressions` and version 2, each entry a
+  property's description, the seed and attempt that drew a failure, the
+  text of what the attempt drew (to find a stale entry) and, for
+  reading, the shrunk arguments and the failure's text. `load` reads a
+  file strictly, with minigun-py's messages (JSON syntax errors are
+  worded differently); `record` adds an entry once per draw, writing
+  the file whole through a temporary file; `check_properties` refuses
+  entries of properties a specification does not define. The runner
+  does not use them yet.
+
 ## 0.1.0 (2026-12-07)
 
 The core, the runner and the docs: minigun-py's runner (rich, quiet and

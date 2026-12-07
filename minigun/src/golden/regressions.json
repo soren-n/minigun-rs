@@ -1,0 +1,31 @@
+{
+  "format": "minigun-regressions",
+  "version": 2,
+  "note": "Failing draws recorded by minigun, each replayed before its property's own attempts. Keep this file in version control; remove an entry to stop replaying it.",
+  "regressions": [
+    {
+      "property": "reversing twice is the identity",
+      "seed": 42,
+      "attempt": 7,
+      "drawn": {
+        "xs": "[1, 0]",
+        "flag": "true"
+      },
+      "arguments": {
+        "xs": "[1, 0]",
+        "flag": "true"
+      },
+      "exception": null
+    },
+    {
+      "property": "a \"quoted\" law \\ with\ttabs",
+      "seed": 18446744073709551615,
+      "attempt": 0,
+      "drawn": {
+        "_0": "\"line\nbreak \u00e9 \ud83d\ude00 \f\b\""
+      },
+      "arguments": {},
+      "exception": "panicked at src/lib.rs:3:5: boom\nsecond line"
+    }
+  ]
+}

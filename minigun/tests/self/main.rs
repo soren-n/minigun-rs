@@ -20,6 +20,7 @@ mod examples;
 mod generate;
 mod macros;
 mod model;
+mod regressions;
 mod report;
 mod rng;
 mod search;
@@ -43,6 +44,7 @@ minigun::main!(
         search,
         specify,
         budget,
+        regressions,
         report,
         algebra,
         examples
