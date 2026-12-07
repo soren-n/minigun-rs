@@ -168,6 +168,13 @@ model:
      minigun-py's `float_range(lo, hi, edges)` is two functions,
      `float_range` (edges) and `uniform_float_range`, since a bare `true`
      reads badly at a call site.
+     The counterparts of `map_list`, `list_append`, `map_dict`,
+     `dict_insert`, `map_set` and `set_add` are `map_vec`, `vec_push`,
+     `map_btree_map`/`map_hash_map`, `btree_map_insert`/
+     `hash_map_insert`, `map_btree_set`/`map_hash_set` and
+     `btree_set_insert`/`hash_set_insert`, shrinking round-robin as
+     minigun-py's `map`; `map_list`'s `ordered` flag is left out (map the
+     vector to sort it). `examples` takes a concrete `u64` seed.
    - **Invalid arguments** to a generator or combinator panic at
      construction with a message naming the argument, documented under
      `# Panics` (minigun-py raises `ValueError` or `TypeError`). The

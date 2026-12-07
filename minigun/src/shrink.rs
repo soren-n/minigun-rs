@@ -450,6 +450,53 @@ fn sequence_node<T: Clone + 'static>(
     Dissection::new(head, shrinks)
 }
 
+/// The dissection of a vector from the dissections of its elements,
+/// shrinking one element at a time, interleaved round-robin as
+/// [`product`] does; no element is removed. This is minigun-py's order
+/// for a value mapped from a list of generators (`map_list`).
+///
+/// ```
+/// use minigun::shrink;
+///
+/// let xs = shrink::braid(vec![shrink::integer(0, 4), shrink::integer(0, 2)]);
+/// let alternatives: Vec<Vec<i8>> =
+///     xs.shrinks.iter().map(|child| child.head).collect();
+/// assert_eq!(
+///     alternatives,
+///     [vec![0, 2], vec![4, 0], vec![2, 2], vec![4, 1], vec![3, 2]]
+/// );
+/// ```
+#[must_use]
+pub fn braid<T: Clone + 'static>(
+    elements: Vec<Dissection<T>>,
+) -> Dissection<Vec<T>> {
+    braid_node(&Rc::new(elements))
+}
+
+fn braid_node<T: Clone + 'static>(
+    elements: &Rc<Vec<Dissection<T>>>,
+) -> Dissection<Vec<T>> {
+    let head = elements
+        .iter()
+        .map(|element| element.head.clone())
+        .collect();
+    let dimensions = (0..elements.len())
+        .map(|index| {
+            let current = Rc::clone(elements);
+            Stream::new(move || {
+                let children = current[index].shrinks.iter();
+                let current = Rc::clone(&current);
+                children.map(move |child| {
+                    let mut replaced = (*current).clone();
+                    replaced[index] = child;
+                    braid_node(&Rc::new(replaced))
+                })
+            })
+        })
+        .collect();
+    Dissection::new(head, Stream::braid(dimensions))
+}
+
 /// Tuples of dissections, which [`tuple()`] and [`product`] combine.
 ///
 /// Implemented for tuples of one to twelve dissections.

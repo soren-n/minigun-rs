@@ -44,6 +44,7 @@ use crate::rng::Rng;
 use crate::shrink::{self, Dissection, Product};
 
 mod collections;
+mod combinators;
 mod numbers;
 mod strings;
 
@@ -51,6 +52,12 @@ pub use collections::{
     arrays, bounded_btree_maps, bounded_btree_sets, bounded_hash_maps,
     bounded_hash_sets, bounded_vec_deques, boxes, btree_maps, btree_sets,
     hash_maps, hash_sets, options, results, vec_deques,
+};
+pub use combinators::{
+    EXAMPLE_DRAWS_PER_VALUE, btree_map_insert, btree_set_insert, choice,
+    examples, hash_map_insert, hash_set_insert, interleave, lazy,
+    map_btree_map, map_btree_set, map_hash_map, map_hash_set, map_vec, one_of,
+    rngs, subset_of, vec_push, weighted_choice,
 };
 pub use numbers::{
     float_range, floats, ints, nonzero_int_range, uniform_float_range,

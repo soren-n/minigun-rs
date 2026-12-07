@@ -25,6 +25,16 @@
 - `btree_maps`, `hash_maps`, `btree_sets`, `hash_sets` and their
   `bounded_` forms, drawn and shrunk as sequences of entries or elements,
   as minigun-py's dicts and sets.
+- `one_of`, `subset_of` (subsets in slice order), `choice`,
+  `weighted_choice`, `lazy` (recursive generators), `rngs`, `interleave`
+  (minigun-py's shrinks toward fewer switches) and `examples(gen, n,
+  seed)`.
+- Fixed-shape collections, shrinking round-robin as minigun-py's `map`
+  (`shrink::braid`): `map_vec` and `vec_push` (minigun-py's `map_list`
+  and `list_append`), `map_btree_map`/`map_hash_map` and
+  `btree_map_insert`/`hash_map_insert` (`map_dict`, `dict_insert`),
+  `map_btree_set`/`map_hash_set` and `btree_set_insert`/`hash_set_insert`
+  (`map_set`, `set_add`). The fixed-key maps refuse duplicate keys.
 
 ## 0.0.1 (2026-12-06)
 
