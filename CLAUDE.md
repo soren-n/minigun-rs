@@ -130,6 +130,12 @@ change, or the fixed data does, regenerate them and look at the diff.
 - minigun tests itself with its own harness: one module per library
   module, plus `algebra` (end-to-end laws) and `examples` (the tutorial
   examples).
+- The tutorial is `minigun::tutorial`: a markdown file per section in
+  `minigun/src/tutorial/`, stitched together by `tutorial.rs` with the
+  example files of `minigun/src/tutorial/examples/`, each a complete
+  program run as a doctest and by the `examples` module. A new example
+  file joins `tutorial.rs` and the `examples` module's `specs()`: the
+  module fails on a file missing from either.
 - Laws are `#[prop]` functions listed in their module's `conj![...]`,
   each naming every generator (`x = gen`) rather than relying on a
   type's `Generate` default; properties built from data inside a law or

@@ -1,5 +1,6 @@
 //! minigun tests itself through its own harness: one module per library
-//! module, plus `algebra`, end-to-end laws.
+//! module, plus `algebra`, end-to-end laws, and `examples`, the
+//! tutorial's examples.
 //!
 //! ```text
 //! cargo test -p minigun --test self -- --time-budget 30
@@ -15,6 +16,7 @@ mod budget;
 mod collections;
 mod combinators;
 mod derive;
+mod examples;
 mod generate;
 mod macros;
 mod model;
@@ -42,6 +44,7 @@ minigun::main!(
         specify,
         budget,
         report,
-        algebra
+        algebra,
+        examples
     ]
 );

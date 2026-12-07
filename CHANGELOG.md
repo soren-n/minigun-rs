@@ -68,6 +68,11 @@
   `junit` are refused, so IntelliJ's test window gets an error.
   `--ignored` runs nothing, but still fails on a broken module.
 - `-v`/`--version` prints `Minigun X.Y.Z`, as minigun-py's, and exits.
+- The `tutorial` module: minigun-py's tutorial, ported to this crate,
+  from the introduction to running specifications programmatically.
+  Each example compiles as a doctest (the complete programs run there)
+  and its specification is evaluated by the self-tests. Filesystem fixtures and the `minigun.stateful` part of
+  Modeling are left out, as this version has neither; so are dates.
 - A long argument is laid out as minigun-py's `pprint` lays it out at
   width 72, rather than as `{:#?}`: a bracket breaks only when it does not
   fit, its items one per line after it, so a list of 20 pairs takes 20

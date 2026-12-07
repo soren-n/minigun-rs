@@ -614,6 +614,24 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   descriptions say so ("Domain infer int: i64 draws as ints"); ordered
   lists are vectors mapped to their sorted selves, so that law checks the
   mapping, not the library.
+- Done in phase 5: the tutorial (`minigun::tutorial`). Each section is a
+  markdown file in `minigun/src/tutorial/`, holding the text up to the
+  next example, and each example a complete program in
+  `minigun/src/tutorial/examples/`, included by `tutorial.rs` (as a
+  doctest, its `main` calling `check`) and by the self-test module
+  `examples` (each spec evaluated with 30 attempts a property from a
+  drawn seed, the racy replicas' shrunk counterexample checked, and
+  every file evaluated and shown). The test module `lists` has no
+  `main`, so its doctest only compiles. All of minigun-py's sections but Filesystem
+  fixtures and State machines; Bounded domains leaves out dates, and
+  the runner's text leaves out regressions files and change selection,
+  each said so where it would be. Running specifications
+  programmatically shows `check`, `specify::evaluate` with an
+  `Observer`, and `first_arguments`, for minigun-py's `run` and
+  `evaluate`. The cargo-llvm-cov command in Measuring coverage is
+  unchecked until the CI coverage job runs it. `examples` also checks
+  the tutorial's label share and that its first table generator fails
+  `cover(0.2)`, and that `tutorial.rs` includes every example file.
 - Release 0.1.0.
 
 ### Phase 6: debugging aids (0.2.0)

@@ -3,7 +3,9 @@
 //!
 //! This is the Rust counterpart of
 //! [minigun for Python](https://github.com/soren-n/minigun-py). It is under
-//! development; `PLAN.md` in the repository holds the plan.
+//! development; `PLAN.md` in the repository holds the plan. The
+//! [`tutorial`] introduces property-based testing and walks through
+//! minigun with complete examples.
 //!
 //! - [`rng`]: the random source, [`Rng`], whose draws are pinned.
 //! - [`integer`]: the [`Integer`] trait over the primitive integer types.
@@ -23,6 +25,7 @@
 //! - [`run`]: the harness behind [`main!`], and [`check`].
 //! - [`report`]: how a run writes its outcomes: the rich, quiet and JSON
 //!   reports.
+//! - [`tutorial`]: the tutorial, ported from minigun-py's.
 //!
 //! A test target that runs properties declares `harness = false` and
 //! takes its `main` from [`main!`]:
@@ -83,6 +86,7 @@ pub mod search;
 pub mod shrink;
 pub mod specify;
 pub mod stream;
+pub mod tutorial;
 
 #[cfg(test)]
 mod testing;
