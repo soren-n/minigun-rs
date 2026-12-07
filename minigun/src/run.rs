@@ -34,7 +34,9 @@
 //!   without evaluating any law, as text or, under `-o json`, a JSON
 //!   document; `--time-budget`, `--jobs` and `--verbose` are refused
 //!   with it, as they are about running tests;
-//! - `-l`, `--list-modules`: list the modules and exit.
+//! - `-l`, `--list-modules`: list the modules and exit;
+//! - `-v`, `--version`: print minigun's version, `Minigun X.Y.Z`, as
+//!   minigun-py's, and exit.
 //!
 //! `-m` and `-k` take one value each time they are given, where
 //! minigun-py's take several: `-m lists maps` selects the module `lists`
@@ -159,6 +161,7 @@ Options:
   -j, --jobs N|auto          run N properties at once, or one per CPU
                              (default 1); the budget is worker time
   -l, --list-modules         list the modules and exit
+  -v, --version              print minigun's version and exit
   -h, --help                 print this help
 
 Accepted for libtest compatibility: --skip FILTER, --exact, --list,
@@ -173,6 +176,8 @@ Accepted for libtest compatibility: --skip FILTER, --exact, --list,
 enum Parsed {
     Run(Settings),
     Help,
+    /// `--version`.
+    Version,
     /// `--list`: list the run as one test, or with `ignored` nothing.
     List {
         ignored: bool,
@@ -260,6 +265,7 @@ fn parse(
                 return Err(format!("unrecognized argument '{arg}'"));
             }
             "-h" | "--help" => return Ok(Parsed::Help),
+            "-v" | "--version" => return Ok(Parsed::Version),
             "-l" | "--list-modules" => list_modules = true,
             "--verbose" => settings.verbose = true,
             "--list" => list = true,
@@ -285,18 +291,29 @@ fn parse(
     } else {
         settings.select.extend(filters);
     }
-    Ok(if list_modules {
-        Parsed::ListModules
-    } else if list {
-        Parsed::List {
+    request(settings, listing, terse, budget_given)
+}
+
+/// What a command line asks for, given its settings, the listing flag
+/// given (if any), whether a listing is terse and whether
+/// `--time-budget` was given.
+fn request(
+    settings: Settings,
+    listing: Option<&str>,
+    terse: bool,
+    budget_given: bool,
+) -> Result<Parsed, String> {
+    Ok(match (listing, settings.examples) {
+        (Some("--list-modules"), _) => Parsed::ListModules,
+        (Some(_), _) => Parsed::List {
             ignored: settings.ignored,
             terse,
+        },
+        (None, Some(count)) => {
+            check_examples(&settings, budget_given)?;
+            Parsed::Examples { count, settings }
         }
-    } else if let Some(count) = settings.examples {
-        check_examples(&settings, budget_given)?;
-        Parsed::Examples { count, settings }
-    } else {
-        Parsed::Run(settings)
+        (None, None) => Parsed::Run(settings),
     })
 }
 
@@ -698,6 +715,10 @@ pub fn main(modules: &[Module], default_budget: f64) -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
+        Ok(Parsed::Version) => {
+            println!("{}", version());
+            ExitCode::SUCCESS
+        }
         Ok(Parsed::List { ignored, terse }) => {
             print!("{}", list(ignored, terse));
             ExitCode::SUCCESS
@@ -715,6 +736,12 @@ pub fn main(modules: &[Module], default_budget: f64) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// What `--version` prints: minigun's version, as minigun-py's
+/// `Minigun X.Y.Z`.
+fn version() -> String {
+    format!("Minigun {}", env!("CARGO_PKG_VERSION"))
 }
 
 /// The exit code of a run that held or not.
@@ -1287,6 +1314,34 @@ mod tests {
     }
 
     #[test]
+    fn verbose_and_version_are_parsed() {
+        let run = |args: &[&str]| match parsed(args) {
+            Ok(Parsed::Run(settings)) => settings,
+            other => panic!("expected a run, got {other:?}"),
+        };
+        // --verbose takes no value and has no short form: -v is
+        // --version, as minigun-py's.
+        assert!(run(&["--verbose"]).verbose);
+        assert_eq!(parsed(&["-v"]), Ok(Parsed::Version));
+        // As --help, --version ends parsing where it is given; it takes
+        // no value.
+        assert_eq!(parsed(&["--version", "--nonsense"]), Ok(Parsed::Version));
+        assert_eq!(
+            parsed(&["--version=1"]),
+            Err("unrecognized argument '--version=1'".to_string())
+        );
+        assert_eq!(
+            super::version(),
+            format!("Minigun {}", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(!run(&[]).verbose);
+        assert_eq!(
+            parsed(&["--verbose=yes"]),
+            Err("unrecognized argument '--verbose=yes'".to_string())
+        );
+    }
+
+    #[test]
     fn selection_flags_and_filters_are_parsed() {
         let run = |args: &[&str]| match parsed(args) {
             Ok(Parsed::Run(settings)) => settings,
@@ -1326,18 +1381,6 @@ mod tests {
                 time_budget: Duration::from_secs(30),
                 ..Settings::default()
             }
-        );
-        // --verbose takes no value and has no short form: minigun-py's
-        // -v is --version.
-        assert!(run(&["--verbose"]).verbose);
-        assert_eq!(
-            parsed(&["-v"]),
-            Err("unrecognized argument '-v'".to_string())
-        );
-        assert!(!run(&[]).verbose);
-        assert_eq!(
-            parsed(&["--verbose=yes"]),
-            Err("unrecognized argument '--verbose=yes'".to_string())
         );
         // --jobs takes a positive count or auto.
         assert_eq!(run(&["-j", "3"]).jobs, Some(3));

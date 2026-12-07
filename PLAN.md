@@ -497,7 +497,7 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   tutorial port uses both; `-e` is phase 4's last item, and
   `first_arguments` is public, giving each attempt's arguments as text
   by parameter name. `--verbose` (no short form: minigun-py's `-v` is
-  `--version`, which minigun-rs does not have yet) shows each failure's
+  `--version`, which minigun-rs has from phase 5) shows each failure's
   shrink path
   (`report::describe_path`, minigun-py's `describe_path`) in a panel of
   the rich report and indented in the quiet one, and writes a
@@ -535,9 +535,9 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   2026-12-07. No golden holds a value longer than 72 characters, so the
   multi-line forms (`{:#?}` here, `pprint` at width 72 there) are
   uncompared and differ.
-- Open after phase 4: `--version` (minigun-py's `-v`) is not scheduled;
-  before 0.1.0, check the name `specify::Example` beside
-  `generate::examples`, which returns values rather than text.
+- After phase 4, `specify::Example` keeps its name beside
+  `generate::examples` (which returns values rather than text): it
+  matches `--examples`' "Example 1:" lines and minigun-py's wording.
 - Decided in phase 4: `-m` and `-k` take one value per occurrence and
   repeat (minigun-py's `nargs="+"` would make `-m a sort` ambiguous next
   to cargo's positional filter). A positional filter is a `--select`
@@ -575,6 +575,18 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   the root ones), added in phase 0.
 - Dependabot, weekly and grouped, for cargo and actions, auto-merged
   once CI passes (set up early).
+- Decided for phase 5 (the maintainer, 2026-12-07): before 0.1.0 it
+  also adds `-v`/`--version` (`Minigun X.Y.Z`, as minigun-py's); a
+  layout of long values as minigun-py's `pprint` lays them out (a
+  container breaks only when it does not fit in width 72), with a
+  golden file holding long values; a cargo-nextest CI job (installed
+  with nextest's script, no new action); and a port of minigun-py's
+  `tests/algebra.py` as the self-test `algebra` module. The tutorial's
+  "Modeling" section ports its hand-built stack model now; the part
+  built on `minigun.stateful` joins in phase 7, with that API. Order:
+  `--version`, the layout, `algebra`, the tutorial, the CI jobs, then a
+  milestone review before the release.
+- Done in phase 5: `-v`/`--version`.
 - Release 0.1.0.
 
 ### Phase 6: debugging aids (0.2.0)

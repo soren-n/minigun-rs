@@ -67,6 +67,7 @@
   `--test-threads N` change nothing. `--format json` and
   `junit` are refused, so IntelliJ's test window gets an error.
   `--ignored` runs nothing, but still fails on a broken module.
+- `-v`/`--version` prints `Minigun X.Y.Z`, as minigun-py's, and exits.
 - `--verbose` shows each failure's shrink path, as minigun-py's:
   the arguments first found, then at each accepted shrink step the
   arguments it changed (`report::describe_path`), in a panel of the rich
