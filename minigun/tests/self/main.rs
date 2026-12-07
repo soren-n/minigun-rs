@@ -1,5 +1,5 @@
 //! minigun tests itself through its own harness: one module per library
-//! module.
+//! module, plus `algebra`, end-to-end laws.
 //!
 //! ```text
 //! cargo test -p minigun --test self -- --time-budget 30
@@ -10,6 +10,7 @@
 // counts with sizes in f64, all far below 2^52.
 #![allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 
+mod algebra;
 mod budget;
 mod collections;
 mod combinators;
@@ -40,6 +41,7 @@ minigun::main!(
         search,
         specify,
         budget,
-        report
+        report,
+        algebra
     ]
 );

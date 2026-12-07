@@ -604,6 +604,16 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   splits one; text that does not read as balanced brackets, or nests
   them more than 200 deep (reading recurses, and a deeper value would
   overflow a worker's stack), stays on one line.
+- Done in phase 5: the self-test module `algebra`, minigun-py's
+  `tests/algebra.py` law for law (29 terms: the monoid, abelian group and
+  ring templates, float, string, vector and map laws, three negated
+  laws). The integer ring is `i64` with wrapping arithmetic (the
+  integers modulo 2^64), since Rust's integers are bounded. The "Domain
+  infer" laws check that a type's default generator draws as the
+  generator it names, since `isinstance` has no counterpart, and their
+  descriptions say so ("Domain infer int: i64 draws as ints"); ordered
+  lists are vectors mapped to their sorted selves, so that law checks the
+  mapping, not the library.
 - Release 0.1.0.
 
 ### Phase 6: debugging aids (0.2.0)
