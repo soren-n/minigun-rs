@@ -123,11 +123,12 @@ process mode stays possible.
 
 The golden files in `minigun/src/golden/` are minigun-py's own output
 on the fixed data of the tests that read them (reports, the layout of
-long values, a regressions file), written by the scripts in
-`tools/golden/` (run from minigun-py's checkout with its venv; each
-script's docstring has the command). When minigun-py's reporters or
-regressions files change, or the fixed data does, regenerate them and
-look at the diff.
+long values, a regressions file, a stateful program and its mismatch
+texts), written by the scripts in `tools/golden/` (run from
+minigun-py's checkout with its venv; each script's docstring has the
+command). When minigun-py's reporters, regressions files or stateful
+texts change, or the fixed data does, regenerate them and look at the
+diff.
 
 ## Self-testing
 

@@ -809,6 +809,11 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   first shrink and of shrinks that could have been drawn. The model
   holds the values put, where minigun-py holds their canonical texts,
   and the precondition counts the arguments' `Debug` text.
+- Done in phase 7: a golden of minigun-py's texts
+  (`tools/golden/stateful.py`, `golden/stateful.txt`): a counter
+  machine over integers, so both languages write the same text, with
+  steps of no arguments, one and a pair, two programs and both mismatch
+  sentences, compared by a unit test of `stateful.rs`.
 
 ## Deferred
 

@@ -1,0 +1,4 @@
+[add(3), move(1, 2), total()]
+Step 3, total(), returned 4, which its postcondition rejects in the model 6
+[add(1), sub(5)]
+Step 2, sub(5), does not meet its precondition in the model 1

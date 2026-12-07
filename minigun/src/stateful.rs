@@ -1078,6 +1078,53 @@ mod tests {
     }
 
     #[test]
+    fn programs_and_mismatches_read_as_minigun_py_writes_them() {
+        // The counter of tools/golden/stateful.py, whose move forgets its
+        // second amount.
+        let add = command("add", int_range(0i64, 9), |total: &mut i64, n| {
+            *total += n;
+        })
+        .next_state(|total: &i64, n| total + n);
+        let shift = command(
+            "move",
+            tuples((int_range(0i64, 9), int_range(0i64, 9))),
+            |total: &mut i64, (a, _)| *total += a,
+        )
+        .next_state(|total: &i64, (a, b)| total + a + b);
+        let sub = command("sub", int_range(0i64, 9), |total: &mut i64, n| {
+            *total -= n;
+        })
+        .precondition(|total: &i64, n| total >= n)
+        .next_state(|total: &i64, n| total - n);
+        let total =
+            command("total", constant(()), |total: &mut i64, ()| *total)
+                .postcondition(|total: &i64, (), result| result == total);
+        let counter = machine(0)
+            .command(add.clone())
+            .command(shift.clone())
+            .command(sub.clone())
+            .command(total.clone());
+        let mismatch = |program: &Program<i64, i64>| {
+            program.run(&mut 0).unwrap_err().to_string()
+        };
+        let rejected = Program::new(
+            &counter,
+            vec![add.step(3), shift.step((1, 2)), total.step(())],
+        );
+        let unmet = Program::new(&counter, vec![add.step(1), sub.step(5)]);
+        let written = [
+            format!("{rejected:?}"),
+            mismatch(&rejected),
+            format!("{unmet:?}"),
+            mismatch(&unmet),
+        ]
+        .join("\n")
+            + "\n";
+        let golden = include_str!("golden/stateful.txt").replace("\r\n", "\n");
+        assert_eq!(written, golden);
+    }
+
+    #[test]
     #[should_panic(expected = "A command needs a name")]
     fn a_command_needs_a_name() {
         let _: Command<(), (), (), ()> = command("", constant(()), |(), ()| ());
