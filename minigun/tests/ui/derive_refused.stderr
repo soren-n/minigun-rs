@@ -1,0 +1,35 @@
+error: `Generate` cannot be derived for a union
+ --> tests/ui/derive_refused.rs:5:1
+  |
+5 | union Bits {
+  | ^^^^^
+
+error: an enum without variants has no values to generate
+  --> tests/ui/derive_refused.rs:11:6
+   |
+11 | enum Empty {}
+   |      ^^^^^
+
+error: every variant has weight 0; give one a positive weight
+  --> tests/ui/derive_refused.rs:14:6
+   |
+14 | enum Never {
+   |      ^^^^^
+
+error: `with` belongs on a field
+  --> tests/ui/derive_refused.rs:21:23
+   |
+21 |     #[generate(with = minigun::generate::bools())]
+   |                       ^^^^^^^
+
+error: expected `with = generator` (on a field) or `weight = n` (on a variant)
+  --> tests/ui/derive_refused.rs:26:27
+   |
+26 | struct Unknown(#[generate(depth = 3)] u8);
+   |                           ^^^^^
+
+error: a generated type owns its values: `Generate` is for types without lifetime parameters
+  --> tests/ui/derive_refused.rs:29:18
+   |
+29 | struct Borrowing<'a>(&'a u8);
+   |                  ^^

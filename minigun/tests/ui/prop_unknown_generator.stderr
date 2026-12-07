@@ -1,0 +1,11 @@
+error: `y` names no parameter of `misnamed`
+ --> tests/ui/prop_unknown_generator.rs:5:20
+  |
+5 | #[prop("misnamed", y = minigun::generate::int_range(0, 9))]
+  |                    ^
+
+error: `a` names no parameter of `pattern`; a parameter written as a pattern takes no named generator: name it and destructure it in the body
+  --> tests/ui/prop_unknown_generator.rs:10:19
+   |
+10 | #[prop("pattern", a = minigun::generate::int_range(0, 9))]
+   |                   ^

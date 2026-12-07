@@ -76,6 +76,12 @@ jobs:
     - name: Run doctests
       run: cargo test --workspace --doc
 
+    # The macros' compile errors, compared with the compiler's output,
+    # which may change between Rust releases: stable only.
+    - name: Run compile-error tests
+      if: matrix.lint
+      run: cargo test -p minigun --test ui
+
     # minigun tests itself through its own harness. A fresh seed per run;
     # a failure prints the seed to reproduce it with --seed.
     - name: Run self-tests

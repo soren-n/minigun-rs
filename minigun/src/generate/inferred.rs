@@ -51,6 +51,13 @@ use crate::rng::Rng;
 /// let drawn = pairs.sample(&mut Rng::seed(1)).unwrap();
 /// assert!(drawn.head.1.len() <= 100);
 /// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` has no default generator: it does not implement \
+               `Generate`",
+    label = "no default generator",
+    note = "derive `Generate` for it, implement it by hand, or name a \
+            generator for this argument or field"
+)]
 pub trait Generate: Clone + 'static {
     /// The type's default generator.
     fn generator() -> Generator<Self>;

@@ -291,8 +291,8 @@ minigun/               the library and runner
   src/
   tests/self/main.rs   self-test harness (harness = false): one module per
                        library module, plus algebra and examples
+  tests/ui/            trybuild compile-error tests of the macros
 minigun-macros/        #[prop], #[derive(Generate)] (phase 3)
-  tests/ui/            trybuild compile-error tests
 PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
 ```
 
@@ -371,7 +371,10 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   overrides, recursion tied by the derive itself; see the decision
   below).
 - trybuild tests for the compile errors: a parameter type without
-  `Generate`, an override naming no parameter.
+  `Generate`, an override naming no parameter. Done: they live in
+  `minigun/tests/ui/` (the expansions need `minigun`, which would make
+  `minigun-macros` dev-depend on it) and run on stable only in CI, since
+  their expected output is the compiler's.
 - `minigun` depends on `minigun-macros` at the exact version; the first
   `minigun-macros` release, with the maintainer's go-ahead.
 - The self-tests move to the macro style.

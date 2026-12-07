@@ -46,6 +46,13 @@ The `self` target accepts no test-name filter until phase 4 brings the
 libtest flags, so `cargo test -p minigun <filter>` fails on it: add
 `--lib` to filter the unit tests.
 
+The macros' compile errors are trybuild cases in `minigun/tests/ui/`,
+each with the compiler's expected output beside it (`cargo test
+--workspace` on stable runs them; another toolchain fails them on the
+output alone). A new stable release may change that output and fail CI
+without a code change: check the difference, then regenerate with
+`TRYBUILD=overwrite cargo test -p minigun --test ui`.
+
 ## Workspace
 
 - `minigun/` - the library and runner (from phase 1). Users will add it as
@@ -124,11 +131,16 @@ serializable, so a process mode stays possible.
 ## CI and Releasing
 
 - CI (`.github/workflows/ci.yml`) runs on every push and pull request to
-  `main`: fmt, clippy, docs and a packaging dry run on Linux stable; the
-  unit tests, doctests and the self-tests (verdict line checked) on Linux
-  stable, Linux 1.88 and Windows stable. `deny.yml` runs cargo-deny
+  `main`: fmt, clippy, docs, the compile-error tests and a packaging
+  dry run on Linux stable; the unit tests, doctests and the self-tests
+  (verdict line checked) on Linux stable, Linux 1.88 and Windows stable. `deny.yml` runs cargo-deny
   (`deny.toml`) on every change and weekly. CI does not replace the local
   gates: run them before pushing, since a push lands on `main` directly.
+- Locally, run the packaging dry run with a fresh target directory
+  (`CARGO_TARGET_DIR=$(mktemp -d) cargo publish --workspace --dry-run`):
+  at an unchanged version, cargo reuses the `minigun-macros` it built
+  from its temporary registry before, so the check can fail, or pass,
+  against stale macros.
 - Dependabot opens weekly grouped PRs for cargo and GitHub Actions;
   `dependabot-auto-merge.yml` squash-merges them once CI passes. They are
   the one exception to landing without pull requests.

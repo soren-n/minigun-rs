@@ -134,7 +134,14 @@ pub fn expand(args: Args, item: ItemFn) -> syn::Result<TokenStream> {
                     <#owned as ::minigun::Generate>::generator()
                 }
             },
-            |generator| quote_spanned!(generator.span()=> #generator),
+            // Typed where it is written, so a generator of the wrong
+            // type is reported at the generator.
+            |generator| {
+                quote_spanned! {generator.span()=> {
+                    let generator: ::minigun::Generator<#owned> = #generator;
+                    generator
+                }}
+            },
         ));
         let binding = format_ident!(
             "__minigun_argument_{}",
@@ -444,7 +451,7 @@ mod tests {
             expansion(r#""d", attempts = 7, y = g()"#, "fn f(x: u8, y: u8) {}");
         assert!(
             expanded.contains(
-                "tuples((<u8as::minigun::Generate>::generator(),g(),))"
+                "tuples((<u8as::minigun::Generate>::generator(),{letgenerator:::minigun::Generator<u8>=g();generator},))"
             )
         );
         assert!(expanded.contains(".attempts(7)"));

@@ -1,0 +1,22 @@
+error[E0277]: `Opaque` has no default generator: it does not implement `Generate`
+ --> tests/ui/prop_without_generate.rs:8:15
+  |
+8 | fn opaque(_x: Opaque) -> bool {
+  |               ^^^^^^ no default generator
+  |
+help: the trait `Generate` is not implemented for `Opaque`
+ --> tests/ui/prop_without_generate.rs:5:1
+  |
+5 | struct Opaque;
+  | ^^^^^^^^^^^^^
+  = note: derive `Generate` for it, implement it by hand, or name a generator for this argument or field
+  = help: the following other types implement trait `Generate`:
+            ()
+            (A,)
+            (A, B)
+            (A, B, C)
+            (A, B, C, D)
+            (A, B, C, D, E)
+            (A, B, C, D, E, F)
+            (A, B, C, D, E, F, G)
+          and $N others

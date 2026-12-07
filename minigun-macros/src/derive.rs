@@ -191,7 +191,14 @@ fn construct(path: TokenStream, fields: &Fields) -> syn::Result<TokenStream> {
                     <#ty as ::minigun::Generate>::generator()
                 }
             },
-            |with| quote_spanned!(with.span()=> (#with)),
+            // Typed where it is written, so a generator of the wrong
+            // type is reported at the generator.
+            |with| {
+                quote_spanned! {with.span()=> {
+                    let generator: ::minigun::Generator<#ty> = #with;
+                    generator
+                }}
+            },
         ));
         bindings.push(format_ident!(
             "__minigun_field_{}",
@@ -297,7 +304,7 @@ mod tests {
         let named =
             expansion("struct S { a: u8, #[generate(with = g())] b: bool }");
         assert!(named.contains(
-            "tuples((<u8as::minigun::Generate>::generator(),(g()),))"
+            "tuples((<u8as::minigun::Generate>::generator(),{letgenerator:::minigun::Generator<bool>=g();generator},))"
         ));
         assert!(
             named.contains("Self{a:__minigun_field_0,b:__minigun_field_1}")

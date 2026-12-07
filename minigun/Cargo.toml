@@ -21,3 +21,6 @@ workspace = true
 name = "self"
 path = "tests/self/main.rs"
 harness = false
+
+[dev-dependencies]
+trybuild = "1.0.126"

@@ -1,0 +1,11 @@
+error[E0308]: mismatched types
+ --> tests/ui/derive_mismatched_generator.rs:6:23
+  |
+6 |     #[generate(with = minigun::generate::bools())]
+  |                       -------^^^^^^^^^^^^^^^^^^^
+  |                       |
+  |                       expected `Generator<u8>`, found `Generator<bool>`
+  |                       expected due to this
+  |
+  = note: expected struct `Generator<u8>`
+             found struct `Generator<bool>`

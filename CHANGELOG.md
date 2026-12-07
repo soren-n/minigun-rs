@@ -62,6 +62,10 @@
   names a field's generator. A type that contains itself gets a finite
   generator that refers to itself; other types keep their exact
   cardinality. `Generate` for `PhantomData`.
+- A type without a default generator is reported as such, with what to
+  do about it (`diagnostic::on_unimplemented` on `Generate`), and a
+  named generator of the wrong type is reported at the generator.
+  trybuild cases pin the macros' compile errors.
 - `minigun` depends on `minigun-macros` at the exact same version; the
   release workflow publishes both, `minigun-macros` first.
 

@@ -1,0 +1,11 @@
+error: function `never_listed` is never used
+ --> tests/ui/prop_unused.rs:7:4
+  |
+7 | fn never_listed(x: u8) -> bool {
+  |    ^^^^^^^^^^^^
+  |
+note: the lint level is defined here
+ --> tests/ui/prop_unused.rs:2:9
+  |
+2 | #![deny(dead_code)]
+  |         ^^^^^^^^^
