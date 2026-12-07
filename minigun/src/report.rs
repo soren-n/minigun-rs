@@ -775,14 +775,16 @@ mod tests {
             UNIX_EPOCH + Duration::new(1_796_649_120, 5_000),
             Duration::from_secs_f64(1.234_56),
         );
-        let expected = include_str!("golden/report.json").replace(
+        // A checkout may turn the files' line endings into CRLF.
+        let golden = |text: &str| text.replace("\r\n", "\n");
+        let expected = golden(include_str!("golden/report.json")).replace(
             "\"2026-12-07T13:12:00.000005\"",
             "\"2026-12-07T13:12:00.000005+00:00\"",
         );
         assert_eq!(format!("{json}\n"), expected);
         assert_eq!(
             format!("{}\n", report.quiet()),
-            include_str!("golden/report-quiet.txt")
+            golden(include_str!("golden/report-quiet.txt"))
         );
     }
 
