@@ -87,6 +87,12 @@ code. The `prop()` function builds the same property from a generator and
 a closure, for properties built from data. Inside an ordinary `#[test]`,
 `minigun::check(spec)` runs a spec.
 
+The [tutorial](https://docs.rs/minigun/latest/minigun/tutorial/index.html)
+(the `minigun::tutorial` module) introduces property-based testing and
+walks through the runner, composing and templating specifications,
+refining generators, writing generators and shrinkers of your own,
+looking at the test data, and modeling, with complete examples.
+
 ## License
 
 Licensed under either of

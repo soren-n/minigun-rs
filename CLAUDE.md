@@ -76,7 +76,9 @@ The two versions keep the same model and separate, idiomatic APIs.
 Identical in both: shrink orders and bisection, failure kinds, the budget
 and attempt policies and their constants, the coverage test (Wilson bound,
 z = 6), the discard ratio (0.9), CLI flag names and the JSON report
-schema. When one of these changes here, check whether minigun-py needs the
+schema: its fields and their meaning, with the values written
+differently (exception text, label order, the time zone and others)
+listed in PLAN's phase 4 notes. When one of these changes here, check whether minigun-py needs the
 same change, and the other way round. minigun-py's CLAUDE.md and modules
 document the semantics in detail.
 
