@@ -2,8 +2,9 @@
 //! budget and reproducible runs.
 //!
 //! This is the Rust counterpart of
-//! [minigun for Python](https://github.com/soren-n/minigun-py). It is under
-//! development; `PLAN.md` in the repository holds the plan. The
+//! [minigun for Python](https://github.com/soren-n/minigun-py), with the
+//! same model, flags and reports; `PLAN.md` in the repository holds the
+//! plan, and the API may still change before 1.0. The
 //! [`tutorial`] introduces property-based testing and walks through
 //! minigun with complete examples.
 //!
@@ -13,8 +14,8 @@
 //! - [`cardinality`]: the sizes of generator domains, [`Cardinality`].
 //! - [`shrink`]: shrink trees, [`Dissection`], and minigun's shrink
 //!   orders.
-//! - [`generate`]: generators, [`Generator`], and the first few
-//!   constructors.
+//! - [`generate`]: generators, [`Generator`], and their constructors and
+//!   combinators.
 //! - [`search`]: the counterexample search, laws' [`Verdict`]s and
 //!   [`Failure`]s, [`assume`] and [`discard`], [`label`] and [`cover`].
 //! - [`specify`]: specifications, [`Spec`], [`prop()`], [`conj!`] and

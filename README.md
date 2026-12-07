@@ -6,10 +6,11 @@ every property is evaluated, a run-wide time budget, and runs reproducible
 from a seed.
 
 This is the Rust counterpart of
-[minigun for Python](https://github.com/soren-n/minigun-py). It is under
-development: 0.0.2 adds the generators and the `#[prop]` and
-`#[derive(Generate)]` macros to the first end-to-end version, and the API
-will change before 0.1.0. [PLAN.md](PLAN.md) holds the plan.
+[minigun for Python](https://github.com/soren-n/minigun-py), with the
+same model and runner: the same flags, reports and JSON report fields. 0.1.0
+has the core, the runner and the docs; regressions files (0.2.0) and
+stateful testing (0.3.0) come next, and the API may still change before
+1.0. [PLAN.md](PLAN.md) holds the plan.
 
 ## Getting started
 
@@ -18,7 +19,7 @@ libtest harness:
 
 ```toml
 [dev-dependencies]
-minigun = "0.0.2"
+minigun = "0.1"
 
 [[test]]
 name = "props"

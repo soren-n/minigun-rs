@@ -14,7 +14,7 @@ as work lands, and record a decision here when it changes.
 | 2     | Generators               |         | Done (2026-12-07) |
 | 3     | Macros                   | 0.0.2   | Done (2026-12-07) |
 | 4     | Runner parity            |         | Done (2026-12-07) |
-| 5     | Docs, CI                 | 0.1.0   | Not started       |
+| 5     | Docs, CI                 | 0.1.0   | Done (2026-12-07) |
 | 6     | Debugging aids           | 0.2.0   | Not started       |
 | 7     | Stateful testing         | 0.3.0   | Not started       |
 
@@ -531,8 +531,9 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   never reaches, past its attempt limit or first failure.
 - Golden files (phase 4): `tools/golden/reports.py` and
   `tools/golden/examples.py` write every report golden from minigun-py's
-  own reporters; all eight matched minigun-py beb0789 byte for byte on
-  2026-12-07. Long values are compared by `tools/golden/layout.py`
+  own reporters; all eight matched minigun-py 4fb3a4b byte for byte on
+  2026-12-07 (the milestone review regenerated them, and the layout
+  golden, before 0.1.0). Long values are compared by `tools/golden/layout.py`
   (phase 5): pprint's layout of 150 random values, which the layout of
   long values matches.
 - After phase 4, `specify::Example` keeps its name beside
@@ -636,11 +637,24 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   each said so where it would be. Running specifications
   programmatically shows `check`, `specify::evaluate` with an
   `Observer`, and `first_arguments`, for minigun-py's `run` and
-  `evaluate`. The cargo-llvm-cov command in Measuring coverage is
-  unchecked until the CI coverage job runs it. `examples` also checks
+  `evaluate`. The CI coverage job runs the cargo-llvm-cov command of
+  Measuring coverage. `examples` also checks
   the tutorial's label share and that its first table generator fails
   `cover(0.2)`, and that `tutorial.rs` includes every example file.
-- Release 0.1.0.
+- Done in phase 5, from the milestone review before 0.1.0 (a crate
+  using minigun as a user does), with the maintainer's answers
+  (2026-12-07): `--no-capture` accepted beside `--nocapture`; `check`
+  is `#[track_caller]` and prints its seed when a generator panics; a
+  filter matching no property says how to run one target; the
+  plain-data types are `#[non_exhaustive]` with constructors, and the
+  runner internals say they may change in any 0.x release (rather than
+  hidden); the consumer smoke test in CI (`tools/smoke/`); the coverage
+  floor at 90%; the release token in `CARGO_REGISTRY_TOKEN`. Left as
+  they are: `Spec` and `SpecificationError` stay exhaustive.
+- Release 0.1.0: the maintainer's (version bump, `## 0.1.0` heading in
+  CHANGELOG, tag). minigun-rs's "as minigun-py's" holds for
+  minigun-py's main, whose reporter fixes are unreleased: release it
+  alongside.
 
 ### Phase 6: debugging aids (0.2.0)
 

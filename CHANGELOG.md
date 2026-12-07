@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+The core, the runner and the docs: minigun-py's runner (rich, quiet and
+JSON reports, worker threads with `--jobs`, shrink paths with
+`--verbose`, `--examples`), `label` and `cover`, counterexamples by
+parameter name, laid out as minigun-py's, and the tutorial as the
+module `minigun::tutorial`. Regressions files come next (0.2.0), then
+stateful testing (0.3.0).
+
+Breaking changes from 0.0.2:
+
+- `Allowance`, `Outcome`, `CounterExample`, `Search`, `Failure` and the
+  other plain-data types are `#[non_exhaustive]`: an `Observer` builds
+  its allowance with `Allowance::new(n)`, and a `match` on `Failure`
+  needs a `_` arm.
+- Laws run on worker threads, not the harness's main thread, with the
+  2 MiB stack of a libtest thread unless `RUST_MIN_STACK` sets another,
+  and a module's `spec()` is called once per worker, so it must build
+  the same specification each time.
+- The runner's output is minigun-py's rich report by default: the
+  `minigun: seed ...` line is gone (the seed is in the header panel),
+  and `Reproduce with: --seed S` is in the verdict panel. The last line
+  is still `Tests: PASS` or `Tests: FAIL`; `-o quiet` prints only the
+  verdict and the failures.
+- A duplicate property description fails the run before its header.
+
 - `label(name)` and `cover(fraction, condition, name)`, as minigun-py's.
   A property's outcome counts, per label, the tested attempts that gave
   it (not discards, not shrunk candidates), in `Outcome::labels`. A
