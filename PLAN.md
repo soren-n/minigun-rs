@@ -15,7 +15,7 @@ as work lands, and record a decision here when it changes.
 | 3     | Macros                   | 0.0.2   | Done (2026-12-07) |
 | 4     | Runner parity            |         | Done (2026-12-07) |
 | 5     | Docs, CI                 | 0.1.0   | Done (2026-12-07) |
-| 6     | Debugging aids           | 0.2.0   | In progress       |
+| 6     | Debugging aids           | 0.2.0   | Done (2026-12-07) |
 | 7     | Stateful testing         | 0.3.0   | Not started       |
 
 ## Goals
@@ -752,11 +752,10 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   with Rust's differences (`Debug` text, braces compared in any order,
   entries belonging to one language); the README's run paragraph names
   `-r`.
-- Open, minigun-py: `_Regressions.record` draws the attempt again
-  before `from_outcome` filters the outcome, so for a replayed
-  counterexample it draws the other run's attempt index under this
-  run's seed, and can raise "not deterministic" when that draw is
-  discarded. Filter first, as minigun-rs does.
+- Fixed in minigun-py (db6cede, released in 7.2.2 beside 0.2.0):
+  `_Regressions.record` drew the attempt again before filtering the
+  outcome, so a replayed counterexample could raise "not deterministic"
+  when its attempt index was discarded under the run's seed.
 - Open, both versions: a recorded attempt index is drawn up to with no
   bound, so a hand-edited huge index runs for as long. A cap at load, or
   the deadline checked while redrawing, would bound it.

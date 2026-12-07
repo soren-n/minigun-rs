@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-07)
+
+Regressions files, as minigun-py's: failing draws recorded per module
+and replayed before each property's own attempts, stale entries failing
+their property, with `-r`/`--regressions DIR`, `main!`'s optional
+`regressions = "DIR"`, and `check_with` with `CheckOptions` for a file
+per specification. Stateful testing comes next (0.3.0). Nothing public
+was removed or changed; the new fields are on non-exhaustive types.
 
 - The `regressions` module, minigun-py's regressions files: JSON with
   the format tag `minigun-regressions` and version 2, each entry a
