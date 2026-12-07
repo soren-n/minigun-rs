@@ -1,0 +1,147 @@
+{
+  "version": "3.0",
+  "timestamp": "2026-12-07T13:12:00.000005",
+  "config": {
+    "time_budget": 30.0,
+    "seed": 42,
+    "modules": [
+      "m"
+    ],
+    "changes": null
+  },
+  "summary": {
+    "total_tests": 4,
+    "total_passed": 2,
+    "total_failed": 2,
+    "total_duration": 1.235,
+    "execution_duration": 1.512,
+    "overall_success": false
+  },
+  "modules": [
+    {
+      "name": "m",
+      "tests": [
+        {
+          "name": "holds",
+          "negated": false,
+          "success": true,
+          "duration": 0.012346,
+          "attempts": 100,
+          "discards": 3,
+          "counter_example": null,
+          "error": null,
+          "labels": {
+            "even": 50,
+            "odd": 47
+          },
+          "coverage": {
+            "even": 0.25
+          },
+          "replayed": 0,
+          "stale": [],
+          "recorded": null,
+          "reproduce": null,
+          "domain_size": "256",
+          "attempt_limit": 200
+        },
+        {
+          "name": "fails 'x'",
+          "negated": false,
+          "success": false,
+          "duration": 0.5,
+          "attempts": 5,
+          "discards": 0,
+          "counter_example": {
+            "arguments": {
+              "x": "3",
+              "xs": "[1, 2]"
+            },
+            "attempt": 4,
+            "seed": null,
+            "shrinks": 2,
+            "minimal": true,
+            "exception": null,
+            "path": [
+              {
+                "x": "7",
+                "xs": "[1, 2, 3]"
+              },
+              {
+                "x": "3",
+                "xs": "[1, 2, 3]"
+              },
+              {
+                "x": "3",
+                "xs": "[1, 2]"
+              }
+            ]
+          },
+          "error": null,
+          "labels": {},
+          "coverage": {},
+          "replayed": 0,
+          "stale": [],
+          "recorded": null,
+          "reproduce": "--seed 42 --modules=m --select='fails '\"'\"'x'\"'\"''",
+          "domain_size": "inf",
+          "attempt_limit": 10000
+        },
+        {
+          "name": "errs",
+          "negated": false,
+          "success": false,
+          "duration": 0.0,
+          "attempts": 10,
+          "discards": 0,
+          "counter_example": null,
+          "error": "Property \"errs\" did not reach its coverage",
+          "labels": {},
+          "coverage": {},
+          "replayed": 0,
+          "stale": [],
+          "recorded": null,
+          "reproduce": "--seed 42 --modules=m --select=errs",
+          "domain_size": "1.0e+07",
+          "attempt_limit": 50
+        },
+        {
+          "name": "negated",
+          "negated": true,
+          "success": true,
+          "duration": 1.0,
+          "attempts": 7,
+          "discards": 1,
+          "counter_example": {
+            "arguments": {
+              "y": "0"
+            },
+            "attempt": 6,
+            "seed": null,
+            "shrinks": 0,
+            "minimal": false,
+            "exception": null,
+            "path": [
+              {
+                "y": "0"
+              }
+            ]
+          },
+          "error": null,
+          "labels": {},
+          "coverage": {},
+          "replayed": 0,
+          "stale": [],
+          "recorded": null,
+          "reproduce": null,
+          "domain_size": null,
+          "attempt_limit": null
+        }
+      ],
+      "passed": 2,
+      "failed": 2,
+      "total": 4,
+      "duration": 1.512,
+      "success": false
+    }
+  ]
+}

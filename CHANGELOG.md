@@ -67,6 +67,12 @@
   `--test-threads N` change nothing. `--format json` and
   `junit` are refused, so IntelliJ's test window gets an error.
   `--ignored` runs nothing, but still fails on a broken module.
+- `--verbose` shows each failure's shrink path, as minigun-py's:
+  the arguments first found, then at each accepted shrink step the
+  arguments it changed (`report::describe_path`), in a panel of the rich
+  report and indented in the quiet one; the JSON report writes each
+  counterexample's `path`, every step's arguments. `check` shows no
+  shrink paths yet.
 - `-j`/`--jobs N|auto` evaluates N properties at once (`auto`: one per
   CPU), as minigun-py's. The time budget is worker time, the run still
   ending when it runs out. Reports keep the order of a sequential run.

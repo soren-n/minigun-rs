@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use super::{
-    ModuleReport, Report, describe_outcome, format_arguments,
+    ModuleReport, Report, describe_outcome, describe_path, format_arguments,
     format_distribution, reproduce_flags,
 };
 use crate::budget::PropertyPlan;
@@ -419,13 +419,15 @@ impl Painter {
     /// The end of a property's progress line: its verdict, attempts
     /// (out of `limit` when it stopped short of its attempt limit),
     /// discards and duration; then its label distribution and, when it
-    /// failed, a panel of why with the flags that reproduce it.
+    /// failed, a panel of why with the flags that reproduce it, and one of
+    /// its shrink path when `verbose`.
     pub(crate) fn ended(
         &self,
         outcome: &Outcome,
         limit: Option<usize>,
         module: &str,
         seed: u64,
+        verbose: bool,
     ) -> String {
         let mut detail = outcome.attempts.to_string();
         if let Some(limit) = limit {
@@ -464,6 +466,22 @@ impl Painter {
                 .collect();
             out.push('\n');
             out.push_str(&self.panel(Some("Failure"), &lines, sgr::RED, false));
+            let path = outcome
+                .counter_example
+                .as_ref()
+                .filter(|_| verbose)
+                .and_then(describe_path);
+            if let Some(path) = path {
+                let lines: Vec<Span> =
+                    split_lines(&path).map(|line| (line, sgr::PLAIN)).collect();
+                out.push('\n');
+                out.push_str(&self.panel(
+                    Some("Shrink path"),
+                    &lines,
+                    sgr::RED,
+                    false,
+                ));
+            }
         }
         out
     }
@@ -649,7 +667,7 @@ mod tests {
     /// The report minigun-py's rich reporter wrote `golden/report-rich.txt`
     /// from, for the golden data, with a counterexample found for
     /// `fails 'x'` before shrinking.
-    fn transcript(painter: Painter) -> String {
+    fn transcript(painter: Painter, verbose: bool) -> String {
         let report = golden_report();
         let module = &report.modules[0];
         let mut out =
@@ -671,6 +689,7 @@ mod tests {
                 limit,
                 &module.name,
                 report.seed,
+                verbose,
             ));
             out.push('\n');
         }
@@ -685,7 +704,14 @@ mod tests {
     fn the_rich_report_is_drawn_as_minigun_py_draws_it() {
         let expected =
             include_str!("../golden/report-rich.txt").replace("\r\n", "\n");
-        assert_eq!(transcript(PLAIN), expected);
+        assert_eq!(transcript(PLAIN, false), expected);
+    }
+
+    #[test]
+    fn a_verbose_rich_report_draws_shrink_paths_as_minigun_py_does() {
+        let expected = include_str!("../golden/report-rich-verbose.txt")
+            .replace("\r\n", "\n");
+        assert_eq!(transcript(PLAIN, true), expected);
     }
 
     /// `text` without its ANSI escape codes.
@@ -708,13 +734,16 @@ mod tests {
 
     #[test]
     fn colour_changes_nothing_but_escape_codes() {
-        let styled = transcript(Painter {
-            styled: true,
-            ..PLAIN
-        });
+        let styled = transcript(
+            Painter {
+                styled: true,
+                ..PLAIN
+            },
+            true,
+        );
         assert!(styled.contains("\x1b[1;34mMinigun"));
-        assert!(!transcript(PLAIN).contains('\x1b'));
-        assert_eq!(strip(&styled), transcript(PLAIN));
+        assert!(!transcript(PLAIN, false).contains('\x1b'));
+        assert_eq!(strip(&styled), transcript(PLAIN, true));
     }
 
     #[test]

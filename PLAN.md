@@ -418,7 +418,7 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   reports.
 - Flags, as in minigun-py: `-t`/`--time-budget`, `-s`/`--seed`,
   `-m`/`--modules`, `-k`/`--select` and the positional filter,
-  `-o`/`--output rich|quiet|json`, `-v`/`--verbose`,
+  `-o`/`--output rich|quiet|json`, `--verbose`,
   `-l`/`--list-modules`, `-e`/`--examples`, `-j`/`--jobs N|auto`; the
   libtest flags and the nextest listing.
 - Reporters: rich (ANSI and live; respects `NO_COLOR` and non-terminals),
@@ -438,8 +438,9 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   fails that property with an error rather than stopping the run
   (minigun-py's run stops on a worker's failed loader). `auto` is
   `available_parallelism`, which respects affinity and quotas, where
-  minigun-py's is `os.cpu_count()`. minigun-py refuses `--jobs` with
-  `--examples`: keep that when `--examples` lands.
+  minigun-py's is `os.cpu_count()`. minigun-py refuses `--jobs`,
+  `--time-budget`, `--verbose` and `--regressions` with `--examples`:
+  keep that when `--examples` lands.
   `--test-threads` still changes nothing: it is libtest's, and cargo
   passes it to every target.
 - Decided in phase 4: the label recorder is per thread, installed by
@@ -491,6 +492,20 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   CI and the release check it. Counterexamples are announced on stdout
   in the rich report, as minigun-py's; `check` keeps its plain report
   (`Output::Plain`, not an `--output` mode), announcing them on stderr.
+- Decided in phase 4 (the maintainer, 2026-12-07): `--verbose` and
+  `-e`/`--examples` land in phase 4, `--verbose` first, since phase 5's
+  tutorial port uses both; `-e` is phase 4's last item, and
+  `first_arguments` is public, giving each attempt's arguments as text
+  by parameter name. `--verbose` (no short form: minigun-py's `-v` is
+  `--version`, which minigun-rs does not have yet) shows each failure's
+  shrink path
+  (`report::describe_path`, minigun-py's `describe_path`) in a panel of
+  the rich report and indented in the quiet one, and writes a
+  counterexample's `path` in the JSON report (every step's arguments,
+  keyed `_0` for a property that does not name them); golden files
+  from minigun-py's reporters with `verbose=True` compare all three.
+  A step whose changed arguments print as before reads "(the arguments
+  print as before)", as minigun-py's.
 - Decided in phase 4: `-m` and `-k` take one value per occurrence and
   repeat (minigun-py's `nargs="+"` would make `-m a sort` ambiguous next
   to cargo's positional filter). A positional filter is a `--select`
@@ -535,7 +550,12 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
 - Regressions files (format tag and version, strict loading,
   deduplication, atomic writes), replayed first; stale entries fail their
   property; `-r`/`--regressions DIR`.
-- Shrink paths (`--verbose`), `redraw`, `first_arguments`.
+- `redraw`, which draws a recorded attempt again for the regressions
+  replay (shrink paths, `--verbose`, and `first_arguments`, `--examples`,
+  moved to phase 4 on 2026-12-07: phase 5's tutorial uses both).
+- One options type for `check` (seed, verbose, regressions), as
+  minigun-py's `check` takes them; until then `check` shows no shrink
+  paths (the maintainer's choice, 2026-12-07).
 
 ### Phase 7: stateful testing (0.3.0)
 

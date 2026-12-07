@@ -14,6 +14,9 @@
 //!   property draws the same values as in the full run;
 //! - `-o`, `--output MODE`: the report, `rich` (the default), `quiet`
 //!   or `json` (see [`report`](crate::report));
+//! - `--verbose`: show each failure's shrink path, the arguments
+//!   first found and what each accepted shrink step changed (in the JSON
+//!   report, a `path` of every step's arguments);
 //! - `-j`, `--jobs N|auto`: evaluate N properties at once, or one per
 //!   CPU; one by default. The time budget is worker time: the run still
 //!   ends when it runs out, and each property's share grows with the
@@ -120,6 +123,8 @@ struct Settings {
     color: Color,
     /// `--jobs`: how many properties run at once; one when `None`.
     jobs: Option<usize>,
+    /// `--verbose`: failures show their shrink paths.
+    verbose: bool,
 }
 
 /// The harness's usage, printed for `--help` and after an argument
@@ -138,6 +143,7 @@ Options:
   -k, --select PATTERN       run only the properties whose descriptions
                              contain PATTERN; repeatable
   -o, --output MODE          the report: rich (the default), quiet or json
+      --verbose              show each counterexample's shrink path
   -j, --jobs N|auto          run N properties at once, or one per CPU
                              (default 1); the budget is worker time
   -l, --list-modules         list the modules and exit
@@ -233,6 +239,7 @@ fn parse(
             }
             "-h" | "--help" => return Ok(Parsed::Help),
             "-l" | "--list-modules" => list_modules = true,
+            "--verbose" => settings.verbose = true,
             "--list" => list = true,
             "--exact" => settings.exact_mode = true,
             "--ignored" => settings.ignored = true,
@@ -395,6 +402,8 @@ struct Reporter<'a> {
     seed: u64,
     output: Output,
     painter: Painter,
+    /// Whether failures show their shrink paths.
+    verbose: bool,
     /// The run's plans, for the attempt limits of the rich report.
     plans: &'a [PropertyPlan],
     out: &'a mut Out,
@@ -460,8 +469,13 @@ impl Reporter<'_> {
         self.outcomes.push(outcome.clone());
         if self.output == Output::Rich {
             let limit = short_of_limit(self.plans, outcome);
-            let ended =
-                self.painter.ended(outcome, limit, self.module, self.seed);
+            let ended = self.painter.ended(
+                outcome,
+                limit,
+                self.module,
+                self.seed,
+                self.verbose,
+            );
             self.out.line(&ended);
             return;
         }
@@ -887,6 +901,7 @@ fn run_to(
             seed,
             time_budget: settings.time_budget,
             plans,
+            verbose: settings.verbose,
             modules,
             started,
         }
@@ -981,6 +996,7 @@ fn evaluate_modules(
             seed,
             output: settings.output,
             painter,
+            verbose: settings.verbose,
             plans,
             out,
             outcomes: Vec::new(),
@@ -1059,6 +1075,8 @@ pub fn check_with_seed(spec: impl Into<Spec>, seed: u64) {
                 styled: false,
                 width: 80,
             },
+            // A check's options gain verbose with its regressions (phase 6).
+            verbose: false,
             plans: &[],
             out: &mut out,
             outcomes: Vec::new(),
@@ -1167,6 +1185,18 @@ mod tests {
                 time_budget: Duration::from_secs(30),
                 ..Settings::default()
             }
+        );
+        // --verbose takes no value and has no short form: minigun-py's
+        // -v is --version.
+        assert!(run(&["--verbose"]).verbose);
+        assert_eq!(
+            parsed(&["-v"]),
+            Err("unrecognized argument '-v'".to_string())
+        );
+        assert!(!run(&[]).verbose);
+        assert_eq!(
+            parsed(&["--verbose=yes"]),
+            Err("unrecognized argument '--verbose=yes'".to_string())
         );
         // --jobs takes a positive count or auto.
         assert_eq!(run(&["-j", "3"]).jobs, Some(3));
@@ -1637,5 +1667,33 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn verbose_runs_show_shrink_paths() {
+        let modules: [Module; 1] = [("c", failing)];
+        let (_, plain) = rich_run(&modules, &["--seed", "1"]);
+        assert!(!plain.contains("Shrink path"), "{plain}");
+        let (_, rich) = rich_run(&modules, &["--seed", "1", "--verbose"]);
+        assert!(
+            in_order(&rich, &["Failure", "Shrink path ", "found:", "step 1:"]),
+            "{rich}"
+        );
+        let (_, quiet) =
+            rich_run(&modules, &["--seed", "1", "--verbose", "-o", "quiet"]);
+        assert!(
+            in_order(&quiet, &["FAIL [c] fails", "  Shrink path, "]),
+            "{quiet}"
+        );
+        let (_, json) =
+            rich_run(&modules, &["--seed", "1", "--verbose", "-o", "json"]);
+        // The unnamed property's path: one `_0` per step, after the one
+        // of its arguments.
+        let shrinks: usize = json
+            .split_once("\"shrinks\": ")
+            .and_then(|(_, rest)| rest.split(',').next()?.trim().parse().ok())
+            .expect("a shrink count");
+        assert!(json.contains("\"path\": ["), "{json}");
+        assert_eq!(json.matches("\"_0\"").count(), shrinks + 2, "{json}");
     }
 }

@@ -15,6 +15,10 @@
 //! - `json`: one JSON document with minigun-py's schema, printed at the
 //!   end.
 //!
+//! With `--verbose`, a failure shows its shrink path ([`describe_path`]):
+//! in a panel of the rich report, indented in the quiet one, and in the
+//! JSON report as each counterexample's `path`, every step's arguments.
+//!
 //! Counterexamples are announced as they are found, before they are
 //! shrunk: in the rich report on stdout, in the others on stderr, where
 //! broken modules are reported too, so stdout holds the report alone
@@ -36,7 +40,7 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::budget::PropertyPlan;
-use crate::search::{CounterExample, Failure};
+use crate::search::{Argument, CounterExample, Failure};
 use crate::specify::{Outcome, general};
 
 mod rich;
@@ -96,8 +100,13 @@ pub fn format_arguments(example: &CounterExample) -> String {
     if example.arguments.is_empty() {
         return example.args.clone();
     }
-    example
-        .arguments
+    argument_lines(&example.arguments)
+}
+
+/// `arguments` as `name = value` lines, a value of several lines indented
+/// below its name.
+fn argument_lines(arguments: &[Argument]) -> String {
+    arguments
         .iter()
         .map(|argument| match &argument.pretty {
             Some(pretty) => format!("{} =\n{}", argument.name, indent(pretty)),
@@ -105,6 +114,80 @@ pub fn format_arguments(example: &CounterExample) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// The shrink path of a counterexample, as minigun-py's `describe_path`:
+/// the arguments first found, then at each accepted shrink step the
+/// arguments it changed; `None` when it took no step, or has no path, as
+/// a counterexample announced before shrinking.
+///
+/// ```text
+/// Shrink path, 2 steps:
+/// found:
+///   x = 7
+///   xs = [1, 2, 3]
+/// step 1:
+///   x = 3
+/// step 2:
+///   xs = [1, 2]
+/// ```
+///
+/// A property that does not name its arguments shows them as one value
+/// at each step.
+#[must_use]
+pub fn describe_path(example: &CounterExample) -> Option<String> {
+    let named = !example.path_arguments.is_empty();
+    let steps = if named {
+        example.path_arguments.len()
+    } else {
+        example.path.len()
+    };
+    if steps < 2 {
+        return None;
+    }
+    // The arguments of a step that differ from the step before it.
+    let changed = |step: usize| -> String {
+        let text = if named {
+            let before = &example.path_arguments[step - 1];
+            let changed: Vec<Argument> = example.path_arguments[step]
+                .iter()
+                .filter(|argument| {
+                    !before.iter().any(|earlier| {
+                        earlier.name == argument.name
+                            && earlier.value == argument.value
+                    })
+                })
+                .cloned()
+                .collect();
+            argument_lines(&changed)
+        } else if example.path[step] == example.path[step - 1] {
+            String::new()
+        } else {
+            example.path[step].clone()
+        };
+        if text.is_empty() {
+            "(the arguments print as before)".to_string()
+        } else {
+            text
+        }
+    };
+    let found = if named {
+        argument_lines(&example.path_arguments[0])
+    } else {
+        example.path[0].clone()
+    };
+    let mut blocks = vec![
+        format!(
+            "Shrink path, {} step{}:",
+            steps - 1,
+            if steps == 2 { "" } else { "s" }
+        ),
+        format!("found:\n{}", indent(&found)),
+    ];
+    for step in 1..steps {
+        blocks.push(format!("step {step}:\n{}", indent(&changed(step))));
+    }
+    Some(blocks.join("\n"))
 }
 
 /// One paragraph announcing a counterexample found, before shrinking.
@@ -295,6 +378,9 @@ pub(crate) struct Report {
     pub(crate) seed: u64,
     pub(crate) time_budget: Duration,
     pub(crate) plans: Vec<PropertyPlan>,
+    /// `--verbose`: whether failures show their shrink paths, and the JSON
+    /// report every counterexample's, a negated property's included.
+    pub(crate) verbose: bool,
     /// The modules run, broken ones included, in their declared order.
     pub(crate) modules: Vec<ModuleReport>,
     pub(crate) started: Instant,
@@ -306,6 +392,14 @@ impl Report {
         self.modules.iter().all(ModuleReport::holds)
     }
 
+    /// The shrink path of an outcome's counterexample when verbose.
+    pub(crate) fn shrink_path(&self, outcome: &Outcome) -> Option<String> {
+        if !self.verbose {
+            return None;
+        }
+        describe_path(outcome.counter_example.as_ref()?)
+    }
+
     /// The attempt limit of a property that held without reaching it, as
     /// one whose time share ran out, as minigun-py's `short_of_limit`.
     pub(crate) fn short_of_limit(&self, outcome: &Outcome) -> Option<usize> {
@@ -313,7 +407,8 @@ impl Report {
     }
 
     /// The quiet report: the verdict, then each failing property, why it
-    /// failed and the flags that reproduce it, and the run's seed.
+    /// failed (with its shrink path when verbose) and the flags that
+    /// reproduce it, and the run's seed.
     pub(crate) fn quiet(&self) -> String {
         let holds = self.holds();
         let mut text =
@@ -325,10 +420,17 @@ impl Report {
             for outcome in module.outcomes.iter().filter(|o| !o.holds) {
                 let _ = write!(
                     text,
-                    "\nFAIL [{}] {}\n{}\n  Reproduce with: {}",
+                    "\nFAIL [{}] {}\n{}",
                     module.name,
                     outcome.desc,
                     indent(&describe_outcome(outcome)),
+                );
+                if let Some(path) = self.shrink_path(outcome) {
+                    let _ = write!(text, "\n{}", indent(&path));
+                }
+                let _ = write!(
+                    text,
+                    "\n  Reproduce with: {}",
                     reproduce_flags(self.seed, &module.name, &outcome.desc)
                 );
             }
@@ -444,7 +546,9 @@ impl Report {
                 outcome
                     .counter_example
                     .as_ref()
-                    .map_or(Json::Null, counter_example_json),
+                    .map_or(Json::Null, |example| {
+                        counter_example_json(example, self.verbose)
+                    }),
             ),
             (
                 "error".into(),
@@ -504,20 +608,24 @@ impl Report {
 /// A counterexample in the JSON report. Its arguments are keyed by
 /// parameter name; a property that does not name them has one argument,
 /// keyed `_0`, as `#[prop]` names a wildcard parameter.
-fn counter_example_json(example: &CounterExample) -> Json {
-    let arguments = if example.arguments.is_empty() {
-        vec![("_0".to_string(), Json::Str(example.args.clone()))]
-    } else {
-        example
-            .arguments
-            .iter()
-            .map(|argument| {
-                (argument.name.clone(), Json::Str(argument.value.clone()))
-            })
-            .collect()
+fn counter_example_json(example: &CounterExample, verbose: bool) -> Json {
+    let object = |arguments: &[Argument], args: &str| {
+        Json::Object(if arguments.is_empty() {
+            vec![("_0".to_string(), Json::Str(args.to_string()))]
+        } else {
+            arguments
+                .iter()
+                .map(|argument| {
+                    (argument.name.clone(), Json::Str(argument.value.clone()))
+                })
+                .collect()
+        })
     };
-    Json::Object(vec![
-        ("arguments".into(), Json::Object(arguments)),
+    let mut fields = vec![
+        (
+            "arguments".into(),
+            object(&example.arguments, &example.args),
+        ),
         ("attempt".into(), Json::count(example.attempt)),
         // The seed of a replayed counterexample; none is replayed yet.
         ("seed".into(), Json::Null),
@@ -530,7 +638,22 @@ fn counter_example_json(example: &CounterExample) -> Json {
                 failure => Json::Str(describe_failure_kind(failure)),
             },
         ),
-    ])
+    ];
+    if verbose {
+        // Named as `describe_path` names them: by parameter when the
+        // property names its arguments.
+        let path = if example.path_arguments.is_empty() {
+            example.path.iter().map(|args| object(&[], args)).collect()
+        } else {
+            example
+                .path_arguments
+                .iter()
+                .map(|arguments| object(arguments, ""))
+                .collect()
+        };
+        fields.push(("path".into(), Json::Array(path)));
+    }
+    Json::Object(fields)
 }
 
 /// A JSON value, its objects' keys in the order given.
@@ -700,9 +823,9 @@ fn civil(days: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Json, ModuleReport, Report, civil, describe_outcome, float_text,
-        format_arguments, format_distribution, reproduce_flags, rounded,
-        shell_quote, timestamp, write_string,
+        Json, ModuleReport, Report, civil, describe_outcome, describe_path,
+        float_text, format_arguments, format_distribution, reproduce_flags,
+        rounded, shell_quote, timestamp, write_string,
     };
     use crate::budget::PropertyPlan;
     use crate::cardinality::Cardinality;
@@ -766,10 +889,23 @@ mod tests {
             }],
             ..outcome("holds", true, 0.012_345_6)
         };
+        let step =
+            |x: &str, xs: &str| example(&[("x", x), ("xs", xs)], 0).arguments;
         let fails = Outcome {
             attempts: 5,
             counter_example: Some(CounterExample {
                 shrinks: 2,
+                args: "(3, [1, 2])".into(),
+                path: vec![
+                    "(7, [1, 2, 3])".into(),
+                    "(3, [1, 2, 3])".into(),
+                    "(3, [1, 2])".into(),
+                ],
+                path_arguments: vec![
+                    step("7", "[1, 2, 3]"),
+                    step("3", "[1, 2, 3]"),
+                    step("3", "[1, 2]"),
+                ],
                 ..example(&[("x", "3"), ("xs", "[1, 2]")], 4)
             }),
             ..outcome("fails 'x'", false, 0.5)
@@ -785,6 +921,9 @@ mod tests {
             discards: 1,
             counter_example: Some(CounterExample {
                 minimal: false,
+                args: "0".into(),
+                path: vec!["0".into()],
+                path_arguments: vec![example(&[("y", "0")], 0).arguments],
                 ..example(&[("y", "0")], 6)
             }),
             ..outcome("negated", true, 1.0)
@@ -797,6 +936,7 @@ mod tests {
                 plan("fails 'x'", Cardinality::INFINITE, 10_000),
                 plan("errs", Cardinality::new(1e7), 50),
             ],
+            verbose: false,
             modules: vec![ModuleReport {
                 name: "m".into(),
                 outcomes: vec![holds, fails, errs, negated],
@@ -826,6 +966,78 @@ mod tests {
         assert_eq!(
             format!("{}\n", report.quiet()),
             golden(include_str!("golden/report-quiet.txt"))
+        );
+    }
+
+    #[test]
+    fn verbose_reports_show_shrink_paths_as_minigun_py_does() {
+        let report = Report {
+            verbose: true,
+            ..golden_report()
+        };
+        let json = report.json(
+            UNIX_EPOCH + Duration::new(1_796_649_120, 5_000),
+            Duration::from_secs_f64(1.234_56),
+        );
+        let golden = |text: &str| text.replace("\r\n", "\n");
+        let expected = golden(include_str!("golden/report-verbose.json"))
+            .replace(
+                "\"2026-12-07T13:12:00.000005\"",
+                "\"2026-12-07T13:12:00.000005+00:00\"",
+            );
+        assert_eq!(format!("{json}\n"), expected);
+        assert_eq!(
+            format!("{}\n", report.quiet()),
+            golden(include_str!("golden/report-quiet-verbose.txt"))
+        );
+    }
+
+    #[test]
+    fn shrink_paths_show_what_each_step_changed() {
+        let named = |steps: &[&[(&str, &str)]]| CounterExample {
+            path: steps.iter().map(|_| String::new()).collect(),
+            path_arguments: steps
+                .iter()
+                .map(|step| example(step, 0).arguments)
+                .collect(),
+            ..example(&[], 0)
+        };
+        assert_eq!(describe_path(&named(&[&[("x", "1")]])), None);
+        assert_eq!(describe_path(&named(&[])), None);
+        let repeated = CounterExample {
+            path: vec!["(2, 3)".into(), "(2, 3)".into()],
+            ..example(&[], 0)
+        };
+        assert_eq!(
+            describe_path(&repeated).as_deref(),
+            Some(
+                "Shrink path, 1 step:\nfound:\n  (2, 3)\nstep 1:\n  (the \
+                 arguments print as before)"
+            )
+        );
+        assert_eq!(
+            describe_path(&named(&[&[("x", "1")], &[("x", "1")]])).as_deref(),
+            Some(
+                "Shrink path, 1 step:\nfound:\n  x = 1\nstep 1:\n  (the \
+                 arguments print as before)"
+            )
+        );
+        let unnamed = CounterExample {
+            path: vec!["(2, 3)".into(), "(0, 3)".into()],
+            ..example(&[], 0)
+        };
+        assert_eq!(
+            describe_path(&unnamed).as_deref(),
+            Some("Shrink path, 1 step:\nfound:\n  (2, 3)\nstep 1:\n  (0, 3)")
+        );
+        let mut long = named(&[&[("xs", "[0]")], &[("xs", "[]")]]);
+        long.path_arguments[0][0].pretty = Some("[\n    0,\n]".into());
+        assert_eq!(
+            describe_path(&long).as_deref(),
+            Some(
+                "Shrink path, 1 step:\nfound:\n  xs =\n    [\n        \
+                 0,\n    ]\nstep 1:\n  xs = []"
+            )
         );
     }
 
