@@ -18,6 +18,7 @@ mod generate;
 mod macros;
 mod model;
 mod rng;
+mod run;
 mod search;
 mod shrink;
 mod specify;
@@ -38,6 +39,7 @@ minigun::main!(
         model,
         search,
         specify,
-        budget
+        budget,
+        run
     ]
 );

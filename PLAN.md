@@ -13,7 +13,7 @@ as work lands, and record a decision here when it changes.
 | 1     | First end-to-end version | 0.0.1   | Done (2026-12-06) |
 | 2     | Generators               |         | Done (2026-12-07) |
 | 3     | Macros                   | 0.0.2   | Done (2026-12-07) |
-| 4     | Runner parity            |         | Not started       |
+| 4     | Runner parity            |         | In progress       |
 | 5     | Docs, CI                 | 0.1.0   | Not started       |
 | 6     | Debugging aids           | 0.2.0   | Not started       |
 | 7     | Stateful testing         | 0.3.0   | Not started       |
@@ -421,6 +421,15 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
 - Thread-parallel evaluation, reported in sequential order, the budget
   counted as worker time.
 - `panic = "abort"` refused; one named thread per property.
+- Decided in phase 4: the label recorder is per thread, installed by
+  each search and restored after it, so a search run by a law keeps its
+  labels apart; shrunk candidates' labels are not recorded. Coverage
+  requirements keep the order they were first made (`Vec<Coverage>`),
+  labels are a `BTreeMap`. Until the reporters land, the runner and
+  `check` print a `LABELS [module] desc (N tested)` block per labelled
+  property, in minigun-py's distribution format. The JSON report must
+  write `coverage` as an object in first-made order, as minigun-py's
+  dict, and `labels` as an object.
 
 ### Phase 5: docs, CI and 0.1.0
 

@@ -1,13 +1,20 @@
 //! Properties of specifications and their evaluation.
 
-use minigun::generate::{bools, bounded_vecs, int_range, tuples, vecs};
-use minigun::specify::{
-    self, Allowance, Observer, Outcome, Prop, check_unique, combine, evaluate,
-    leaves, select,
-};
-use minigun::{Spec, conj, neg, prop};
+use std::collections::BTreeMap;
 
-use crate::support::seeds;
+use minigun::generate::{
+    bools, bounded_btree_maps, bounded_vecs, float_range, int_range, one_of,
+    tuples, vecs,
+};
+use minigun::search::Coverage;
+use minigun::specify::{
+    self, Allowance, COVERAGE_Z, Observer, Outcome, Prop, check_unique,
+    combine, coverage_shortfalls, coverage_upper_bound, evaluate, leaves,
+    select,
+};
+use minigun::{Spec, assume, conj, cover, neg, prop};
+
+use crate::support::{panic_message, seeds};
 
 /// Records outcomes, with a fixed number of attempts per property.
 #[derive(Default)]
@@ -217,6 +224,229 @@ fn outcomes_depend_on_seed(seed: u64, threshold: i32) -> bool {
         && first.outcomes[0].attempts == second.outcomes[1].attempts
 }
 
+#[prop(
+    "the coverage bound lies between the observed fraction and one",
+    evaluations = int_range(1usize, 100_000),
+    drawn = int_range(0usize, 100_000)
+)]
+fn coverage_bound(evaluations: usize, drawn: usize) -> bool {
+    let hits = drawn % (evaluations + 1);
+    let bound = coverage_upper_bound(hits, evaluations);
+    let more = coverage_upper_bound((hits + 1).min(evaluations), evaluations);
+    hits as f64 / evaluations as f64 <= bound && bound <= more && more <= 1.0
+}
+
+#[prop(
+    "the coverage bound rejects impossible counts",
+    hits = int_range(0usize, 5),
+    evaluations = int_range(0usize, 5)
+)]
+fn coverage_bound_rejects(hits: usize, evaluations: usize) -> bool {
+    let refused = panic_message(|| {
+        let _ = coverage_upper_bound(hits, evaluations);
+    });
+    refused.is_none() == (evaluations >= 1 && hits <= evaluations)
+}
+
+// The Wilson bound u solves n (u - p)^2 = z^2 u (1 - u) with u >= p;
+// checked here in that form, independent of the closed form used.
+#[prop(
+    "the coverage bound is the upper root of the Wilson quadratic",
+    evaluations = int_range(1usize, 100_000),
+    drawn = int_range(0usize, 100_000)
+)]
+fn coverage_root(evaluations: usize, drawn: usize) -> bool {
+    let hits = drawn % (evaluations + 1);
+    let n = evaluations as f64;
+    let p = hits as f64 / n;
+    let u = coverage_upper_bound(hits, evaluations);
+    let residual =
+        n * (u - p).powi(2) - COVERAGE_Z * COVERAGE_Z * u * (1.0 - u);
+    u >= p && residual.abs() <= 1e-9 * (n * (u - p).powi(2)).max(1.0)
+}
+
+/// Labels of the covered names `a`, `b` and `c`.
+fn names() -> minigun::Generator<String> {
+    one_of(&["a", "b", "c"]).map(str::to_string)
+}
+
+#[prop(
+    "coverage shortfalls are the labels whose bound is below the requirement",
+    evaluations = int_range(1usize, 1000),
+    labels = bounded_btree_maps(0, 3, names(), int_range(0usize, 1000)),
+    required = bounded_btree_maps(0, 3, names(), float_range(0.01, 1.0))
+)]
+fn coverage_shortfalls_law(
+    evaluations: usize,
+    labels: BTreeMap<String, usize>,
+    required: BTreeMap<String, f64>,
+) -> bool {
+    let counts: BTreeMap<String, usize> = labels
+        .into_iter()
+        .map(|(name, count)| (name, count % (evaluations + 1)))
+        .collect();
+    let coverage: Vec<Coverage> = required
+        .into_iter()
+        .map(|(name, fraction)| Coverage { name, fraction })
+        .collect();
+    let expected: Vec<&Coverage> = coverage
+        .iter()
+        .filter(|required| {
+            let hits = counts.get(&required.name).copied().unwrap_or(0);
+            coverage_upper_bound(hits, evaluations) < required.fraction
+        })
+        .collect();
+    // A single evaluation without the label is short of requiring it on
+    // every attempt, checked on every attempt.
+    let all = [Coverage {
+        name: "all".to_string(),
+        fraction: 1.0,
+    }];
+    // A requirement at the bound itself is met, one just above it is
+    // not: the comparison is strict, as in minigun-py.
+    let hits = counts.get("a").copied().unwrap_or(0);
+    let bound = coverage_upper_bound(hits, evaluations);
+    let edge = |fraction: f64| {
+        coverage_shortfalls(
+            &counts,
+            &[Coverage {
+                name: "a".to_string(),
+                fraction,
+            }],
+            evaluations,
+        )
+        .len()
+    };
+    coverage_shortfalls(&counts, &coverage, evaluations) == expected
+        && edge(bound) == 0
+        && edge(bound.next_up()) == 1
+        && coverage_shortfalls(&counts, &coverage, 0).is_empty()
+        && coverage_shortfalls(&BTreeMap::new(), &all, 1).len() == 1
+}
+
+/// A property over 0..=99 requiring `required` of its draws below
+/// `below`, and with `never`, also half of them in a class none is in.
+fn covered(required: f64, below: u32, never: bool) -> Prop {
+    prop("covered", int_range(0u32, 99), move |x| {
+        cover(required, x < below, "low");
+        if never {
+            cover(0.5, false, "never");
+        }
+        true
+    })
+}
+
+/// An allowance of `attempts` attempts without deadlines.
+fn attempts(max_attempts: usize) -> Allowance {
+    Allowance {
+        max_attempts,
+        deadline: None,
+        shrink_deadline: None,
+    }
+}
+
+// Over 1000 attempts the bound is at most about 0.1 above the observed
+// fraction, which deviates from the true one by far less than the 0.2
+// margin; a met requirement fails in fewer than one run in a billion.
+#[prop(
+    "a coverage requirement fails a property exactly when clearly unmet",
+    seed = seeds(),
+    below = int_range(0u32, 40)
+)]
+fn coverage_judged(seed: u64, below: u32) -> bool {
+    let met = covered(
+        if below > 0 {
+            f64::from(below) / 100.0
+        } else {
+            0.01
+        },
+        below,
+        false,
+    );
+    let required = (2.0 * f64::from(below) / 100.0 + 0.2).min(1.0);
+    let unmet = covered(required, below, true);
+    let met =
+        specify::evaluate_property(seed, &met, false, &attempts(1000), None);
+    let unmet =
+        specify::evaluate_property(seed, &unmet, false, &attempts(1000), None);
+    let hits = unmet.labels.get("low").copied().unwrap_or(0);
+    let share = 100.0 * hits as f64 / unmet.evaluations() as f64;
+    let opening = format!(
+        "Property \"covered\" did not reach its coverage over {} tested \
+         attempts: \"low\" on {hits} ({share:.1}%), required ",
+        unmet.evaluations()
+    );
+    let coverage: Vec<&str> = unmet
+        .coverage
+        .iter()
+        .map(|made| made.name.as_str())
+        .collect();
+    (met.holds || below == 0)
+        && !unmet.holds
+        && unmet.counter_example.is_none()
+        && unmet.error.as_deref().is_some_and(|error| {
+            error.starts_with(&opening)
+                && error.ends_with("%; \"never\" on 0 (0.0%), required 50%")
+        })
+        && unmet.labels == met.labels
+        && coverage == ["low", "never"]
+}
+
+#[prop(
+    "coverage is not judged when the search found a counterexample",
+    seed = seeds(),
+    negated = bools()
+)]
+fn coverage_counterexample(seed: u64, negated: bool) -> bool {
+    let falsified =
+        prop("uncovered and falsified", int_range(0u32, 99), |_| {
+            cover(1.0, false, "never");
+            false
+        });
+    let outcome = specify::evaluate_property(
+        seed,
+        &falsified,
+        negated,
+        &attempts(100),
+        None,
+    );
+    outcome.holds == negated
+        && outcome.error.is_none()
+        && outcome.coverage
+            == [Coverage {
+                name: "never".to_string(),
+                fraction: 1.0,
+            }]
+}
+
+// Each of the three verdicts is checked on every attempt; every law
+// requires a label it never gives, over enough attempts to show it.
+#[prop(
+    "too many discards and an unmet negation are reported before coverage",
+    seed = seeds()
+)]
+fn coverage_precedence(seed: u64) -> bool {
+    let discarded = prop("mostly discarded", int_range(0u32, 99), |x| {
+        cover(1.0, false, "never");
+        assume(x == 0);
+        true
+    });
+    let uncovered = || {
+        prop("uncovered", int_range(0u32, 99), |_| {
+            cover(1.0, false, "never");
+            true
+        })
+    };
+    let error = |prop: &Prop, negated: bool| {
+        specify::evaluate_property(seed, prop, negated, &attempts(200), None)
+            .error
+            .unwrap_or_default()
+    };
+    error(&discarded, false).contains("was not tested")
+        && error(&uncovered(), true).contains("however one was expected")
+        && error(&uncovered(), false).contains("did not reach its coverage")
+}
+
 pub fn spec() -> Spec {
     conj![
         conjunction_holds(),
@@ -227,5 +457,12 @@ pub fn spec() -> Spec {
         duplicates_rejected(),
         mostly_discarded(),
         outcomes_depend_on_seed(),
+        coverage_bound(),
+        coverage_bound_rejects(),
+        coverage_root(),
+        coverage_shortfalls_law(),
+        coverage_judged(),
+        coverage_counterexample(),
+        coverage_precedence(),
     ]
 }

@@ -40,12 +40,20 @@
 //! whole sequence of draws is a function of the property's seed, and the
 //! reported attempt index identifies the failing draw within it.
 //!
+//! A law can label its attempts with [`label`] and require that a label
+//! covers a fraction of them with [`cover`]. The search counts, per
+//! label, the attempts on which the law was evaluated and gave it; a
+//! discarded attempt's labels are dropped, and shrunk candidates are not
+//! counted. The labels are recorded per thread, and a search run by a
+//! law records its own, apart from the search evaluating the law.
+//!
 //! Every counterexample keeps its shrink path: the arguments found and
 //! those of every accepted shrink step, so a report can show how it was
 //! reached.
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::panic::{self, AssertUnwindSafe, PanicHookInfo};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -144,6 +152,185 @@ pub fn assume(condition: bool) {
 /// Reject the law's arguments unconditionally; see [`assume`].
 pub fn discard() -> ! {
     panic::resume_unwind(Box::new(Discard))
+}
+
+/// A requirement, made by [`cover`], that a share of a property's tested
+/// attempts carry a label.
+///
+/// [`cover`] refuses a NaN fraction, so the requirements it makes
+/// compare as equal values: `Eq` holds for those, not for one built by
+/// hand with a NaN fraction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Coverage {
+    /// The label.
+    pub name: String,
+    /// The required fraction of the tested attempts, `0 < fraction <= 1`.
+    pub fraction: f64,
+}
+
+impl Eq for Coverage {}
+
+/// The labels and requirements of a search's attempts.
+#[derive(Default)]
+struct Recorder {
+    /// The labels given on the current attempt.
+    given: BTreeSet<String>,
+    /// Per label, the tested attempts that gave it.
+    counts: BTreeMap<String, usize>,
+    /// The requirements, in the order they were first made.
+    coverage: Vec<Coverage>,
+}
+
+impl Recorder {
+    /// Count the labels of the current attempt, which was tested.
+    fn count(&mut self) {
+        for name in &self.given {
+            *self.counts.entry(name.clone()).or_insert(0) += 1;
+        }
+    }
+}
+
+thread_local! {
+    /// The recorder of the attempt being evaluated on this thread; `None`
+    /// outside a search and while a counterexample is shrunk.
+    static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
+}
+
+/// Apply `f` to this thread's recorder, if a search is recording.
+fn record(f: impl FnOnce(&mut Recorder)) {
+    // A thread being torn down has no search running.
+    let _ = RECORDER.try_with(|recorder| {
+        if let Some(recorder) = recorder.borrow_mut().as_mut() {
+            f(recorder);
+        }
+    });
+}
+
+/// Installs a recorder for this thread while it lives, restoring the one
+/// it replaced when finished or dropped, so a search run by a law, or
+/// one left by a panic, gives the outer search its recorder back.
+struct Recording {
+    /// The recorder this one replaced, given back once.
+    outer: Option<Recorder>,
+    restored: bool,
+}
+
+impl Recording {
+    fn start(recorder: Option<Recorder>) -> Recording {
+        let outer = RECORDER.with(|current| current.replace(recorder));
+        Recording {
+            outer,
+            restored: false,
+        }
+    }
+
+    /// Restore the outer recorder and return this one.
+    fn finish(mut self) -> Option<Recorder> {
+        self.restore()
+    }
+
+    fn restore(&mut self) -> Option<Recorder> {
+        if std::mem::replace(&mut self.restored, true) {
+            return None;
+        }
+        let outer = self.outer.take();
+        RECORDER.with(|current| current.replace(outer))
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+/// Label the current attempt.
+///
+/// A property's outcome reports, per label, how many of its tested
+/// attempts were given it, so a run shows what the generators actually
+/// produced:
+///
+/// ```
+/// use minigun::generate::{int_range, vecs};
+/// use minigun::{label, prop};
+///
+/// let spec = prop("sorting keeps the length", vecs(int_range(0, 9)), |xs: Vec<u8>| {
+///     label(if xs.is_empty() { "empty" } else { "non-empty" });
+///     let mut ys = xs.clone();
+///     ys.sort();
+///     ys.len() == xs.len()
+/// });
+/// minigun::check(spec);
+/// ```
+///
+/// Labelling an attempt twice with the same name counts once. Outside a
+/// search, such as when a law is called directly or while a
+/// counterexample is being shrunk, the call does nothing.
+pub fn label(name: &str) {
+    record(|recorder| {
+        if !recorder.given.contains(name) {
+            recorder.given.insert(name.to_string());
+        }
+    });
+}
+
+/// Require that at least `fraction` of the attempts satisfy `condition`,
+/// labelling the current attempt `name` when it does.
+///
+/// ```
+/// use minigun::generate::int_range;
+/// use minigun::{cover, prop};
+///
+/// let spec = prop("halving rounds toward zero", int_range(-99, 99), |x: i32| {
+///     cover(0.3, x < 0, "negative");
+///     (x / 2).abs() <= x.abs()
+/// });
+/// minigun::check(spec);
+/// ```
+///
+/// The property fails when its tested attempts show, with overwhelming
+/// confidence, that the condition holds on less than `fraction` of the
+/// draws: when the upper bound of the Wilson score interval at
+/// [`COVERAGE_Z`](crate::specify::COVERAGE_Z) lies below it. A run too
+/// short to tell does not fail on it. The requirement is checked only
+/// when no counterexample was found. Outside a search the call does
+/// nothing beyond checking its arguments.
+///
+/// # Panics
+///
+/// When `fraction` is not in `0 < fraction <= 1`, or when a law requires
+/// two different fractions of the same label. Inside a law the panic is
+/// a failure of the law.
+pub fn cover(fraction: f64, condition: bool, name: &str) {
+    assert!(
+        fraction > 0.0 && fraction <= 1.0,
+        "cover requires 0 < fraction <= 1, got {fraction:?}; a percentage \
+         must be given as a fraction"
+    );
+    let mut conflict = None;
+    record(|recorder| {
+        match recorder.coverage.iter().find(|made| made.name == name) {
+            // The requirement must be the one made before, exactly.
+            #[allow(clippy::float_cmp)]
+            Some(made) if made.fraction != fraction => {
+                conflict = Some(made.fraction);
+            }
+            Some(_) => {}
+            None => recorder.coverage.push(Coverage {
+                name: name.to_string(),
+                fraction,
+            }),
+        }
+        if condition && conflict.is_none() {
+            recorder.given.insert(name.to_string());
+        }
+    });
+    if let Some(required) = conflict {
+        panic!(
+            "cover requires {required:?} of label \"{name}\" and also \
+             {fraction:?}; a label has one requirement"
+        );
+    }
 }
 
 /// A panic hook as `std::panic` holds it.
@@ -322,6 +509,12 @@ pub struct Search {
     pub discards: usize,
     /// The counterexample found, if any.
     pub counter_example: Option<CounterExample>,
+    /// Per label given with [`label`] or [`cover`], the tested attempts
+    /// that gave it.
+    pub labels: BTreeMap<String, usize>,
+    /// The requirements made with [`cover`], in the order they were first
+    /// made.
+    pub coverage: Vec<Coverage>,
 }
 
 impl Search {
@@ -345,6 +538,13 @@ impl Search {
 ///   evaluated.
 /// - `on_found`: called with the counterexample as found, before it is
 ///   shrunk.
+///
+/// # Panics
+///
+/// When a generator's own functions panic (the function given to `map`
+/// or `filter`, or `Clone` of a drawn value): such a panic is not a
+/// failure of the law, and it propagates, with any recorder of an outer
+/// search restored.
 #[allow(clippy::needless_pass_by_value)]
 pub fn find_counter_example<A, V>(
     rng: &mut Rng,
@@ -360,49 +560,58 @@ where
     V: Verdict,
 {
     let _hook = HookGuard::acquire();
+    let recording = Recording::start(Some(Recorder::default()));
+    let mut attempts = max_attempts;
     let mut discards = 0;
+    let mut failed = None;
     for attempt in 0..max_attempts {
         if attempt > discards
             && deadline.is_some_and(|deadline| Instant::now() >= deadline)
         {
-            return Search {
-                attempts: attempt,
-                discards,
-                counter_example: None,
-            };
+            attempts = attempt;
+            break;
         }
         let Some(dissection) = generator.sample(rng) else {
             discards += 1;
             continue;
         };
-        match evaluate(&law, dissection.head.clone()) {
+        record(|recorder| recorder.given.clear());
+        let evaluation = evaluate(&law, dissection.head.clone());
+        if !matches!(evaluation, Evaluation::Discarded) {
+            record(Recorder::count);
+        }
+        match evaluation {
             Evaluation::Holds => {}
             Evaluation::Discarded => discards += 1,
             Evaluation::Fails(failure) => {
-                if let Some(on_found) = on_found {
-                    on_found(&CounterExample {
-                        args: format!("{:?}", dissection.head),
-                        attempt,
-                        failure: failure.clone(),
-                        shrinks: 0,
-                        minimal: true,
-                        path: Vec::new(),
-                    });
-                }
-                let counter_example =
-                    trim(&law, dissection, attempt, failure, shrink_deadline);
-                return Search {
-                    attempts: attempt + 1,
-                    discards,
-                    counter_example: Some(counter_example),
-                };
+                attempts = attempt + 1;
+                failed = Some((dissection, attempt, failure));
+                break;
             }
         }
     }
+    let recorder = recording
+        .finish()
+        .expect("the search's recorder is installed until finished");
+    let counter_example = failed.map(|(dissection, attempt, failure)| {
+        if let Some(on_found) = on_found {
+            on_found(&CounterExample {
+                args: format!("{:?}", dissection.head),
+                attempt,
+                failure: failure.clone(),
+                shrinks: 0,
+                minimal: true,
+                path: Vec::new(),
+            });
+        }
+        trim(&law, dissection, attempt, failure, shrink_deadline)
+    });
     Search {
-        attempts: max_attempts,
+        attempts,
         discards,
-        counter_example: None,
+        counter_example,
+        labels: recorder.counts,
+        coverage: recorder.coverage,
     }
 }
 
@@ -421,6 +630,8 @@ where
     A: Clone + Debug + 'static,
     V: Verdict,
 {
+    // Shrunk candidates' labels are not recorded.
+    let _shrinking = Recording::start(None);
     let mut node = found;
     let mut failure = found_failure;
     let mut path = vec![format!("{:?}", node.head)];

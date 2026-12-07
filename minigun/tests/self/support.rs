@@ -1,8 +1,8 @@
 //! Helpers shared by the self-test modules.
 
-use minigun::generate::{Generator, int_range};
+use minigun::generate::{Generator, constant, int_range};
 use minigun::search::{Search, Verdict, find_counter_example};
-use minigun::{Dissection, Rng};
+use minigun::{Dissection, Failure, Rng};
 
 /// Seeds: every `u64`.
 pub fn seeds() -> Generator<u64> {
@@ -82,4 +82,16 @@ pub fn every_node<T: 'static>(
                 .shrinks
                 .iter()
                 .all(|child| every_node(&child, depth - 1, holds)))
+}
+
+/// The message of the panic `f` raises, or `None` when it returns. A
+/// search of one attempt catches the panic, so nothing is printed.
+pub fn panic_message(f: impl Fn()) -> Option<String> {
+    match search(0, &constant(()), 1, |()| f())
+        .counter_example?
+        .failure
+    {
+        Failure::Panic { message, .. } => Some(message),
+        _ => None,
+    }
 }

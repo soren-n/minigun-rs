@@ -13,9 +13,10 @@
 //! flags and filters come in phase 4), so `cargo test -p <crate> <filter>`
 //! fails on a harness target: add `--lib` or `--test <name>` to run one
 //! libtest target. Counterexamples are announced on stderr as they are
-//! found; failures are printed on stdout when their property ends; the
-//! last line is the verdict, `Tests: PASS` or `Tests: FAIL`, and the exit
-//! code follows it.
+//! found; failures, and the label distributions of properties that
+//! label their attempts, are printed on stdout when their property ends;
+//! the last line is the verdict, `Tests: PASS` or `Tests: FAIL`, and the
+//! exit code follows it.
 
 use std::fmt::Write as _;
 use std::panic::{self, AssertUnwindSafe};
@@ -25,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::budget::{TimeBudget, baseline_attempts, plan};
 use crate::search::{CounterExample, Failure};
 use crate::specify::{
-    self, Allowance, Observer, Outcome, Prop, Spec, SpecificationError,
+    self, Allowance, Observer, Outcome, Prop, Spec, SpecificationError, general,
 };
 
 /// A module of a run: its name and the function that builds its
@@ -193,6 +194,58 @@ fn describe_outcome(outcome: &Outcome) -> String {
     paragraphs.join("\n")
 }
 
+/// The labels of a property's tested attempts as `percent label (count)`
+/// lines, most frequent first, each covered label with its requirement,
+/// as minigun-py writes them; `None` when the law gave no labels and
+/// required no coverage.
+///
+/// ```text
+///  62.0% non-empty (62)
+///  38.0% empty (38), required 25%
+/// ```
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn format_distribution(outcome: &Outcome) -> Option<String> {
+    let mut names: Vec<&str> =
+        outcome.labels.keys().map(String::as_str).collect();
+    for required in &outcome.coverage {
+        if !outcome.labels.contains_key(&required.name) {
+            names.push(&required.name);
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let count = |name: &str| outcome.labels.get(name).copied().unwrap_or(0);
+    names.sort_by(|a, b| count(b).cmp(&count(a)).then_with(|| a.cmp(b)));
+    let evaluations = outcome.evaluations();
+    let lines: Vec<String> = names
+        .into_iter()
+        .map(|name| {
+            let hits = count(name);
+            let share = if evaluations == 0 {
+                0.0
+            } else {
+                100.0 * hits as f64 / evaluations as f64
+            };
+            let mut line = format!("{share:5.1}% {name} ({hits})");
+            if let Some(required) = outcome
+                .coverage
+                .iter()
+                .find(|required| required.name == name)
+            {
+                let _ = write!(
+                    line,
+                    ", required {}%",
+                    general(100.0 * required.fraction)
+                );
+            }
+            line
+        })
+        .collect();
+    Some(lines.join("\n"))
+}
+
 /// Allowances and plain reporting for one module of a run.
 struct Reporter<'a> {
     module: &'a str,
@@ -217,6 +270,15 @@ impl Observer for Reporter<'_> {
     }
 
     fn on_outcome(&mut self, outcome: &Outcome) {
+        if let Some(distribution) = format_distribution(outcome) {
+            println!(
+                "LABELS [{}] {} ({} tested)",
+                self.module,
+                outcome.desc,
+                outcome.evaluations()
+            );
+            println!("{}", indent(&distribution));
+        }
         if !outcome.holds {
             self.failed += 1;
             println!("FAIL [{}] {}", self.module, outcome.desc);
@@ -413,9 +475,12 @@ pub fn check_with_seed(spec: impl Into<Spec>, seed: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Parsed, Settings, describe_outcome, parse};
-    use crate::search::{CounterExample, Failure};
+    use super::{
+        Parsed, Settings, describe_outcome, format_distribution, parse,
+    };
+    use crate::search::{CounterExample, Coverage, Failure};
     use crate::specify::Outcome;
+    use std::collections::BTreeMap;
     use std::time::Duration;
 
     fn parsed(args: &[&str]) -> Result<Parsed, String> {
@@ -502,6 +567,8 @@ mod tests {
                 path: vec![],
             }),
             error: None,
+            labels: BTreeMap::new(),
+            coverage: Vec::new(),
         };
         assert_eq!(
             describe_outcome(&outcome(Failure::False, true)),
@@ -520,6 +587,44 @@ mod tests {
         assert_eq!(
             describe_outcome(&outcome(panic, true)),
             "A test case of \"p\" panicked at a.rs:1:2: boom\n3"
+        );
+    }
+
+    #[test]
+    fn distributions_are_written_as_minigun_py_writes_them() {
+        let mut outcome = Outcome {
+            desc: "p".into(),
+            negated: false,
+            holds: true,
+            duration: Duration::ZERO,
+            attempts: 103,
+            discards: 3,
+            counter_example: None,
+            error: None,
+            labels: BTreeMap::new(),
+            coverage: Vec::new(),
+        };
+        assert_eq!(format_distribution(&outcome), None);
+        outcome.labels = BTreeMap::from([
+            ("non-empty".into(), 62),
+            ("empty".into(), 38),
+            ("b".into(), 0),
+        ]);
+        outcome.coverage = vec![
+            Coverage {
+                name: "empty".into(),
+                fraction: 0.25,
+            },
+            Coverage {
+                name: "never".into(),
+                fraction: 1.0 / 3.0,
+            },
+        ];
+        // minigun-py's format_distribution of the same outcome.
+        assert_eq!(
+            format_distribution(&outcome).unwrap(),
+            " 62.0% non-empty (62)\n 38.0% empty (38), required 25%\n  \
+             0.0% b (0)\n  0.0% never (0), required 33.3333%"
         );
     }
 

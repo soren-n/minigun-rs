@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `label(name)` and `cover(fraction, condition, name)`, as minigun-py's.
+  A property's outcome counts, per label, the tested attempts that gave
+  it (not discards, not shrunk candidates), in `Outcome::labels`. A
+  requirement made with `cover` (in `Outcome::coverage`) fails a
+  property that found no counterexample when the upper bound of the
+  Wilson score interval at `specify::COVERAGE_Z` (6) lies below it. The
+  runner and `check` print each labelled property's distribution
+  (`run::format_distribution`), most frequent label first.
+
 ## 0.0.2 (2026-12-07)
 
 The generators, and the first release of `minigun-macros`: `#[prop]`

@@ -10,6 +10,11 @@
 //! seed and the property's description, so a property's outcome depends
 //! only on the seed and itself, never on what ran before it.
 //!
+//! A property whose law requires coverage with [`cover`](crate::cover)
+//! and found no counterexample fails when its tested attempts show the
+//! requirement unmet: when it lies above the upper bound of the Wilson
+//! score interval at [`COVERAGE_Z`] of the label's share.
+//!
 //! ```
 //! use minigun::generate::{int_range, tuples, vecs};
 //! use minigun::specify::{Spec, prop};
@@ -42,7 +47,7 @@ use std::time::{Duration, Instant};
 use crate::cardinality::Cardinality;
 use crate::generate::Generator;
 use crate::rng::Rng;
-use crate::search::{self, CounterExample, Search, Verdict};
+use crate::search::{self, CounterExample, Coverage, Search, Verdict};
 
 /// A specification: a tree of properties under negation and conjunction.
 #[derive(Clone, Debug)]
@@ -372,9 +377,15 @@ pub struct Outcome {
     /// The counterexample found, if any.
     pub counter_example: Option<CounterExample>,
     /// Why the property did not hold when the reason is not a
-    /// counterexample: none found where one was expected, or too many
-    /// discards.
+    /// counterexample: none found where one was expected, too many
+    /// discards, or unmet coverage.
     pub error: Option<String>,
+    /// Per label given with [`label`](crate::label) or
+    /// [`cover`](crate::cover), the tested attempts that gave it.
+    pub labels: BTreeMap<String, usize>,
+    /// The requirements made with [`cover`](crate::cover), in the order
+    /// they were first made.
+    pub coverage: Vec<Coverage>,
 }
 
 impl Outcome {
@@ -390,6 +401,120 @@ impl Outcome {
 #[must_use]
 pub fn property_rng(seed: u64, desc: &str) -> Rng {
     Rng::for_property(seed, desc)
+}
+
+/// The z score of the coverage test: a requirement fails when the upper
+/// bound of the Wilson score interval at this z lies below it. About six
+/// standard deviations, so a property whose true fraction meets its
+/// requirement fails on it in fewer than one run in a billion. The same
+/// in minigun-py.
+pub const COVERAGE_Z: f64 = 6.0;
+
+/// The upper bound of the Wilson score interval, at [`COVERAGE_Z`], of
+/// the fraction of draws in a class seen `hits` times in `evaluations`
+/// draws.
+///
+/// # Panics
+///
+/// When `evaluations` is zero or `hits` exceeds it.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn coverage_upper_bound(hits: usize, evaluations: usize) -> f64 {
+    assert!(
+        evaluations >= 1 && hits <= evaluations,
+        "coverage_upper_bound requires 0 <= hits <= evaluations and \
+         evaluations >= 1, got {hits} of {evaluations}"
+    );
+    let n = evaluations as f64;
+    let p = hits as f64 / n;
+    let z2 = COVERAGE_Z * COVERAGE_Z;
+    let centre = p + z2 / (2.0 * n);
+    let spread = COVERAGE_Z * (p * (1.0 - p) / n + z2 / (4.0 * n * n)).sqrt();
+    // The bound is never below the observed fraction; rounding can put
+    // it there by an ulp when every draw was in the class.
+    p.max(((centre + spread) / (1.0 + z2 / n)).min(1.0))
+}
+
+/// The covered labels whose requirement the attempts show is unmet, in
+/// the order they were first required; none without evaluations.
+///
+/// # Panics
+///
+/// When a covered label's count in `labels` exceeds `evaluations`.
+#[must_use]
+pub fn coverage_shortfalls<'a>(
+    labels: &BTreeMap<String, usize>,
+    coverage: &'a [Coverage],
+    evaluations: usize,
+) -> Vec<&'a Coverage> {
+    if evaluations == 0 {
+        return Vec::new();
+    }
+    coverage
+        .iter()
+        .filter(|required| {
+            let hits = labels.get(&required.name).copied().unwrap_or(0);
+            coverage_upper_bound(hits, evaluations) < required.fraction
+        })
+        .collect()
+}
+
+/// A percentage as Python's `format(x, "g")` writes it: six significant
+/// digits, trailing zeros dropped, in exponent form below `1e-4` or from
+/// `1e6`. minigun-py writes requirements so.
+pub(crate) fn general(x: f64) -> String {
+    if x == 0.0 || !x.is_finite() {
+        return format!("{x}");
+    }
+    // Rounded to six significant digits first, so the exponent is that
+    // of the rounded value.
+    let scientific = format!("{x:.5e}");
+    let (mantissa, exponent) = scientific.split_once('e').expect("an exponent");
+    let exponent: i32 = exponent.parse().expect("an integer exponent");
+    let trim = |digits: &str| -> String {
+        if digits.contains('.') {
+            digits
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string()
+        } else {
+            digits.to_string()
+        }
+    };
+    if (-4..6).contains(&exponent) {
+        let decimals = usize::try_from(5 - exponent).expect("decimals");
+        trim(&format!("{x:.decimals$}"))
+    } else {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        format!("{}e{sign}{:02}", trim(mantissa), exponent.abs())
+    }
+}
+
+/// Why a property's coverage fell short, as minigun-py words it.
+#[allow(clippy::cast_precision_loss)]
+fn describe_shortfalls(
+    desc: &str,
+    search: &Search,
+    shortfalls: &[&Coverage],
+) -> String {
+    let evaluations = search.evaluations();
+    let details: Vec<String> = shortfalls
+        .iter()
+        .map(|required| {
+            let hits = search.labels.get(&required.name).copied().unwrap_or(0);
+            format!(
+                "\"{}\" on {hits} ({:.1}%), required {}%",
+                required.name,
+                100.0 * hits as f64 / evaluations as f64,
+                general(100.0 * required.fraction)
+            )
+        })
+        .collect();
+    format!(
+        "Property \"{desc}\" did not reach its coverage over {evaluations} \
+         tested attempts: {}",
+        details.join("; ")
+    )
 }
 
 /// Whether a property held from its search, negation applied, and why
@@ -416,7 +541,18 @@ fn judge(desc: &str, search: &Search, negated: bool) -> (bool, Option<String>) {
                  expected"
             )),
         ),
-        (None, false) => (true, None),
+        (None, false) => {
+            let shortfalls = coverage_shortfalls(
+                &search.labels,
+                &search.coverage,
+                search.evaluations(),
+            );
+            if shortfalls.is_empty() {
+                (true, None)
+            } else {
+                (false, Some(describe_shortfalls(desc, search, &shortfalls)))
+            }
+        }
         (Some(_), negated) => (negated, None),
     }
 }
@@ -449,6 +585,8 @@ pub fn evaluate_property(
         discards: search.discards,
         counter_example: search.counter_example,
         error,
+        labels: search.labels,
+        coverage: search.coverage,
     }
 }
 
@@ -509,7 +647,8 @@ pub fn evaluate(
 mod tests {
     use super::{
         Allowance, Observer, Outcome, Prop, Spec, check_unique, collect,
-        combine, conj, evaluate, leaves, neg, prop, select,
+        combine, conj, coverage_upper_bound, evaluate, general, leaves, neg,
+        prop, select,
     };
     use crate::generate::{bools, int_range};
     use crate::search::{CounterExample, discard};
@@ -566,6 +705,44 @@ mod tests {
         let error = check_unique(&spec).unwrap_err();
         assert!(error.0.contains("Duplicate property description \"a\""));
         assert!(check_unique(&crate::conj![named("a"), named("b")]).is_ok());
+    }
+
+    #[test]
+    fn percentages_are_written_as_python_writes_them() {
+        // Python's format(x, "g") of each.
+        for (x, expected) in [
+            (100.0 / 3.0, "33.3333"),
+            (0.001, "0.001"),
+            (1e-5, "1e-05"),
+            (20.0, "20"),
+            (12.5, "12.5"),
+            (99.99995, "99.9999"),
+            (123_456.7, "123457"),
+            (1_234_567.0, "1.23457e+06"),
+            (0.000_123_456_789, "0.000123457"),
+        ] {
+            assert_eq!(general(x), expected, "{x}");
+        }
+    }
+
+    #[test]
+    fn the_coverage_bound_agrees_with_minigun_py() {
+        // minigun-py's coverage_upper_bound of each.
+        for (hits, evaluations, expected) in [
+            (0, 1, 0.972_972_972_972_973),
+            (1, 1, 1.0),
+            (0, 1000, 0.034_749_034_749_034_75),
+            (250, 1000, 0.339_871_693_642_140_1),
+            (1000, 1000, 1.0),
+            (3, 7, 0.945_107_212_121_844_5),
+            (50, 100, 0.757_247_877_713_763_3),
+        ] {
+            let bound = coverage_upper_bound(hits, evaluations);
+            assert!(
+                (bound - expected).abs() <= 1e-15,
+                "{hits} of {evaluations}: {bound} against {expected}"
+            );
+        }
     }
 
     #[test]

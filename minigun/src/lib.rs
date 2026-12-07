@@ -14,7 +14,7 @@
 //! - [`generate`]: generators, [`Generator`], and the first few
 //!   constructors.
 //! - [`search`]: the counterexample search, laws' [`Verdict`]s and
-//!   [`Failure`]s, [`assume`] and [`discard`].
+//!   [`Failure`]s, [`assume`] and [`discard`], [`label`] and [`cover`].
 //! - [`specify`]: specifications, [`Spec`], [`prop()`], [`conj!`] and
 //!   [`neg`], and their evaluation into [`Outcome`]s.
 //! - The [`#[prop]`](macro@prop) attribute: a property written as a
@@ -86,7 +86,7 @@ pub use generate::{Generate, Generator};
 pub use integer::Integer;
 pub use rng::Rng;
 pub use run::{check, check_with_seed};
-pub use search::{Failure, Verdict, assume, discard};
+pub use search::{Failure, Verdict, assume, cover, discard, label};
 pub use shrink::Dissection;
 pub use specify::{Outcome, Prop, Spec, neg, prop};
 

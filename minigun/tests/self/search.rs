@@ -1,12 +1,17 @@
 //! Properties of the counterexample search and shrinking.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::panic::AssertUnwindSafe;
+use std::time::Instant;
 
-use minigun::generate::{float_range, int_range, vecs};
-use minigun::search::{CounterExample, find_counter_example};
-use minigun::{Failure, Rng, Spec, conj, prop};
+use minigun::generate::{
+    PRINTABLE, constant, float_range, floats, int_range, strings, vecs,
+};
+use minigun::search::{CounterExample, Coverage, find_counter_example};
+use minigun::{Failure, Rng, Spec, assume, conj, cover, discard, label, prop};
 
-use crate::support::{search, seeds};
+use crate::support::{panic_message, search, seeds};
 
 // At least half of the range fails, as for integers; halving
 // stops one part in a billion from the boundary, well inside the
@@ -246,6 +251,251 @@ fn equal_seeds(seed: u64, threshold: i32) -> bool {
     run() == run()
 }
 
+/// One label counted `count` times.
+fn counted(name: &str, count: usize) -> BTreeMap<String, usize> {
+    BTreeMap::from([(name.to_string(), count)])
+}
+
+#[prop(
+    "labels count the tested attempts that carry them, once per attempt",
+    seed = seeds(),
+    modulus = int_range(1u32, 9),
+    count = int_range(1usize, 200)
+)]
+fn labels_counted(seed: u64, modulus: u32, count: usize) -> bool {
+    let remainders = RefCell::new(Vec::new());
+    let result = search(seed, &int_range(0u32, 1000), count, |x| {
+        remainders.borrow_mut().push(x % modulus);
+        label(&format!("r{}", x % modulus));
+        label("every");
+        label("every");
+        true
+    });
+    let mut expected = counted("every", count);
+    for remainder in remainders.borrow().iter() {
+        *expected.entry(format!("r{remainder}")).or_insert(0) += 1;
+    }
+    result.labels == expected && result.coverage.is_empty()
+}
+
+#[prop(
+    "a discarded attempt's labels are dropped",
+    seed = seeds(),
+    modulus = int_range(2u32, 5),
+    count = int_range(1usize, 200)
+)]
+fn labels_discarded(seed: u64, modulus: u32, count: usize) -> bool {
+    let result = search(seed, &int_range(0u32, 1000), count, |x| {
+        label("drawn");
+        assume(x % modulus != 0);
+        true
+    });
+    result.labels.get("drawn").copied().unwrap_or(0) == result.evaluations()
+}
+
+// Run by an outer search, which must not record the shrunk candidates'
+// labels either.
+#[prop(
+    "shrunk candidates are not counted in the labels",
+    seed = seeds(),
+    threshold = int_range(1i64, 500),
+    upper = int_range(1000i64, 10_000)
+)]
+fn labels_shrinking(seed: u64, threshold: i64, upper: i64) -> bool {
+    let calls = Cell::new(0usize);
+    let inner = RefCell::new(None);
+    let outer = search(seed, &constant(()), 1, |()| {
+        label("outer");
+        *inner.borrow_mut() =
+            Some(search(seed, &int_range(0, upper), 200, |x| {
+                calls.set(calls.get() + 1);
+                label("evaluated");
+                x < threshold
+            }));
+        true
+    });
+    inner.into_inner().is_some_and(|result| {
+        result.counter_example.is_some()
+            && calls.get() > result.evaluations()
+            && result.labels == counted("evaluated", result.evaluations())
+    }) && outer.labels == counted("outer", 1)
+}
+
+#[prop(
+    "a search run by a law keeps its labels apart from the outer search",
+    seed = seeds(),
+    count = int_range(1usize, 20)
+)]
+fn labels_nested(seed: u64, count: usize) -> bool {
+    let inner = RefCell::new(Vec::new());
+    let outer = search(seed, &int_range(0u64, 1000), count, |x| {
+        label("before");
+        let nested = search(seed ^ x, &int_range(0u32, 1000), count, |_| {
+            label("inner");
+            true
+        });
+        inner.borrow_mut().push(nested.labels);
+        label("after");
+        true
+    });
+    let mut expected = counted("before", count);
+    expected.insert("after".to_string(), count);
+    outer.labels == expected
+        && inner
+            .borrow()
+            .iter()
+            .all(|labels| *labels == counted("inner", count))
+}
+
+// The recorder is per thread and this law runs inside a search, so the
+// calls run on a fresh thread, outside any search.
+#[prop("labels outside a search do nothing", name = strings(PRINTABLE))]
+fn labels_outside(name: String) -> bool {
+    std::thread::spawn(move || {
+        label(&name);
+        cover(0.5, true, &name);
+        // Two requirements of one label conflict only within a search.
+        cover(0.25, true, &name);
+    })
+    .join()
+    .is_ok()
+}
+
+// A panic escaping a search run by a law, here from its generator, must
+// still give the outer search its recorder back.
+#[prop(
+    "a search left by a panic restores the outer search's labels",
+    seed = seeds(),
+    count = int_range(1usize, 20)
+)]
+fn labels_unwound(seed: u64, count: usize) -> bool {
+    let outer = search(seed, &int_range(0u32, 1000), count, |_| {
+        label("before");
+        let panicking = int_range(0u32, 9).map(|_| -> u32 { panic!("drawn") });
+        let escaped = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            search(seed, &panicking, count, |_| {
+                label("inner");
+                true
+            })
+        }));
+        label("after");
+        escaped.is_err()
+    });
+    let mut expected = counted("before", count);
+    expected.insert("after".to_string(), count);
+    outer.counter_example.is_none() && outer.labels == expected
+}
+
+// The boundary fractions are checked on every attempt; a drawn float
+// would rarely be one. Each call is caught by a search of its own, so
+// the label has no requirement yet.
+#[prop("cover accepts exactly the fractions in (0, 1]", drawn = floats())]
+fn cover_range(drawn: f64) -> bool {
+    [
+        drawn,
+        -1.0,
+        -0.0,
+        0.0,
+        1e-300,
+        0.5,
+        1.0,
+        1.000_000_1,
+        2.0,
+        f64::NAN,
+        f64::INFINITY,
+    ]
+    .into_iter()
+    .all(|fraction| {
+        let refused = panic_message(|| cover(fraction, true, "c"));
+        refused.is_none() == (fraction > 0.0 && fraction <= 1.0)
+            && refused.is_none_or(|message| {
+                message.starts_with("cover requires 0 < fraction <= 1")
+            })
+    })
+}
+
+#[prop(
+    "cover records its requirement and labels the attempts in its class",
+    seed = seeds(),
+    fraction = float_range(0.01, 1.0),
+    below = int_range(0u32, 9),
+    count = int_range(1usize, 100)
+)]
+fn cover_records(seed: u64, fraction: f64, below: u32, count: usize) -> bool {
+    let hits = Cell::new(0usize);
+    let result = search(seed, &int_range(0u32, 9), count, |x| {
+        if x < below {
+            hits.set(hits.get() + 1);
+        }
+        cover(fraction, x < below, "low");
+        true
+    });
+    let expected = if hits.get() > 0 {
+        counted("low", hits.get())
+    } else {
+        BTreeMap::new()
+    };
+    result.coverage
+        == [Coverage {
+            name: "low".to_string(),
+            fraction,
+        }]
+        && result.labels == expected
+}
+
+#[prop(
+    "two requirements of one label fail the law with a panic",
+    first = float_range(0.01, 0.5),
+    second = float_range(0.51, 1.0)
+)]
+fn cover_conflict(first: f64, second: f64) -> bool {
+    panic_message(|| {
+        cover(first, true, "c");
+        cover(second, true, "c");
+    })
+    .is_some_and(|message| message.ends_with("a label has one requirement"))
+        && panic_message(|| {
+            cover(first, true, "c");
+            cover(first, false, "c");
+        })
+        .is_none()
+}
+
+#[prop(
+    "a search cut short by its deadline keeps the labels of its attempts",
+    seed = seeds(),
+    discarded = int_range(0usize, 50)
+)]
+fn labels_deadline(seed: u64, discarded: usize) -> bool {
+    let calls = Cell::new(0usize);
+    let result = find_counter_example(
+        &mut Rng::seed(seed),
+        |_: u32| {
+            calls.set(calls.get() + 1);
+            label("drawn");
+            if calls.get() <= discarded {
+                discard();
+            }
+            cover(0.5, true, "tested");
+            true
+        },
+        &int_range(0u32, 1000),
+        100,
+        Some(Instant::now()),
+        None,
+        None,
+    );
+    let mut expected = counted("drawn", 1);
+    expected.insert("tested".to_string(), 1);
+    result.attempts == discarded + 1
+        && result.labels == expected
+        && result.coverage
+            == [Coverage {
+                name: "tested".to_string(),
+                fraction: 0.5,
+            }]
+}
+
 pub fn spec() -> Spec {
     conj![
         float_boundary(),
@@ -259,5 +509,15 @@ pub fn spec() -> Spec {
         stops_at_failure(),
         discards_counted(),
         equal_seeds(),
+        labels_counted(),
+        labels_discarded(),
+        labels_shrinking(),
+        labels_nested(),
+        labels_outside(),
+        labels_unwound(),
+        cover_range(),
+        cover_records(),
+        cover_conflict(),
+        labels_deadline(),
     ]
 }
