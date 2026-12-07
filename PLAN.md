@@ -723,6 +723,11 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   reported. A `prop()` over `()` records no drawn arguments, as it
   records no arguments. The plain report (`check`) has no recorded line
   until the `check` options item.
+- Done in phase 6: the tutorial's regressions paragraphs, in
+  `running.md` after `--jobs`, as minigun-py's tutorial places them,
+  with Rust's differences (`Debug` text, braces compared in any order,
+  entries belonging to one language); the README's run paragraph names
+  `-r`.
 - Open, minigun-py: `_Regressions.record` draws the attempt again
   before `from_outcome` filters the outcome, so for a replayed
   counterexample it draws the other run's attempt index under this

@@ -104,6 +104,63 @@ each property's share comes out of four times the remaining time, less
 what the properties already running hold, and no property runs past the
 end of the run, except one that declares its attempts (see below).
 
+A seed replays a failure on demand. To have every run replay it, before
+the fix and long after, give the run a regressions directory with
+`--regressions` (`-r`):
+
+```sh
+cargo test --test props -- --time-budget 30 --regressions tests/regressions
+```
+
+When a property fails, its counterexample is recorded in
+`tests/regressions/<module>.json`, and from then on every run replays
+the property's recorded counterexamples before its own attempts. A
+replay that still fails is shrunk and reported like any counterexample,
+marked with the recorded seed and attempt; a replay that holds, because
+the bug was fixed, lets the property go on to its attempts. A failure
+found by a replay is not recorded again.
+
+An entry records the seed of the run that found the failure and the
+index of the attempt that drew it, the arguments that attempt drew, and
+the shrunk arguments and the failure for whoever reads the file, all as
+text (the `Debug` text of each value):
+
+```json
+{
+  "property": "sums stay small",
+  "seed": 7,
+  "attempt": 4,
+  "drawn": {"xs": "[64, 59, 53, 74, 82, 68, 91, 77]", "k": "12"},
+  "arguments": {"xs": "[64, 59, 53, 74, 82, 68]", "k": "0"},
+  "exception": null
+}
+```
+
+A property's draws depend only on the seed and its description, so the
+entry draws exactly the same arguments again, and shrinking reaches the
+same counterexample, for as long as the property's generators are
+unchanged. Nothing is replayed from the recorded text, so no value has
+to survive being written to a file and read back.
+
+After a generator changes, the entry's attempt draws something else,
+which no longer covers the recorded failure. The replay compares the
+text of what it draws with `drawn`, and an entry that does not match is
+stale: it is not replayed, and its property fails, naming the stale
+entries, so the lost coverage cannot go unnoticed. Remove the stale
+entries, after turning the recorded case into a test of its own if it
+is worth keeping. The items between braces are compared in any order,
+since a `HashMap`'s or `HashSet`'s `Debug` text lists them in an order
+that changes from one process to the next; but a value whose `Debug`
+text shows other per-process state, such as an address, makes its
+entries stale in every other run, so give its type a `Debug` of its
+own. Keep the directory in version control so that everyone replays
+the same failures. Entries are only removed by hand, and an entry
+naming a property its module no longer defines is an error reported
+before anything runs, so renaming a property cannot silently drop the
+failures recorded for it. The files have minigun-py's layout, but
+their entries belong to one language: a Rust value's text is not a
+Python value's.
+
 A shrunk counterexample can be surprising. `--verbose` shows how it was
 reached: the arguments first found, then, at each accepted shrink step,
 the arguments it changed:

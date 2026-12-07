@@ -35,7 +35,9 @@
   recorded failure; the JSON report fills `replayed`, `stale`,
   `recorded` and a counterexample's `seed`. A file that cannot be
   written is reported as an error before the verdict. `--examples` refuses
-  `--regressions`.
+  `--regressions`. The tutorial's section on running tests explains
+  regressions files: what an entry holds, why it replays exactly, and
+  when it goes stale.
 
 ## 0.1.0 (2026-12-07)
 
