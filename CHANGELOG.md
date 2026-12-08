@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-08)
+
+Stateful testing, as minigun-py's: a machine of commands over a model,
+programs whose every step meets its precondition, shrinking by removing
+steps and then shrinking arguments, and `Program::run` naming the first
+step the model rejects. Every phase of the plan's port of minigun-py is
+now released; the deferred items stay in PLAN. Nothing public was
+removed or changed.
 
 - The `stateful` module, minigun-py's stateful testing: `command(name,
   arguments, run)` with `precondition`, `next_state`, `postcondition`

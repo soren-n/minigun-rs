@@ -16,7 +16,7 @@ as work lands, and record a decision here when it changes.
 | 4     | Runner parity            |         | Done (2026-12-07) |
 | 5     | Docs, CI                 | 0.1.0   | Done (2026-12-07) |
 | 6     | Debugging aids           | 0.2.0   | Done (2026-12-07) |
-| 7     | Stateful testing         | 0.3.0   | In progress       |
+| 7     | Stateful testing         | 0.3.0   | Done (2026-12-08) |
 
 ## Goals
 
