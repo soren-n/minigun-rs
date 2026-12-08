@@ -1,8 +1,13 @@
 // Functions a property cannot be, and arguments it cannot take.
 use minigun::prop;
 
-#[prop("asynchronous")]
-async fn asynchronous(x: u8) -> bool {
+#[prop("constant")]
+const fn constant(x: u8) -> bool {
+    x < 3
+}
+
+#[prop("runner on sync", runner = minigun::block_on)]
+fn sync_runner(x: u8) -> bool {
     x < 3
 }
 

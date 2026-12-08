@@ -7,7 +7,10 @@ use minigun::generate::{
 };
 use minigun::search::{Argument, CounterExample};
 use minigun::specify::{self, Allowance, evaluate_property};
-use minigun::{Failure, Generate, Prop, Spec, conj, prop};
+use minigun::{
+    Failure, Generate, Prop, Spec, async_prop, async_prop_with, block_on, conj,
+    prop,
+};
 
 use crate::support::seeds;
 
@@ -311,6 +314,46 @@ fn render_width(xs: Vec<u8>) -> bool {
         && argument.pretty == expected
 }
 
+#[prop("async borrowed arguments", s = words(), attempts = 7)]
+async fn async_borrowed(s: &str, xs: &[u8]) -> bool {
+    let len = std::future::ready(s.chars().count() + xs.len()).await;
+    len < 12
+}
+
+fn async_borrowed_by_hand() -> Prop {
+    async_prop(
+        "async borrowed arguments",
+        tuples((words(), Vec::<u8>::generator())),
+        |(s, xs): (String, Vec<u8>)| async move {
+            let len = std::future::ready(s.chars().count() + xs.len()).await;
+            len < 12
+        },
+    )
+    .attempts(7)
+}
+
+#[prop("async custom runner", x = int_range(0, 50), runner = block_on)]
+async fn async_custom(x: i32) -> bool {
+    std::future::ready(x < 10).await
+}
+
+fn async_custom_by_hand() -> Prop {
+    async_prop_with(
+        "async custom runner",
+        int_range(0, 50),
+        block_on,
+        |x: i32| async move { std::future::ready(x < 10).await },
+    )
+}
+
+#[prop("async properties evaluate and name arguments like async_prop", seed = seeds())]
+fn async_macro_matches_hand(seed: u64) -> bool {
+    alike(seed, &async_borrowed(), &async_borrowed_by_hand())
+        && alike(seed, &async_custom(), &async_custom_by_hand())
+        && named(seed, &async_borrowed(), &["s", "xs"])
+        && named(seed, &async_custom(), &["x"])
+}
+
 pub fn spec() -> Spec {
     conj![
         types_as_tuple(),
@@ -320,5 +363,6 @@ pub fn spec() -> Spec {
         no_parameters_unit(),
         arguments_named(),
         render_width(),
+        async_macro_matches_hand(),
     ]
 }

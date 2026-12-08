@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `#[prop("...")]` now supports `async fn` laws (including borrowed `&str`,
+  `&[T]`, and `&T` parameters and named-argument counterexample rendering),
+  driving them with `minigun::block_on` by default or a caller-supplied
+  executor via `runner = expr`.
+
 ## 0.6.0 (2026-12-08)
 
 Change-based test selection (`-f`/`--footprints`, `--since`, `--changed`),

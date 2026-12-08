@@ -46,12 +46,13 @@ use syn::{
 /// `tuples` combines.
 const MAX_PARAMETERS: usize = 12;
 
-/// The attribute's arguments: a description, then named generators and
-/// `attempts`, in any order.
+/// The attribute's arguments: a description, then named generators,
+/// `attempts`, and (for `async fn`) `runner`, in any order.
 pub struct Args {
     desc: LitStr,
     overrides: Vec<(Ident, Expr)>,
     attempts: Option<Expr>,
+    runner: Option<(Span, Expr)>,
 }
 
 impl Parse for Args {
@@ -69,6 +70,7 @@ impl Parse for Args {
         })?;
         let mut overrides: Vec<(Ident, Expr)> = Vec::new();
         let mut attempts = None;
+        let mut runner = None;
         while !input.is_empty() {
             input.parse::<Token![,]>()?;
             if input.is_empty() {
@@ -85,6 +87,14 @@ impl Parse for Args {
                     ));
                 }
                 attempts = Some(value);
+            } else if name == "runner" {
+                if runner.is_some() {
+                    return Err(syn::Error::new(
+                        name.span(),
+                        "`runner` is given twice",
+                    ));
+                }
+                runner = Some((name.span(), value));
             } else {
                 if overrides.iter().any(|(other, _)| *other == name) {
                     return Err(syn::Error::new(
@@ -99,6 +109,7 @@ impl Parse for Args {
             desc,
             overrides,
             attempts,
+            runner,
         })
     }
 }
@@ -164,12 +175,53 @@ fn property(
     }
 }
 
+/// The law closure (or bare function path for a single owned sync parameter).
+fn law_expr(
+    name: &Ident,
+    pattern: &TokenStream,
+    arguments: &[TokenStream],
+    any_borrowed: bool,
+    is_async: bool,
+    runner: Option<(Span, Expr)>,
+) -> TokenStream {
+    if is_async {
+        if let Some((_, runner_expr)) = runner {
+            quote_spanned! {runner_expr.span()=> {
+                let __minigun_runner = #runner_expr;
+                move |#pattern| __minigun_runner(#name(#(#arguments),*))
+            }}
+        } else {
+            quote!(|#pattern| ::minigun::block_on(#name(#(#arguments),*)))
+        }
+    } else if arguments.len() == 1 && !any_borrowed {
+        quote!(#name)
+    } else {
+        quote!(|#pattern| #name(#(#arguments),*))
+    }
+}
+
+/// Combine parameter generators and bindings into a unit, single, or tuple form.
+fn tuple_shape(
+    generators: &[TokenStream],
+    bindings: &[Ident],
+) -> (TokenStream, TokenStream) {
+    match generators.len() {
+        0 => (quote!(::minigun::generate::constant(())), quote!(())),
+        1 => (quote!(#(#generators)*), quote!(#(#bindings)*)),
+        _ => (
+            quote!(::minigun::generate::tuples((#(#generators,)*))),
+            quote!((#(#bindings,)*)),
+        ),
+    }
+}
+
 /// The expansion of `#[prop(args)] item`.
 pub fn expand(args: Args, item: ItemFn) -> syn::Result<TokenStream> {
     let Args {
         desc,
         mut overrides,
         attempts,
+        runner,
     } = args;
     let ItemFn {
         attrs,
@@ -177,7 +229,7 @@ pub fn expand(args: Args, item: ItemFn) -> syn::Result<TokenStream> {
         sig,
         block,
     } = item;
-    reject_unsupported(&attrs, &sig)?;
+    reject_unsupported(&attrs, &sig, runner.as_ref().map(|(span, _)| *span))?;
     let name = &sig.ident;
 
     let mut generators = Vec::new();
@@ -234,21 +286,15 @@ pub fn expand(args: Args, item: ItemFn) -> syn::Result<TokenStream> {
     }
     reject_unknown(&overrides, name, patterns)?;
 
-    let (generator, pattern) = match generators.len() {
-        0 => (quote!(::minigun::generate::constant(())), quote!(())),
-        1 => (quote!(#(#generators)*), quote!(#(#bindings)*)),
-        _ => (
-            quote!(::minigun::generate::tuples((#(#generators,)*))),
-            quote!((#(#bindings,)*)),
-        ),
-    };
-    // A single owned argument is passed to the law as it is drawn: a
-    // closure around it would be redundant (and linted as such).
-    let law = if arguments.len() == 1 && !any_borrowed {
-        quote!(#name)
-    } else {
-        quote!(|#pattern| #name(#(#arguments),*))
-    };
+    let (generator, pattern) = tuple_shape(&generators, &bindings);
+    let law = law_expr(
+        name,
+        &pattern,
+        &arguments,
+        any_borrowed,
+        sig.asyncness.is_some(),
+        runner,
+    );
     let names: Vec<(String, Span)> =
         unique_names(names).into_iter().zip(spans).collect();
     let property =
@@ -304,11 +350,20 @@ fn reject_unknown(
 }
 
 /// Rejects what a law cannot be: a `#[test]`, a method, or a generic,
-/// `const`, `async`, `unsafe`, `extern` or variadic function.
+/// `const`, `unsafe`, `extern` or variadic function.
 fn reject_unsupported(
     attrs: &[Attribute],
     sig: &syn::Signature,
+    runner_span: Option<Span>,
 ) -> syn::Result<()> {
+    if let Some(span) = runner_span
+        && sig.asyncness.is_none()
+    {
+        return Err(syn::Error::new(
+            span,
+            "`runner` is only valid on an `async fn`",
+        ));
+    }
     if let Some(test) = attrs.iter().find(|attr| attr.path().is_ident("test")) {
         return Err(syn::Error::new(
             test.span(),
@@ -334,9 +389,6 @@ fn reject_unsupported(
     }
     if let Some(token) = &sig.constness {
         return refuse(token.span, "`const`");
-    }
-    if let Some(token) = &sig.asyncness {
-        return refuse(token.span, "`async`");
     }
     if let Some(token) = &sig.unsafety {
         return refuse(token.span, "`unsafe`");
@@ -471,6 +523,14 @@ mod tests {
             error(r#""d", attempts = 1, attempts = 2"#, "fn f() {}")
                 .contains("given twice")
         );
+        assert!(
+            error(r#""d", runner = a, runner = b"#, "async fn f() {}")
+                .contains("given twice")
+        );
+        assert!(
+            error(r#""d", runner = a"#, "fn f() {}")
+                .contains("only valid on an `async fn`")
+        );
         assert_eq!(
             error(r#""d", y = ints()"#, "fn f(x: i32) {}"),
             "`y` names no parameter of `f`"
@@ -485,7 +545,6 @@ mod tests {
     fn refuses_unsupported_functions() {
         for (item, what) in [
             ("const fn f() {}", "`const`"),
-            ("async fn f() {}", "`async`"),
             ("unsafe fn f() {}", "`unsafe`"),
             (r#"extern "C" fn f() {}"#, "`extern`"),
             ("fn f<T>(x: T) {}", "generic"),
@@ -548,5 +607,22 @@ mod tests {
         assert!(expanded.find("#[must_use]").expect("must_use") < outer);
         assert!(allows.len() == 2 && allows[0] < outer && outer < allows[1]);
         assert!(expects.len() == 1 && outer < expects[0]);
+    }
+
+    #[test]
+    fn expands_async_fn_with_default_and_custom_runner() {
+        let default_runner =
+            expansion(r#""d""#, "async fn f(s: &str, x: u8) -> bool { true }");
+        assert!(default_runner.contains("asyncfnf(s:&str,x:u8)->bool"));
+        assert!(default_runner.contains(
+            "::minigun::block_on(f(&__minigun_argument_0,__minigun_argument_1))"
+        ));
+
+        let custom = expansion(
+            r#""d", runner = my_runner"#,
+            "async fn f(x: u8) -> bool { true }",
+        );
+        assert!(custom.contains("let__minigun_runner=my_runner;"));
+        assert!(custom.contains("__minigun_runner(f(__minigun_argument_0))"));
     }
 }

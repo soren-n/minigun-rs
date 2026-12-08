@@ -1,29 +1,35 @@
-error: a property cannot be `async`
+error: a property cannot be `const`
  --> tests/ui/prop_refused.rs:5:1
   |
-5 | async fn asynchronous(x: u8) -> bool {
+5 | const fn constant(x: u8) -> bool {
   | ^^^^^
 
+error: `runner` is only valid on an `async fn`
+ --> tests/ui/prop_refused.rs:9:26
+  |
+9 | #[prop("runner on sync", runner = minigun::block_on)]
+  |                          ^^^^^^
+
 error: a property cannot be generic; give its parameters concrete types
-  --> tests/ui/prop_refused.rs:10:11
+  --> tests/ui/prop_refused.rs:15:11
    |
-10 | fn generic<T: Clone>(_x: T) -> bool {
+15 | fn generic<T: Clone>(_x: T) -> bool {
    |           ^
 
 error: a property parameter cannot be `&mut`; take the value instead (`mut x: T`)
-  --> tests/ui/prop_refused.rs:15:16
+  --> tests/ui/prop_refused.rs:20:16
    |
-15 | fn mutable(x: &mut u8) -> bool {
+20 | fn mutable(x: &mut u8) -> bool {
    |                ^^^
 
 error: a property is not a `#[test]`: list it in its module's `conj![...]`, or run it in a test with `minigun::check`
-  --> tests/ui/prop_refused.rs:20:1
+  --> tests/ui/prop_refused.rs:25:1
    |
-20 | #[test]
+25 | #[test]
    | ^
 
 error: expected the property's description, a string literal
-  --> tests/ui/prop_refused.rs:25:8
+  --> tests/ui/prop_refused.rs:30:8
    |
-25 | #[prop(description)]
+30 | #[prop(description)]
    |        ^^^^^^^^^^^

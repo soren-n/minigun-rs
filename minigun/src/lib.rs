@@ -121,15 +121,19 @@ pub use specify::{
 };
 
 /// A property written as a function of its arguments: `#[prop("desc")]`
-/// turns `fn name(args) -> V` into `fn name() -> Spec`.
+/// turns `fn name(args) -> V` (or `async fn name(args) -> V`) into
+/// `fn name() -> Spec`.
 ///
 /// The function's parameters are the law's arguments. Each is drawn from
 /// the generator its type gives through [`Generate`], or from a generator
 /// named in the attribute; `attempts = n` declares the property's
-/// attempts (see [`Prop::attempts`]). The law returns a [`Verdict`]
-/// (`bool`, `()` or `Result<(), E>`), and a panic is a failure, as with
-/// [`prop()`]. This attribute shares its name with that function, which
-/// it expands to; `use minigun::prop` imports both.
+/// attempts (see [`Prop::attempts`]). An `async fn` law is driven with
+/// [`block_on`] by default, or with a caller-supplied executor via
+/// `runner = expr` (for example `runner = move |fut| handle.block_on(fut)`).
+/// The law returns a [`Verdict`] (`bool`, `()` or `Result<(), E>`), and a
+/// panic is a failure, as with [`prop()`]. This attribute shares its name
+/// with that function, which it expands to; `use minigun::prop` imports
+/// both.
 ///
 /// ```
 /// use minigun::generate::{int_range, vecs};
@@ -150,8 +154,14 @@ pub use specify::{
 ///     assert_eq!(xs, once);
 /// }
 ///
+/// // An async law driven by minigun::block_on (or `runner = expr`).
+/// #[prop("async non-negative square", x = int_range(-100, 100))]
+/// async fn async_square(x: i32) -> bool {
+///     x * x >= 0
+/// }
+///
 /// fn spec() -> Spec {
-///     conj![len_concat(), sort_idempotent()]
+///     conj![len_concat(), sort_idempotent(), async_square()]
 /// }
 /// # minigun::check(spec());
 /// ```
@@ -171,19 +181,19 @@ pub use specify::{
 ///   the body only.
 /// - A named generator is an expression evaluated each time the function
 ///   is called. A parameter written as a pattern (`(a, b): (u8, u8)`)
-///   cannot be given one, nor can a parameter named `attempts`, since
-///   that name declares the attempts.
+///   cannot be given one, nor can parameters named `attempts` or
+///   `runner`, since those names declare the attempts and async runner.
 /// - The law is a nested function, so it cannot name `Self` or the
 ///   generics of an enclosing `impl`, and the expansion names the crate
 ///   `::minigun`, so the dependency must not be renamed.
 ///
 /// The expansion is refused, with a compile error, for a description
 /// that is not a string literal, a generator naming no parameter or given
-/// twice, more than twelve parameters, a `&mut` parameter or one with a
-/// lifetime, `#[test]`, and for methods and generic, `const`, `async`,
-/// `unsafe` or `extern` functions. A parameter whose type has no
-/// [`Generate`] impl and no named generator fails to compile at that
-/// type.
+/// twice, `runner = ...` on a non-`async` function, more than twelve
+/// parameters, a `&mut` parameter or one with a lifetime, `#[test]`, and
+/// for methods and generic, `const`, `unsafe` or `extern` functions. A
+/// parameter whose type has no [`Generate`] impl and no named generator
+/// fails to compile at that type.
 #[doc(inline)]
 pub use minigun_macros::prop;
 
