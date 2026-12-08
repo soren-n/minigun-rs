@@ -186,10 +186,16 @@ fn law_expr(
 ) -> TokenStream {
     if is_async {
         if let Some((_, runner_expr)) = runner {
-            quote_spanned! {runner_expr.span()=> {
-                let __minigun_runner = #runner_expr;
-                move |#pattern| __minigun_runner(#name(#(#arguments),*))
-            }}
+            if matches!(runner_expr, Expr::Path(_)) {
+                quote_spanned! {runner_expr.span()=>
+                    |#pattern| #runner_expr(#name(#(#arguments),*))
+                }
+            } else {
+                quote_spanned! {runner_expr.span()=> {
+                    let __minigun_runner = #runner_expr;
+                    move |#pattern| __minigun_runner(#name(#(#arguments),*))
+                }}
+            }
         } else {
             quote!(|#pattern| ::minigun::block_on(#name(#(#arguments),*)))
         }
@@ -618,11 +624,22 @@ mod tests {
             "::minigun::block_on(f(&__minigun_argument_0,__minigun_argument_1))"
         ));
 
-        let custom = expansion(
+        let custom_path = expansion(
             r#""d", runner = my_runner"#,
+            "async fn f(s: &str) -> bool { true }",
+        );
+        assert!(custom_path.contains("my_runner(f(&__minigun_argument_0))"));
+
+        let custom_closure = expansion(
+            r#""d", runner = |fut| my_runner(fut)"#,
             "async fn f(x: u8) -> bool { true }",
         );
-        assert!(custom.contains("let__minigun_runner=my_runner;"));
-        assert!(custom.contains("__minigun_runner(f(__minigun_argument_0))"));
+        assert!(
+            custom_closure.contains("let__minigun_runner=|fut|my_runner(fut);")
+        );
+        assert!(
+            custom_closure
+                .contains("__minigun_runner(f(__minigun_argument_0))")
+        );
     }
 }

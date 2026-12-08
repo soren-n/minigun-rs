@@ -8,6 +8,14 @@ publish = false
 
 [workspace]
 
+[features]
+ecosystem = [
+    "minigun/rand_core",
+    "minigun/arbitrary",
+    "minigun/jiff",
+    "minigun/chrono",
+]
+
 [dev-dependencies]
 minigun = { path = "../../minigun" }
 

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Documentation and consumer smoke coverage for `0.6.0`+ features:
+  - Added async laws (`#[prop] async fn`, `runner = expr`, `async_prop`,
+    `async_prop_with`, `block_on`) and optional ecosystem features
+    (`rand_core`, `arbitrary`, `jiff`, `chrono`) to `minigun::tutorial`
+    and removed the stale change-selection note in `running.md`.
+  - Extended `tools/smoke/` to exercise `#[prop] async fn` and all four
+    optional features under `clippy::pedantic`.
 - 1.0.0 public API readiness polish:
   - Encapsulated `specify::SpecificationError` behind `.message()` (matching
     every other error type in the crate).

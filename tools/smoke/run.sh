@@ -31,7 +31,12 @@ grep -qx 'Tests: PASS' props.log
 rm -rf target/smoke-main-regressions target/smoke-process-regressions
 cargo test -- --no-capture | tee all.log
 grep -qx 'Tests: PASS' all.log
-grep -q 'test result: ok. 5 passed' all.log
+grep -q 'test result: ok. 6 passed' all.log
+
+# Optional ecosystem features compile cleanly under pedantic clippy and pass.
+cargo clippy --features ecosystem --all-targets -- -D warnings -W clippy::pedantic
+cargo test --features ecosystem --lib optional_ecosystem_features_work_for_consumers | tee eco.log
+grep -q 'test result: ok. 1 passed' eco.log
 
 # A failing check points at the test that called it: the last check( in
 # src/lib.rs, in sorted_set_keeps_its_length.

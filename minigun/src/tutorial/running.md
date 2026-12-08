@@ -222,9 +222,6 @@ so the time budget holds; to select properties, use `cargo test`.
 Modules are ordinary Rust modules, so helpers shared between test modules
 go in a module of the target that `main!` does not list.
 
-minigun-py's selection of the properties a change can affect has no
-counterpart in this version.
-
 ## Process isolation and timeouts
 
 By default, [`main!`](crate::main!) evaluates properties on worker threads.
