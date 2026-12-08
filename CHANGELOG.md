@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-08)
+
+Filesystem fixtures (`minigun::fixture`), module-file checking for
+regressions directories (`regressions::check_modules`), and `Step::run`
+for stepping through a stateful program by hand. This is a minor bump:
+a regressions directory holding a `.json` file named after no module the
+target declares now fails the run before any property runs, so each test
+target needs its own regressions directory and `check_with`'s files
+belong outside it. Nothing public was removed.
 
 - The `fixture` module, minigun-py's filesystem fixtures: `ROOT`
   (`.minigun`), `temporary_path` / `temporary_path_from`,

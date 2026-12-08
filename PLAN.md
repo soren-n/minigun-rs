@@ -17,7 +17,7 @@ as work lands, and record a decision here when it changes.
 | 5     | Docs, CI                 | 0.1.0   | Done (2026-12-07) |
 | 6     | Debugging aids           | 0.2.0   | Done (2026-12-07) |
 | 7     | Stateful testing         | 0.3.0   | Done (2026-12-08) |
-| 8     | Module files, fixtures   | 0.4.0   | In progress       |
+| 8     | Module files, fixtures   | 0.4.0   | Done (2026-12-08) |
 
 ## Goals
 
@@ -219,7 +219,7 @@ model:
 | `regressions.py`            | `regressions.rs`            | `drawn` from `Debug` text (see open questions) |
 | `canonical.py`              | none                        | `Debug` is deterministic apart from hash collections and user impls that print addresses |
 | `stateful.py`               | `stateful.rs`               | API shape decided in phase 7 |
-| `fixture.py`                | `fixture.rs`                | Phase 8 |
+| `fixture.py`                | `fixture.rs`                | Temporary and permanent directories under `.minigun` |
 | `footprint.py`, `changes.py`| none                        | Deferred |
 
 ## API sketch
