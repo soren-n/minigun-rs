@@ -390,6 +390,7 @@ fn create_short_socket_dir() -> io::Result<PathBuf> {
 fn create_scratch_dir() -> io::Result<PathBuf> {
     let pid = std::process::id();
     let root = std::env::temp_dir();
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

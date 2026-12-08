@@ -2276,7 +2276,7 @@ mod tests {
                 .unwrap_err()
                 .contains("--worker-mode expects threads or processes")
         );
-        for bad in ["0", "1e-12", "1e19", "-1", "nan", "inf", "abc"] {
+        for bad in ["0", "1e-12", "1e20", "-1", "nan", "inf", "abc"] {
             assert!(
                 parsed(&[
                     "--worker-mode",
@@ -2288,6 +2288,18 @@ mod tests {
                 "{bad}"
             );
         }
+        // Fits in `Duration` but overflows `Instant::now().checked_add` on
+        // Unix (`i64` seconds on Linux, `u64` nanos on macOS).
+        #[cfg(unix)]
+        assert!(
+            parsed(&[
+                "--worker-mode",
+                "processes",
+                "--attempt-timeout",
+                "1e19"
+            ])
+            .is_err()
+        );
 
         // --examples refuses CLI --worker-mode and --attempt-timeout, while
         // still accepting a processes = true target when neither flag is given.
