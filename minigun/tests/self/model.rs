@@ -26,7 +26,8 @@ use minigun::generate::{
     vecs, weighted_choice,
 };
 use minigun::stateful::{
-    self as stateful, Machine, Program as StateProgram, command, machine,
+    self as stateful, Machine, Program as StateProgram, command, command_in,
+    machine,
 };
 use minigun::{
     Cardinality, Dissection, Generate, Generator, Rng, Spec, conj, prop,
@@ -553,16 +554,13 @@ pub fn stateful_machine(
         );
     }
     machine.command(
-        command("take", constant(Value::Bool(false)), |(), _| ())
-            .arguments_in(|model: &Vec<Value>| {
-                (!model.is_empty()).then(|| one_of(model))
-            })
-            .precondition(|model: &Vec<Value>, arguments| {
-                model.contains(arguments)
-            })
-            .next_state(|model: &Vec<Value>, arguments| {
-                taken(model, arguments)
-            }),
+        command_in(
+            "take",
+            |model: &Vec<Value>| (!model.is_empty()).then(|| one_of(model)),
+            |(), _| (),
+        )
+        .precondition(|model: &Vec<Value>, arguments| model.contains(arguments))
+        .next_state(|model: &Vec<Value>, arguments| taken(model, arguments)),
     )
 }
 

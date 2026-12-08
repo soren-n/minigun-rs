@@ -31,10 +31,11 @@ is a plain map. It is never changed in place, because generation and
 shrinking replay it through a program many times, so each next state is
 a new map. Every function of a command gets the command's arguments,
 `()` for a command drawing them from `constant(())`. A deletion draws
-its key from the model, and says so in its precondition: its
-`arguments_in` gives `None` when the model is empty, meaning the command
-cannot run yet, and the precondition keeps a shrunk program from
-deleting a key whose put was removed. The machine is built by a
+its key from the model, and says so in its precondition: made with
+[`command_in`](crate::stateful::command_in), its arguments come from a
+function of the model, which gives `None` when the model is empty,
+meaning the command cannot run yet, and the precondition keeps a shrunk
+program from deleting a key whose put was removed. The machine is built by a
 function, as generators are, and the property runs each program against
 a fresh store:
 

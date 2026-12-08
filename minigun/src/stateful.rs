@@ -60,9 +60,11 @@
 //!
 //! A command's arguments in a model, its precondition and its next
 //! state also run while programs are drawn and shrunk, outside the law:
-//! a panic there ends the search instead of failing the property, and
-//! [`label`](crate::label) and [`cover`](crate::cover) there count draws
-//! and shrinks, not tested cases. Inside the law, in [`Program::run`]
+//! a panic there is not a failure of the law to shrink: it ends the
+//! search, so [`check`](crate::check) reports it with the seed and
+//! panics, and a run fails the property as having panicked outside its
+//! law. [`label`](crate::label) and [`cover`](crate::cover) there count
+//! draws and shrinks, not tested cases. Inside the law, in [`Program::run`]
 //! and [`Program::models`], a panic is a failure as usual.
 
 use std::any::Any;
@@ -157,11 +159,32 @@ where
     M: Clone + 'static,
     A: Clone + 'static,
 {
+    command_in(name, move |_: &M| Some(arguments.clone()), run)
+}
+
+/// A command named `name` whose arguments are drawn from the generator
+/// `arguments` gives for the model before it runs, and which cannot run
+/// in a model for which it gives `None` (such as a removal from an empty
+/// collection); otherwise as [`command`]. [`Command::arguments_in`]
+/// explains how shrinking treats such arguments.
+///
+/// # Panics
+///
+/// When `name` is empty.
+pub fn command_in<M, S, A, R>(
+    name: &str,
+    arguments: impl Fn(&M) -> Option<Generator<A>> + 'static,
+    run: impl Fn(&mut S, &A) -> R + 'static,
+) -> Command<M, S, A, R>
+where
+    M: Clone + 'static,
+    A: Clone + 'static,
+{
     assert!(!name.is_empty(), "A command needs a name");
     Command {
         functions: Functions {
             name: name.to_string(),
-            arguments: Rc::new(move |_| Some(arguments.clone())),
+            arguments: Rc::new(arguments),
             run: Rc::new(run),
             precondition: Rc::new(|_, _| true),
             next_state: Rc::new(|model: &M, _| model.clone()),
@@ -690,6 +713,11 @@ fn draw_step<M: 'static, S: 'static>(
 /// The cardinality is one when `max_steps` is zero (only the empty
 /// program), infinite otherwise.
 ///
+/// Each accepted shrink tries every removal again, replaying the model
+/// for each candidate, so shrinking costs grow quickly with the length:
+/// negligible at the usual few dozen steps, around a second for a
+/// failure needing hundreds.
+///
 /// # Panics
 ///
 /// When the machine has no commands.
@@ -732,6 +760,18 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
+
+    /// The programs `program_draws_are_pinned` draws.
+    const PINNED: [&str; 8] = [
+        "[push(4), pop(), push(5), pop()]",
+        "[push(6), push(0), push(8), pop()]",
+        "[]",
+        "[push(5), push(3), push(7), pop()]",
+        "[put(1), take(1), put(2), take(2)]",
+        "[put(2), put(0), put(3), take(3)]",
+        "[]",
+        "[put(2), put(1), put(2), take(2)]",
+    ];
     use crate::generate::{constant, int_range, one_of, tuples};
 
     /// A stack with a capacity past which it drops pushes.
@@ -863,6 +903,10 @@ mod tests {
             let models = program.models();
             assert_eq!(models.len(), program.len() + 1);
             assert_eq!(models[0], Vec::<u8>::new());
+            assert_eq!(
+                program.machine().names().collect::<Vec<_>>(),
+                ["push", "pop"]
+            );
             let mut expected = Vec::new();
             for (step, model) in program.steps().iter().zip(&models[1..]) {
                 match step.arguments::<u8>() {
@@ -1042,21 +1086,23 @@ mod tests {
 
     #[test]
     fn a_command_unable_to_run_gives_way_to_another() {
-        // take cannot run in the empty model; tick always can.
+        // take never can run; tick always can. Each step tries 20
+        // commands, so long programs stay common: about 2 in 11 of 400
+        // programs of up to 10 steps have 9 or more. Were a command that
+        // cannot run to end the program, it would end half the time.
         let ticks: Machine<u8, ()> = machine(0)
-            .command(
-                command("take", constant(0u8), |(), _| ())
-                    .arguments_in(|_: &u8| None),
-            )
+            .command(command_in(
+                "take",
+                |_: &u8| None::<Generator<u8>>,
+                |(), _| (),
+            ))
             .command(command("tick", constant(()), |(), ()| ()));
-        let generator = programs(&ticks, 5);
-        assert!((0..50).any(|seed| {
-            !generator
-                .sample(&mut Rng::seed(seed))
-                .unwrap()
-                .head
-                .is_empty()
-        }));
+        let generator = programs(&ticks, 10);
+        let mut rng = Rng::seed(1);
+        let long = (0..400)
+            .filter(|_| generator.sample(&mut rng).unwrap().head.len() >= 9)
+            .count();
+        assert!(long >= 30, "{long} long programs");
     }
 
     #[test]
@@ -1112,6 +1158,10 @@ mod tests {
             vec![add.step(3), shift.step((1, 2)), total.step(())],
         );
         let unmet = Program::new(&counter, vec![add.step(1), sub.step(5)]);
+        assert_eq!(
+            unmet.machine().names().collect::<Vec<_>>(),
+            ["add", "move", "sub", "total"]
+        );
         let written = [
             format!("{rejected:?}"),
             mismatch(&rejected),
@@ -1122,6 +1172,38 @@ mod tests {
             + "\n";
         let golden = include_str!("golden/stateful.txt").replace("\r\n", "\n");
         assert_eq!(written, golden);
+    }
+
+    #[test]
+    fn program_draws_are_pinned() {
+        // A change here changes draws: it makes every regressions file
+        // recording a program stale.
+        let keys: Machine<Vec<u8>, ()> = machine(Vec::new())
+            .command(command("put", int_range(0u8, 3), |(), _| ()).next_state(
+                |model: &Vec<u8>, key| {
+                    let mut next = model.clone();
+                    next.push(*key);
+                    next
+                },
+            ))
+            .command(
+                command_in(
+                    "take",
+                    |model: &Vec<u8>| {
+                        (!model.is_empty()).then(|| one_of(model))
+                    },
+                    |(), _| (),
+                )
+                .precondition(|model: &Vec<u8>, key| model.contains(key)),
+            );
+        let drawn: Vec<String> = (0..4)
+            .map(|seed| format!("{:?}", sample(seed, 6).head))
+            .chain((0..4).map(|seed| {
+                let program = programs(&keys, 6).sample(&mut Rng::seed(seed));
+                format!("{:?}", program.unwrap().head)
+            }))
+            .collect();
+        assert_eq!(drawn, PINNED);
     }
 
     #[test]

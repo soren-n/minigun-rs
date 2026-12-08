@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use minigun::generate::{Generator, constant, int_range, one_of, tuples};
-use minigun::stateful::{Machine, Program, command, machine, programs};
+use minigun::stateful::{
+    Machine, Program, command, command_in, machine, programs,
+};
 use minigun::{Spec, prop};
 
 /// A key-value store that keeps a count of its entries; a leaky one
@@ -74,14 +76,15 @@ pub fn store() -> Machine<Model, Store> {
                 }),
         )
         .command(
-            command("delete", keys(), |store: &mut Store, key| {
-                store.delete(key);
-            })
             // Only keys the model holds; none to delete in an empty store.
-            .arguments_in(|model: &Model| {
-                let held: Vec<String> = model.keys().cloned().collect();
-                (!held.is_empty()).then(|| one_of(&held))
-            })
+            command_in(
+                "delete",
+                |model: &Model| {
+                    let held: Vec<String> = model.keys().cloned().collect();
+                    (!held.is_empty()).then(|| one_of(&held))
+                },
+                |store: &mut Store, key| store.delete(key),
+            )
             .precondition(|model: &Model, key| model.contains_key(key))
             .next_state(|model: &Model, key| {
                 let mut next = model.clone();

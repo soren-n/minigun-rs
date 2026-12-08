@@ -10,8 +10,12 @@
   step whose precondition or postcondition fails. A failing program
   shrinks by removing steps, largest chunks first, then by shrinking
   each step's arguments, keeping only programs that could have run.
-  `Command::step` and `Program::new` make a program by hand. The
-  tutorial's state machines section tests a key-value store with it.
+  `command_in` takes the arguments' generator as a function of the
+  model. `Program::steps` and `models`, `Step::name` and `arguments`,
+  `Machine::initial` and `names`, and `DEFAULT_MAX_STEPS` (minigun-py's
+  default bound) expose what tests of programs need; `Command::step`
+  and `Program::new` make a program by hand. The tutorial's state
+  machines section tests a key-value store with it.
 
 ## 0.2.0 (2026-12-07)
 

@@ -1,7 +1,8 @@
 The store holds. Checking the leaky store instead, with
 `minigun::check(behaves("leaky store behaves like a map", Store::leaky))`,
 fails within a few attempts, and the program shrinks to the three steps
-that show the bug:
+that show the bug; the failure as `check` reports it, after the lines
+announcing the counterexample found:
 
 ```text
 FAIL [check] leaky store behaves like a map
@@ -23,8 +24,10 @@ the delete invalid.
 A step shows its arguments by their `Debug` text, a tuple's items
 between the command's parentheses. A command's arguments in a model,
 its precondition and its next state also run while programs are drawn
-and shrunk, outside the law: a panic in one of them ends the search
-rather than failing the property, so keep them total.
+and shrunk, outside the law: a panic in one of them is not a failure to
+shrink but ends the search, so `check` reports it with the seed and
+panics, and a run fails the property as having panicked outside its
+law. Keep them total.
 
 ## Nondeterminism
 
