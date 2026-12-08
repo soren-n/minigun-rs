@@ -83,9 +83,9 @@ mod crashes {
             .attempts(60)),
             neg(prop(
                 "hang timeout on large input",
-                int_range(0, 15),
+                int_range(0, 7),
                 |x: i32| {
-                    if x >= 6 {
+                    if x >= 3 {
                         loop {
                             std::thread::sleep(Duration::from_millis(20));
                         }
@@ -286,8 +286,8 @@ mod subprocess_checks {
         assert!(stack.contains("\"minimal\": true"), "{stack}");
 
         let hang = test_block(json, "hang timeout on large input");
-        assert!(hang.contains("\"_0\": \"6\""), "{hang}");
-        assert!(hang.contains("timed out after 0.5s"), "{hang}");
+        assert!(hang.contains("\"_0\": \"3\""), "{hang}");
+        assert!(hang.contains("timed out after 2s"), "{hang}");
         assert!(hang.contains("\"minimal\": true"), "{hang}");
 
         let non_crash =
@@ -464,7 +464,7 @@ mod subprocess_checks {
         );
     }
 
-    fn check_generator_crash_and_fixtures_and_regressions() {
+    fn check_generator_crash_and_fixtures() {
         let gen_crash = run_self(&[
             "--modules=failing_fixture",
             "--select=generator crash",
@@ -516,6 +516,7 @@ mod subprocess_checks {
             .args([
                 "--modules=failing_fixture",
                 "--select=fixture cleanup on timeout",
+                "--attempt-timeout=0.5",
                 "--output=quiet",
                 "--seed=19",
             ])
@@ -538,7 +539,9 @@ mod subprocess_checks {
             timeout_leftover, 0,
             "temporary fixtures leaked after timeout"
         );
+    }
 
+    fn check_regressions() {
         let reg_dir = fresh_temp_dir("regressions");
         let reg_arg = format!("--regressions={}", reg_dir.display());
         let first = run_self(&[
@@ -588,18 +591,18 @@ mod subprocess_checks {
             "expected thread mode to print passing stdout:\n{threaded_out}"
         );
 
-        // --attempt-timeout overrides the main! default (0.5s) on a processes
-        // target; use a distinct timeout (0.35s) and verify the report.
+        // --attempt-timeout overrides the main! default (2.0s) on a processes
+        // target; use a distinct timeout (0.5s) and verify the report.
         let custom_to = run_self(&[
             "--modules=crashes",
             "--select=hang timeout on large input",
-            "--attempt-timeout=0.35",
+            "--attempt-timeout=0.5",
             "--output=json",
             "--seed=19",
         ]);
         assert!(custom_to.status.success());
         let json = String::from_utf8(custom_to.stdout).expect("utf8");
-        assert!(json.contains("timed out after 0.35s"), "{json}");
+        assert!(json.contains("timed out after 0.5s"), "{json}");
 
         // --worker-mode=threads with explicit --attempt-timeout is refused.
         let bad = run_self(&[
@@ -632,7 +635,8 @@ mod subprocess_checks {
         check_json_and_parallel();
         check_output_capture();
         check_output_truncation();
-        check_generator_crash_and_fixtures_and_regressions();
+        check_generator_crash_and_fixtures();
+        check_regressions();
         check_cli_overrides();
     }
 }
@@ -680,7 +684,7 @@ fn main() -> ExitCode {
     } else {
         default_modules
     };
-    let options = MainOptions::new().processes(true).attempt_timeout(0.5);
+    let options = MainOptions::new().processes(true).attempt_timeout(2.0);
     let code = main_with_options(modules, 30.0, &options);
     if code == ExitCode::SUCCESS && run_subchecks {
         subprocess_checks::run_all();
