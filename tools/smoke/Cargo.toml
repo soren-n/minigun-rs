@@ -21,3 +21,9 @@ harness = false
 name = "replayed"
 path = "replayed/main.rs"
 harness = false
+
+# main! with process isolation, attempt timeout, and regressions.
+[[test]]
+name = "crashes"
+path = "crashes/main.rs"
+harness = false

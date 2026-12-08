@@ -84,7 +84,10 @@ prints the seed, and shrinks each counterexample it finds;
 --test props commutes`) the properties whose descriptions contain
 `commutes`, drawing what they draw in the whole run;
 `-- -r tests/regressions` records every failure there and replays the
-recorded ones first in every later run.
+recorded ones first in every later run; `-- --worker-mode processes`
+(or `processes = true` in `main!`) runs each property in an isolated
+worker process to catch and shrink aborts, stack overflows, FFI crashes,
+and (with `--attempt-timeout`) hangs while capturing law output.
 A property left out of its module's `conj![...]` is reported as unused
 code. The `prop()` function builds the same property from a generator and
 a closure, for properties built from data. Inside an ordinary `#[test]`,

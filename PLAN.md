@@ -299,6 +299,7 @@ minigun/               the library and runner
   src/
   tests/self/main.rs   self-test harness (harness = false): one module per
                        library module, plus algebra and examples
+  tests/process.rs     process-mode integration harness (harness = false)
   tests/ui/            trybuild compile-error tests of the macros
 minigun-macros/        #[prop], #[derive(Generate)] (phase 3)
 PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
@@ -950,18 +951,30 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
     owns `main`), `panic = "unwind"` stays required, and grandchild
     processes spawned by a law are not killed automatically (needs
     unsafe process groups / Job Objects).
-- Order:
-  1. `Failure::Crash` & `Failure::Timeout`, report formatting,
-     `Json::compact` + signed ints, and wire round-trips (`wire.rs`).
-  2. `Rng` state access, `specify::judge`, explicit `SearchEvent`
-     progress hook, and `shrink_from` (verified against in-process
-     `trim`).
-  3. `process` module (transport, fixture hook, worker/supervisor,
-     `O(1)` crash/hang shrinker, `Pool` drop guard) and
-     `minigun/tests/process.rs`.
-  4. CLI, `main!`, CI coverage job, smoke test, and tutorial/docs.
-  5. Phase 9 milestone review on a second model and `0.5.0` release
-     prep.
+- Done in phase 9:
+  1. `Failure::Crash` & `Failure::Timeout`, report formatting (Unix
+     signals, Windows `NTSTATUS`, sub-second timeouts), `Json::compact` +
+     signed ints, and lossless wire round-trips (`wire.rs`).
+  2. `Rng::state`/`from_state`, `SearchEvent` explicit progress hooks
+     (including `ReplaysFinished`), `shrink_from` (verified against
+     in-process `trim`), and `evaluate_with_progress`.
+  3. `process` module (`transport.rs`, `protocol.rs`, `worker.rs`,
+     `mod.rs`), process-wide `fixture` creation hook, `O(1)` crash/hang
+     shrinker, 16 KiB tail-capped output capture, `Pool` drop guard, and
+     `minigun/tests/process.rs`. Benchmark of all 247 `tests/self`
+     properties in fresh-worker process mode (`-t 30 --seed 42`): 247/247
+     pass in `-j 1` (30.1s total, 4.5s overhead, ~18 ms/property) and
+     `-j auto` (30.2s total, 227.5s worker exec vs 232.3s thread mode,
+     ~2% overhead) — confirms fresh worker per property needs no pooling.
+  4. CLI `--worker-mode threads|processes` and `--attempt-timeout SECONDS`,
+     `main!` optional `processes = true` and `attempt_timeout = SECONDS`
+     (via `MainOptions` / `main_with_options`, keeping `run::main` and
+     `run::main_with` unchanged), UI compile-fail test, CI Quality Gates +
+     coverage job running `-p minigun --test process`, consumer smoke test
+     covering process mode + crash shrinking + `-r` replay, and tutorial /
+     `README.md` / `CHANGELOG.md` updates.
+- Next: step 5 (phase 9 milestone review on a second model and `0.5.0`
+  release prep, after maintainer go-ahead).
 
 ## Deferred
 

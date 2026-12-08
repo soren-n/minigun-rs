@@ -32,8 +32,9 @@
 //!   property's first COUNT attempts, the ones a run with the same seed
 //!   tests it with ([`first_arguments`](crate::specify::first_arguments)),
 //!   without evaluating any law, as text or, under `-o json`, a JSON
-//!   document; `--time-budget`, `--jobs`, `--regressions` and
-//!   `--verbose` are refused with it, as they are about running tests;
+//!   document; `--time-budget`, `--jobs`, `--regressions`, `--verbose`,
+//!   `--worker-mode` and `--attempt-timeout` are refused with it, as
+//!   they are about running tests;
 //! - `-r`, `--regressions DIR`: replay the counterexamples recorded in
 //!   `DIR/<module>.json` (see [`regressions`])
 //!   before each property's own attempts, and record the counterexample
@@ -46,6 +47,21 @@
 //!   renamed or removed), so each test target needs its own directory
 //!   and `check_with`'s files belong elsewhere. A file that cannot be
 //!   written is reported as an `ERROR` before the verdict;
+//! - `--worker-mode threads|processes`: evaluate properties on worker
+//!   threads (the default) or in freshly spawned worker processes.
+//!   Process mode catches and shrinks process-ending failures (`abort`,
+//!   stack overflow, `exit`, FFI segfaults), isolates process-global
+//!   state between properties, and captures law `stdout`/`stderr`
+//!   (suppressed on pass even under `--nocapture`, tail-capped at
+//!   16 KiB and shown on failure in the rich and quiet reports only,
+//!   omitted from the JSON report). Overrides `processes = true` in
+//!   [`main!`](crate::main!) so `--worker-mode threads` can be used
+//!   with a debugger; refused with `--examples`;
+//! - `--attempt-timeout SECONDS`: kill and shrink an evaluation that
+//!   runs longer than `SECONDS` (a positive finite number) in process
+//!   mode. Strictly opt-in: refused without process mode and refused
+//!   with `--examples`. Overrides `attempt_timeout` in
+//!   [`main!`](crate::main!);
 //! - `-l`, `--list-modules`: list the modules and exit;
 //! - `-v`, `--version`: print minigun's version, `Minigun X.Y.Z`, as
 //!   minigun-py's, and exit.
@@ -134,6 +150,17 @@ enum WorkerMode {
     Processes,
 }
 
+impl WorkerMode {
+    /// The choice `text` names: `threads` or `processes`.
+    fn parse(text: &str) -> Option<WorkerMode> {
+        match text {
+            "threads" => Some(WorkerMode::Threads),
+            "processes" => Some(WorkerMode::Processes),
+            _ => None,
+        }
+    }
+}
+
 /// The settings a command line gives.
 #[derive(Debug, Default, PartialEq)]
 struct Settings {
@@ -167,9 +194,9 @@ struct Settings {
     examples: Option<usize>,
     /// `--regressions`: the directory of the modules' regressions files.
     regressions: Option<PathBuf>,
-    /// Worker execution mode: worker threads or worker processes.
-    worker_mode: WorkerMode,
-    /// Per-attempt timeout when running in process mode.
+    /// `--worker-mode`: explicit CLI override; `None` defers to `MainOptions`.
+    worker_mode: Option<WorkerMode>,
+    /// `--attempt-timeout`: per-attempt timeout in process mode.
     attempt_timeout: Option<Duration>,
 }
 
@@ -198,6 +225,11 @@ Options:
                              DIR/<module>.json before each property's
                              own attempts, and record every new failure
                              there; keep DIR in version control
+      --worker-mode MODE     where properties run: threads (the default)
+                             or processes (catches aborts/crashes and
+                             captures output)
+      --attempt-timeout SEC  kill and shrink an evaluation after SEC
+                             seconds (requires --worker-mode processes)
   -l, --list-modules         list the modules and exit
   -v, --version              print minigun's version and exit
   -h, --help                 print this help
@@ -293,7 +325,7 @@ fn parse(
                 settings.regressions = Some(PathBuf::from(text));
             }
             "-o" | "--output" | "-j" | "--jobs" | "-e" | "--examples"
-            | "--color" => {
+            | "--color" | "--worker-mode" | "--attempt-timeout" => {
                 let name = match flag.as_str() {
                     "-o" => "--output",
                     "-j" => "--jobs",
@@ -368,8 +400,8 @@ fn request(
 }
 
 /// Refuse the flags of how tests run with `--examples`, as minigun-py
-/// does: `--time-budget` (when `budget_given`), `--jobs` other than one
-/// and `--verbose`.
+/// does: `--time-budget` (when `budget_given`), `--jobs` other than one,
+/// `--regressions`, `--verbose`, `--worker-mode` and `--attempt-timeout`.
 fn check_examples(
     settings: &Settings,
     budget_given: bool,
@@ -379,6 +411,8 @@ fn check_examples(
         ("--jobs", settings.jobs.is_some_and(|jobs| jobs != 1)),
         ("--regressions", settings.regressions.is_some()),
         ("--verbose", settings.verbose),
+        ("--worker-mode", settings.worker_mode.is_some()),
+        ("--attempt-timeout", settings.attempt_timeout.is_some()),
     ]
     .into_iter()
     .filter_map(|(flag, given)| given.then_some(flag))
@@ -455,8 +489,8 @@ fn libtest_value(flag: &str, text: &str) -> Result<Option<bool>, String> {
 }
 
 /// Set the value `text` of `flag`, one of the flags of how a run is
-/// evaluated and reported: `--output`, `--jobs`, `--examples` or
-/// `--color`.
+/// evaluated and reported: `--output`, `--jobs`, `--examples`,
+/// `--worker-mode`, `--attempt-timeout` or `--color`.
 fn report_flag(
     settings: &mut Settings,
     flag: &str,
@@ -470,6 +504,23 @@ fn report_flag(
         }
         "--jobs" => settings.jobs = Some(jobs(text)?),
         "--examples" => settings.examples = Some(example_count(text)?),
+        "--worker-mode" => {
+            settings.worker_mode =
+                Some(WorkerMode::parse(text).ok_or_else(|| {
+                    format!(
+                        "--worker-mode expects threads or processes, got '{text}'"
+                    )
+                })?);
+        }
+        "--attempt-timeout" => {
+            let seconds: f64 = text.parse().map_err(|_| {
+                format!(
+                    "--attempt-timeout expects a number of seconds, got '{text}'"
+                )
+            })?;
+            settings.attempt_timeout =
+                Some(positive_seconds("--attempt-timeout", seconds, text)?);
+        }
         _ => {
             settings.color = Color::parse(text).ok_or_else(|| {
                 format!("--color expects auto, always or never, got '{text}'")
@@ -495,23 +546,29 @@ fn jobs(text: &str) -> Result<usize, String> {
         })
 }
 
-/// The time budget of `seconds`, given as `text`.
-fn budget(seconds: f64, text: &str) -> Result<Duration, String> {
-    let positive = || {
-        format!(
-            "--time-budget must be a positive number of seconds, got {text}"
-        )
-    };
+/// Parse a positive finite duration in seconds for `flag`, given as `text`.
+fn positive_seconds(
+    flag: &str,
+    seconds: f64,
+    text: &str,
+) -> Result<Duration, String> {
+    let positive =
+        || format!("{flag} must be a positive number of seconds, got {text}");
     if !(seconds.is_finite() && seconds > 0.0) {
         return Err(positive());
     }
-    let budget = Duration::try_from_secs_f64(seconds)
-        .map_err(|_| format!("--time-budget is too long, got {text}"))?;
-    // A budget below a nanosecond rounds to zero.
-    if budget.is_zero() {
+    let duration = Duration::try_from_secs_f64(seconds)
+        .map_err(|_| format!("{flag} is too long, got {text}"))?;
+    // A duration below a nanosecond rounds to zero.
+    if duration.is_zero() {
         return Err(positive());
     }
-    Ok(budget)
+    Ok(duration)
+}
+
+/// The time budget of `seconds`, given as `text`.
+fn budget(seconds: f64, text: &str) -> Result<Duration, String> {
+    positive_seconds("--time-budget", seconds, text)
 }
 
 /// A fresh run seed, from the clock and the process id. It is printed
@@ -1081,7 +1138,8 @@ pub fn main_with_options(
     }
 }
 
-/// Apply `MainOptions` defaults to a parsed run (not `--examples`).
+/// Apply `MainOptions` defaults to a parsed run (not `--examples`), and
+/// refuse `--attempt-timeout` when the effective worker mode is `threads`.
 fn apply_defaults(
     parsed: Result<Parsed, String>,
     options: &MainOptions,
@@ -1094,10 +1152,22 @@ fn apply_defaults(
                     .regressions
                     .get_or_insert_with(|| directory.clone());
             }
-            if options.processes {
-                settings.worker_mode = WorkerMode::Processes;
+            let effective_mode =
+                settings.worker_mode.unwrap_or(if options.processes {
+                    WorkerMode::Processes
+                } else {
+                    WorkerMode::Threads
+                });
+            settings.worker_mode = Some(effective_mode);
+            if effective_mode == WorkerMode::Threads
+                && settings.attempt_timeout.is_some()
+            {
+                return Err(
+                    "--attempt-timeout requires --worker-mode processes"
+                        .to_string(),
+                );
             }
-            if settings.worker_mode == WorkerMode::Processes
+            if effective_mode == WorkerMode::Processes
                 && settings.attempt_timeout.is_none()
             {
                 settings.attempt_timeout = default_timeout;
@@ -1644,7 +1714,7 @@ fn evaluate_modules(
         pending_captured: None,
         captured: BTreeMap::new(),
     };
-    match settings.worker_mode {
+    match settings.worker_mode.unwrap_or_default() {
         WorkerMode::Threads => parallel::evaluate(
             seed,
             &entries,
@@ -2105,13 +2175,154 @@ mod tests {
             ),
             Ok(Parsed::Examples { settings, .. }) if settings.regressions.is_none()
         ));
-        assert_eq!(
+        assert!(matches!(
             super::apply_defaults(
                 parsed(&[]),
                 &super::MainOptions::new(),
                 None,
             ),
-            parsed(&[])
+            Ok(Parsed::Run(settings))
+                if settings.regressions.is_none()
+                    && settings.worker_mode == Some(super::WorkerMode::Threads)
+                    && settings.attempt_timeout.is_none()
+        ));
+    }
+
+    #[test]
+    fn worker_mode_and_attempt_timeout_flags_and_defaults() {
+        use super::{MainOptions, WorkerMode, apply_defaults};
+
+        let proc_opts = MainOptions::new().processes(true).attempt_timeout(2.0);
+        let default_to = Some(Duration::from_secs(2));
+
+        // Default target runs in threads and refuses --attempt-timeout.
+        assert!(
+            apply_defaults(
+                parsed(&["--attempt-timeout", "1"]),
+                &MainOptions::new(),
+                None
+            )
+            .unwrap_err()
+            .contains("--attempt-timeout requires --worker-mode processes")
+        );
+
+        // CLI --worker-mode processes + --attempt-timeout works.
+        assert!(matches!(
+            apply_defaults(
+                parsed(&["--worker-mode=processes", "--attempt-timeout=0.5"]),
+                &MainOptions::new(),
+                None,
+            ),
+            Ok(Parsed::Run(s))
+                if s.worker_mode == Some(WorkerMode::Processes)
+                    && s.attempt_timeout == Some(Duration::from_millis(500))
+        ));
+
+        // processes = true target uses process mode + default timeout, and
+        // allows --attempt-timeout without repeating --worker-mode.
+        assert!(matches!(
+            apply_defaults(parsed(&[]), &proc_opts, default_to),
+            Ok(Parsed::Run(s))
+                if s.worker_mode == Some(WorkerMode::Processes)
+                    && s.attempt_timeout == default_to
+        ));
+        assert!(matches!(
+            apply_defaults(
+                parsed(&["--attempt-timeout", "0.25"]),
+                &proc_opts,
+                default_to,
+            ),
+            Ok(Parsed::Run(s))
+                if s.worker_mode == Some(WorkerMode::Processes)
+                    && s.attempt_timeout == Some(Duration::from_millis(250))
+        ));
+
+        // --worker-mode threads overrides processes = true and drops default
+        // timeout cleanly (for attaching a debugger).
+        assert!(matches!(
+            apply_defaults(
+                parsed(&["--worker-mode", "threads"]),
+                &proc_opts,
+                default_to,
+            ),
+            Ok(Parsed::Run(s))
+                if s.worker_mode == Some(WorkerMode::Threads)
+                    && s.attempt_timeout.is_none()
+        ));
+
+        // Explicit --worker-mode threads with --attempt-timeout is refused.
+        assert!(
+            apply_defaults(
+                parsed(
+                    &["--worker-mode", "threads", "--attempt-timeout", "1",]
+                ),
+                &proc_opts,
+                default_to,
+            )
+            .unwrap_err()
+            .contains("--attempt-timeout requires --worker-mode processes")
+        );
+
+        // Invalid values are refused.
+        assert!(
+            parsed(&["--worker-mode", "forks"])
+                .unwrap_err()
+                .contains("--worker-mode expects threads or processes")
+        );
+        for bad in ["0", "1e-12", "-1", "nan", "inf", "abc"] {
+            assert!(
+                parsed(&[
+                    "--worker-mode",
+                    "processes",
+                    "--attempt-timeout",
+                    bad
+                ])
+                .is_err(),
+                "{bad}"
+            );
+        }
+
+        // --examples refuses CLI --worker-mode and --attempt-timeout, while
+        // still accepting a processes = true target when neither flag is given.
+        assert!(
+            parsed(&["-e", "1", "--worker-mode", "processes"])
+                .unwrap_err()
+                .contains("--worker-mode")
+        );
+        assert!(
+            parsed(&["-e", "1", "--attempt-timeout", "1"])
+                .unwrap_err()
+                .contains("--attempt-timeout")
+        );
+        assert!(matches!(
+            apply_defaults(parsed(&["-e", "1"]), &proc_opts, default_to),
+            Ok(Parsed::Examples { count: 1, .. })
+        ));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "main!'s attempt_timeout requires processes = true"
+    )]
+    fn main_refuses_attempt_timeout_without_processes() {
+        let _ = super::main_with_options(
+            &[],
+            1.0,
+            &super::MainOptions::new().attempt_timeout(1.0),
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "main!'s attempt_timeout must be a positive number of seconds"
+    )]
+    fn main_refuses_non_positive_attempt_timeout() {
+        let _ = super::main_with_options(
+            &[],
+            1.0,
+            &super::MainOptions::new()
+                .processes(true)
+                .attempt_timeout(0.0),
         );
     }
 

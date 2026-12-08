@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The consumer smoke test, run by CI: the README's example as a user's
-# harness target, check() inside #[test]s, check_with's regressions file
-# and main!'s regressions directory recorded and replayed, the libtest flags cargo passes to every target,
-# and the error for a filter that matches no property.
+# harness target, check() inside #[test]s, check_with's regressions file,
+# main!'s regressions directory recorded and replayed, process mode with
+# crash shrinking and regressions replay, the libtest flags cargo passes
+# to every target, and the error for a filter that matches no property.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -27,7 +28,7 @@ cargo test --test props | tee props.log
 grep -qx 'Tests: PASS' props.log
 
 # Every target, with a flag libtest's help spells this way.
-rm -rf target/smoke-main-regressions
+rm -rf target/smoke-main-regressions target/smoke-process-regressions
 cargo test -- --no-capture | tee all.log
 grep -qx 'Tests: PASS' all.log
 grep -q 'test result: ok. 5 passed' all.log
@@ -72,6 +73,27 @@ if cargo test --test replayed > main-renamed.log 2>&1; then
   exit 1
 fi
 grep -q 'test modules the run does not define: "old.json"' main-renamed.log
+rm -rf target/smoke-main-regressions
+
+# Process mode: CLI --worker-mode processes on props, plus crash shrinking,
+# captured output, and regressions record+replay on crashes.
+cargo test --test props -- --worker-mode=processes --output quiet | tee proc-props.log
+grep -qx 'Tests: PASS' proc-props.log
+rm -rf target/smoke-process-regressions
+if SMOKE_CRASH=1 cargo test --test crashes -- --seed 19 > crash-record.log 2>&1; then
+  echo "the crashing target passed" >&2
+  exit 1
+fi
+grep -q 'Recorded in target/smoke-process-regressions/boom.json' crash-record.log
+grep -q 'Captured output' crash-record.log
+grep -q 'SMOKE_BOOM_STDOUT x=10' crash-record.log
+if SMOKE_CRASH=1 cargo test --test crashes -- --seed 99 > crash-replay.log 2>&1; then
+  echo "the replayed crashing target passed" >&2
+  exit 1
+fi
+grep -q 'It replays a recorded failure' crash-replay.log
+grep -q '(1 replayed, 0 attempts' crash-replay.log
+rm -rf target/smoke-process-regressions
 
 # A filter naming a unit test runs with --lib, and fails the harness
 # target without it, saying how to run one target.

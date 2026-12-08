@@ -269,21 +269,34 @@ pub use minigun_macros::Generate;
 /// Each module is a module name in scope with a `pub fn spec() -> Spec`.
 /// The budget is a number that converts to `f64` without loss: an integer
 /// or float literal, or an `i32`, `u32`, `f32` or `f64`.
-/// An optional `regressions = "DIR"`, a `&str` between the budget and the
-/// modules, keeps regressions files in `DIR` on every run, as
-/// `--regressions DIR` does, so a plain `cargo test`, or a runner that
-/// does not pass your flags on, such as cargo-nextest, replays recorded
-/// failures; `--regressions` on the command line overrides it. A
-/// relative directory is relative to the current directory, the
-/// package's root under `cargo test` and cargo-nextest;
-/// `concat!(env!("CARGO_MANIFEST_DIR"), "/tests/regressions")` gives an
-/// absolute one. Give each target its own directory: files are named by
-/// module, two targets may have modules of one name, and a file named
-/// after no module of the target fails its runs.
+///
+/// Optional keys may appear in any order between `time_budget = ...` and
+/// `modules = [...]`:
+///
+/// - `regressions = "DIR"`, a `&str`: keeps regressions files in `DIR` on
+///   every run, as `--regressions DIR` does, so a plain `cargo test`, or a
+///   runner that does not pass your flags on, such as cargo-nextest, replays
+///   recorded failures; `--regressions` on the command line overrides it. A
+///   relative directory is relative to the current directory, the package's
+///   root under `cargo test` and cargo-nextest;
+///   `concat!(env!("CARGO_MANIFEST_DIR"), "/tests/regressions")` gives an
+///   absolute one. Give each target its own directory: files are named by
+///   module, two targets may have modules of one name, and a file named
+///   after no module of the target fails its runs.
+/// - `processes = true`, a `bool`: runs each property in a freshly spawned
+///   worker process by default, catching and shrinking aborts, stack
+///   overflows, `exit`, and FFI crashes and capturing law `stdout`/`stderr`;
+///   `--worker-mode threads|processes` on the command line overrides it.
+/// - `attempt_timeout = SECONDS`, a number converting to `f64` without loss:
+///   kills and shrinks any evaluation running longer than `SECONDS` in
+///   process mode (requires `processes = true`); `--attempt-timeout` on the
+///   command line overrides it.
 ///
 /// # Panics
 ///
-/// At run time, when `DIR` is empty.
+/// At run time, when `regressions` is empty, `attempt_timeout` is given
+/// without `processes = true`, or `attempt_timeout` is not a positive
+/// finite number of seconds.
 /// The target must declare `harness = false`. See [`run`] for the flags.
 ///
 /// ```no_run
@@ -295,6 +308,8 @@ pub use minigun_macros::Generate;
 /// minigun::main!(
 ///     time_budget = 10,
 ///     regressions = "tests/regressions",
+///     processes = true,
+///     attempt_timeout = 2,
 ///     modules = [arithmetic],
 /// );
 /// ```
@@ -315,34 +330,94 @@ pub use minigun_macros::Generate;
 macro_rules! main {
     (
         time_budget = $budget:expr,
-        modules = [$($module:ident),* $(,)?] $(,)?
-    ) => {
-        $crate::main!(@main $budget, ::core::option::Option::None, [$($module),*]);
-    };
-    (
-        time_budget = $budget:expr,
-        regressions = $regressions:expr,
-        modules = [$($module:ident),* $(,)?] $(,)?
+        $($rest:tt)+
     ) => {
         $crate::main!(
-            @main
-            $budget,
-            ::core::option::Option::Some({
+            @parse $crate::run::MainOptions::new(), $budget; [_, _, _];
+            $($rest)+
+        );
+    };
+    (
+        @parse $opts:expr, $budget:expr; [seen, $proc:tt, $to:tt];
+        regressions = $regressions:expr,
+        $($rest:tt)+
+    ) => {
+        ::core::compile_error!(
+            "duplicate `regressions` option in `minigun::main!`"
+        );
+    };
+    (
+        @parse $opts:expr, $budget:expr; [_, $proc:tt, $to:tt];
+        regressions = $regressions:expr,
+        $($rest:tt)+
+    ) => {
+        $crate::main!(
+            @parse
+            $opts.regressions({
                 let regressions: &::core::primitive::str = $regressions;
                 regressions
             }),
-            [$($module),*]
+            $budget; [seen, $proc, $to];
+            $($rest)+
         );
     };
-    (@main $budget:expr, $regressions:expr, [$($module:ident),*]) => {
+    (
+        @parse $opts:expr, $budget:expr; [$reg:tt, seen, $to:tt];
+        processes = $processes:expr,
+        $($rest:tt)+
+    ) => {
+        ::core::compile_error!(
+            "duplicate `processes` option in `minigun::main!`"
+        );
+    };
+    (
+        @parse $opts:expr, $budget:expr; [$reg:tt, _, $to:tt];
+        processes = $processes:expr,
+        $($rest:tt)+
+    ) => {
+        $crate::main!(
+            @parse
+            $opts.processes({
+                let processes: ::core::primitive::bool = $processes;
+                processes
+            }),
+            $budget; [$reg, seen, $to];
+            $($rest)+
+        );
+    };
+    (
+        @parse $opts:expr, $budget:expr; [$reg:tt, $proc:tt, seen];
+        attempt_timeout = $timeout:expr,
+        $($rest:tt)+
+    ) => {
+        ::core::compile_error!(
+            "duplicate `attempt_timeout` option in `minigun::main!`"
+        );
+    };
+    (
+        @parse $opts:expr, $budget:expr; [$reg:tt, $proc:tt, _];
+        attempt_timeout = $timeout:expr,
+        $($rest:tt)+
+    ) => {
+        $crate::main!(
+            @parse
+            $opts.attempt_timeout(::core::primitive::f64::from($timeout)),
+            $budget; [$reg, $proc, seen];
+            $($rest)+
+        );
+    };
+    (
+        @parse $opts:expr, $budget:expr; [$reg:tt, $proc:tt, $to:tt];
+        modules = [$($module:ident),* $(,)?] $(,)?
+    ) => {
         fn main() -> ::std::process::ExitCode {
-            $crate::run::main_with(
+            $crate::run::main_with_options(
                 &[$((
                     ::core::stringify!($module),
                     $module::spec as fn() -> $crate::Spec,
                 )),*],
                 ::core::primitive::f64::from($budget),
-                $regressions,
+                &$opts,
             )
         }
     };

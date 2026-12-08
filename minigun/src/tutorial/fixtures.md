@@ -2,9 +2,10 @@
 Cleanup is scoped to the run that created the paths: a minigun test that
 itself calls [`check`](crate::check) or runs another harness does not disturb
 the outer run's fixtures, and parallel `#[test]` threads calling `check`
-isolate their own temporary paths. In a run with worker threads (`--jobs`),
-the temporary paths a worker creates also belong to the run and are removed
-when it ends. Note that [`cleanup_temporary`](crate::fixture::cleanup_temporary)
+isolate their own temporary paths. In a run with worker threads (`--jobs`)
+or worker processes (`--worker-mode processes`), the temporary paths a
+worker creates --- including a worker that crashes or times out --- also
+belong to the run and are removed when it ends. Note that [`cleanup_temporary`](crate::fixture::cleanup_temporary)
 removes every temporary directory under the active [`root()`](crate::fixture::root)
 as a whole: isolate with [`with_root`](crate::fixture::with_root) when calling
 it alongside other `--jobs` properties or parallel `#[test]` threads. Because

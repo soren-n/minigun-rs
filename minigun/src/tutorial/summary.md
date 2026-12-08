@@ -7,8 +7,8 @@ Let us end this tutorial with a brief summary of what we covered:
 - What property-based testing is, and what problems it solves.
 - QuickCheck is a conceptual framework for property-based testing, and
   minigun is an instantiation of it.
-- How to define basic specifications, and run them with the runner or
-  `check`.
+- How to define basic specifications, and run them with the runner
+  (threads, process isolation and timeouts) or `check`.
 - How to compose specifications.
 - How to abstract over specifications.
 - How to make generators and shrinkers of your own.

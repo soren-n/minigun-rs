@@ -1,0 +1,18 @@
+error: duplicate `processes` option in `minigun::main!`
+  --> tests/ui/main_duplicate_option.rs:8:1
+   |
+ 8 | / minigun::main!(
+ 9 | |     time_budget = 1,
+10 | |     processes = true,
+11 | |     processes = false,
+12 | |     modules = [arithmetic],
+13 | | );
+   | |_^
+   |
+   = note: this error originates in the macro `$crate::main` which comes from the expansion of the macro `minigun::main` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0601]: `main` function not found in crate `$CRATE`
+  --> tests/ui/main_duplicate_option.rs:13:3
+   |
+13 | );
+   |   ^ consider adding a `main` function to `$DIR/tests/ui/main_duplicate_option.rs`

@@ -2,11 +2,36 @@
 
 ## Unreleased
 
-- `Failure::Crash { signal, code }` and `Failure::Timeout { limit }`
-  variants on `search::Failure`, with `same_kind` matching crashes by
-  signal and exit code and timeouts with each other, and report
-  formatting for Unix signals, Windows NTSTATUS crash codes and
-  timeouts (foundation for phase 9's process mode).
+- Opt-in process mode for `minigun::main!` targets (`--worker-mode
+  threads|processes`, `--attempt-timeout SECONDS`, and optional
+  `processes = true` / `attempt_timeout = SECONDS` in `main!`, backed by
+  `run::MainOptions` and `run::main_with_options`, keeping `run::main`
+  and `run::main_with` unchanged):
+  - Evaluates each property in a freshly spawned worker copy of the test
+    binary over std-only unsafe-free IPC (private `0700` Unix domain
+    sockets on Unix with `/tmp` fallback under the macOS `sun_path`
+    limit; loopback TCP with `TCP_NODELAY` on Windows; `stdin` 128-bit
+    auth token handshake, no environment variables).
+  - Catches, classifies and shrinks process-ending failures (`abort`,
+    stack overflow, `exit`, FFI segfaults) and per-attempt timeouts in
+    `O(1)` per shrink respawn by restoring the failing draw's 256-bit
+    `Rng` state, and recovers in-process non-crash shrinking when a
+    shrink candidate crashes or hangs.
+  - Adds `Failure::Crash { signal, code }` and
+    `Failure::Timeout { limit }` variants on `search::Failure`, with
+    `same_kind` matching crashes by signal and exit code and timeouts
+    with each other, and report formatting for Unix signals, Windows
+    `NTSTATUS` crash codes and sub-second timeouts.
+  - Captures worker `stdout` and `stderr`, suppresses them on pass (even
+    under `--nocapture`), and displays a 16 KiB UTF-8-boundary tail on
+    failure/error in the rich and quiet reports only (v3.0 JSON schema
+    unchanged).
+  - Tracks temporary filesystem fixtures immediately after directory
+    creation so crashed or timed-out workers leak no temporary
+    directories.
+  - `--worker-mode threads` overrides `processes = true` cleanly for
+    debugging; `--attempt-timeout` is strictly opt-in and refused without
+    process mode or with `--examples`.
 
 ## 0.4.0 (2026-12-08)
 

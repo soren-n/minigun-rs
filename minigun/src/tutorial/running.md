@@ -224,6 +224,69 @@ go in a module of the target that `main!` does not list.
 minigun-py's selection of the properties a change can affect has no
 counterpart in this version.
 
+## Process isolation and timeouts
+
+By default, [`main!`](crate::main!) evaluates properties on worker threads.
+A panic inside a law is caught and shrunk, but a failure that terminates
+the process --- `std::process::abort()`, a stack overflow, a double panic,
+`std::process::exit()`, or a segfault in FFI code --- ends the whole test
+binary.
+
+Passing `--worker-mode processes` runs each property in a freshly spawned
+worker copy of the test binary instead:
+
+```sh
+cargo test --test props -- --worker-mode processes
+```
+
+To catch hangs (infinite loops or deadlocks), add an explicit per-attempt
+timeout in seconds:
+
+```sh
+cargo test --test props -- --worker-mode processes --attempt-timeout 2
+```
+
+To opt a target into process mode by default so plain `cargo test` and
+cargo-nextest isolate its properties without extra flags, pass
+`processes = true` (and optionally `attempt_timeout = SECONDS`) to
+[`main!`](crate::main!):
+
+```rust,ignore
+minigun::main!(
+    time_budget = 30,
+    processes = true,
+    attempt_timeout = 2,
+    modules = [ffi_tests],
+);
+```
+
+`--worker-mode threads` overrides `processes = true` on the command line
+(and drops any default `attempt_timeout`), so you can still attach a
+debugger to a process-mode target. `--attempt-timeout` is strictly opt-in:
+it is refused without process mode and refused with `--examples`.
+
+In process mode:
+
+- Crashes and timeouts are reported with their signal, exit status (with
+  Windows `NTSTATUS` names when known), or timeout duration, and shrunk
+  just like ordinary counterexamples: only candidates failing in the same
+  way (same signal and exit code, or another timeout) are accepted.
+- Each property starts in a fresh process, isolating process-global state
+  (working directory, environment, FFI globals) between properties.
+- Each worker's `stdout` and `stderr` are captured, suppressed when the
+  property holds (even under `--nocapture`), and shown on failure (tail-capped
+  at 16 KiB) in the rich and quiet reports; the JSON report schema is
+  unchanged. Flush buffered `stdout` before an intentional `abort()` if
+  you want buffered output to appear in the capture.
+- Temporary filesystem fixtures created by a worker (including one that
+  aborts or times out) are still removed when the run ends.
+
+Process mode has a few documented limits: module `spec()` builders still
+run in the parent process for discovery and must remain pure;
+[`check`](crate::check) stays in-process (libtest owns `main`);
+`panic = "unwind"` remains required; and grandchild processes spawned by a
+law are not killed automatically when a worker is killed.
+
 ## Measuring coverage
 
 The runner is an ordinary test binary, so

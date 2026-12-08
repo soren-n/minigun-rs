@@ -455,10 +455,68 @@ mod subprocess_checks {
         );
     }
 
+    fn check_cli_overrides() {
+        // --worker-mode=threads overrides processes = true (drops the default
+        // attempt_timeout cleanly, and runs in-process so passing stdout is
+        // NOT suppressed).
+        let threaded = run_self(&[
+            "--modules=output_check",
+            "--worker-mode=threads",
+            "--output=quiet",
+            "--seed=7",
+        ]);
+        assert!(threaded.status.success());
+        let threaded_out = String::from_utf8_lossy(&threaded.stdout);
+        assert!(
+            threaded_out.contains("MINIGUN_PASS_STDOUT_SENTINEL"),
+            "expected thread mode to print passing stdout:\n{threaded_out}"
+        );
+
+        // --attempt-timeout overrides the main! default (0.25s) on a processes
+        // target; use a longer distinct timeout (0.5s) for CI headroom.
+        let custom_to = run_self(&[
+            "--modules=crashes",
+            "--select=hang timeout on large input",
+            "--attempt-timeout=0.5",
+            "--output=json",
+            "--seed=19",
+        ]);
+        assert!(custom_to.status.success());
+        let json = String::from_utf8(custom_to.stdout).expect("utf8");
+        assert!(json.contains("timed out after 0.5s"), "{json}");
+
+        // --worker-mode=threads with explicit --attempt-timeout is refused.
+        let bad = run_self(&[
+            "--modules=output_check",
+            "--worker-mode=threads",
+            "--attempt-timeout=1",
+        ]);
+        assert_eq!(bad.status.code(), Some(2));
+        let bad_err = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            bad_err
+                .contains("--attempt-timeout requires --worker-mode processes"),
+            "{bad_err}"
+        );
+
+        // --examples works on a processes = true target, while refusing
+        // explicit --worker-mode / --attempt-timeout.
+        let ex_ok =
+            run_self(&["--modules=output_check", "--examples=1", "--seed=7"]);
+        assert!(ex_ok.status.success());
+        let ex_bad = run_self(&[
+            "--modules=output_check",
+            "--examples=1",
+            "--worker-mode=processes",
+        ]);
+        assert_eq!(ex_bad.status.code(), Some(2));
+    }
+
     pub fn run_all() {
         check_json_and_parallel();
         check_output_capture();
         check_generator_crash_and_fixtures_and_regressions();
+        check_cli_overrides();
     }
 }
 
@@ -484,8 +542,11 @@ fn main() -> ExitCode {
                     | "-m"
                     | "--select"
                     | "-k"
+                    | "--examples"
+                    | "-e"
             ) || a.starts_with("--modules=")
                 || a.starts_with("--select=")
+                || a.starts_with("--examples=")
         });
 
     let default_modules: &[Module] = &[

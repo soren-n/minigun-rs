@@ -1,0 +1,8 @@
+error[E0308]: mismatched types
+ --> tests/ui/main_processes_mismatched.rs:8:45
+  |
+8 | minigun::main!(time_budget = 1, processes = "yes", modules = [arithmetic]);
+  | --------------------------------------------^^^^^-------------------------
+  | |                                           |
+  | |                                           expected `bool`, found `&str`
+  | expected due to this
