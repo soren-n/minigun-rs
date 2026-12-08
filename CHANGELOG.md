@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Repeatable microbenchmarks (`tools/bench/`) and mutation testing harness
+  (`tools/mutate.py`):
+  - `tools/bench/` is a standalone std-only Rust benchmark crate covering
+    `rng`, `draw`, `shrink`, `attempts`, and `stateful` families, printing
+    median rates and latencies and optionally persisting JSON results to
+    `--out DIR` outside the repository.
+  - `tools/mutate.py` drives `cargo-mutants` against `tests/self` (or
+    `--suite lib` / `--suite process`), enforcing via Cargo's
+    `--config target.<triple>.runner=[...]` array that a mutant survives
+    only when BOTH the process exits 0 AND its JSON report records
+    `overall_success == true`, `total_failed == 0`, and
+    `total_passed == total_tests` matching the unmutated baseline count.
 - Runtime-agnostic async laws and optional ecosystem Cargo features
   (`default = []`, keeping the core crate std-only with zero extra
   runtime dependencies):

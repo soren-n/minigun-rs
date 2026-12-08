@@ -987,10 +987,7 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
 
 ## Deferred
 
-- Benchmarks. Mutation testing with cargo-mutants: as with minigun-py's
-  `scripts/mutate.py`, the exit code is computed by the code under test,
-  so a mutant survives only when the JSON report also says every property
-  passed.
+(All deferred items from the 0.5.0 plan have been implemented.)
 
 ## Open questions (decide in their phase)
 

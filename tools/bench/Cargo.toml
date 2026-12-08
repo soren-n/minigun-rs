@@ -1,0 +1,19 @@
+# Repeatable microbenchmarks for minigun: its own workspace so it adds zero
+# dependencies or compile overhead to minigun's workspace.
+[package]
+name = "bench"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[workspace]
+
+[dependencies]
+minigun = { path = "../../minigun" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

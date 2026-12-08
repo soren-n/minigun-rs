@@ -45,7 +45,9 @@ jobs:
 
     - name: Check formatting
       if: matrix.lint
-      run: cargo fmt --all --check
+      run: |
+        cargo fmt --all --check
+        cargo fmt --manifest-path tools/bench/Cargo.toml --check
 
     - name: Run clippy
       if: matrix.lint
@@ -109,7 +111,7 @@ jobs:
         cargo test -p minigun --test process -- --output quiet | tee process.log
         grep -qx 'Tests: PASS' process.log
 
-    # The parallel path, and --examples' JSON document, which must parse.
+    # The parallel path, --examples' JSON document, and tools/ checks.
     - name: Run self-tests on worker threads, and --examples
       if: matrix.lint
       shell: bash
@@ -118,6 +120,11 @@ jobs:
         grep -qx 'Tests: PASS' jobs.log
         cargo test -q -p minigun --test self -- -e 1 -o json \
           | python3 -c 'import json, sys; json.load(sys.stdin)'
+        cargo clippy --manifest-path tools/bench/Cargo.toml --all-targets -- -D warnings
+        python3 tools/mutate.py --self-test
+
+    - name: Test benchmark tool
+      run: cargo test --manifest-path tools/bench/Cargo.toml
 
   # Line coverage of the unit tests and the self-tests together, at least
   # 90% (it measured 97.8% when the floor was set). cargo-llvm-cov is

@@ -10,5 +10,9 @@
 /tools/smoke/tests
 /tools/smoke/*.log
 
+# The bench crate's generated files
+/tools/bench/Cargo.lock
+/tools/bench/target
+
 # Minigun test fixtures
 .minigun/
