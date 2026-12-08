@@ -425,7 +425,8 @@ impl Painter {
     /// A panel showing tail-capped `stdout`/`stderr` captured from a failing
     /// process-mode worker.
     pub(crate) fn captured(&self, output: &str) -> String {
-        let trimmed = output.trim_end_matches(['\r', '\n']);
+        let normalized = output.replace("\r\n", "\n").replace('\r', "\n");
+        let trimmed = normalized.trim_end_matches('\n');
         let lines: Vec<Span> = split_lines(trimmed)
             .map(|line| (line, sgr::PLAIN))
             .collect();

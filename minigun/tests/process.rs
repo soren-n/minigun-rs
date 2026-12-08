@@ -14,7 +14,7 @@ use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use minigun::generate::int_range;
+use minigun::generate::{constant, int_range};
 use minigun::run::{MainOptions, Module, main_with_options};
 use minigun::{Spec, conj, fixture, neg, prop};
 
@@ -32,10 +32,10 @@ fn fresh_temp_dir(label: &str) -> PathBuf {
 }
 
 #[inline(never)]
-#[allow(unconditional_recursion)]
+#[allow(unconditional_recursion, clippy::large_stack_arrays)]
 fn overflow_stack(seed: u8) -> u8 {
-    let buf = std::hint::black_box([seed; 4096]);
-    buf[0].wrapping_add(overflow_stack(buf[4095]))
+    let buf = std::hint::black_box([seed; 65536]);
+    buf[0].wrapping_add(overflow_stack(buf[65535]))
 }
 
 mod crashes {
@@ -180,7 +180,7 @@ mod output_check {
 mod failing_fixture {
     use std::io::Write as _;
 
-    use super::{Spec, conj, int_range, prop};
+    use super::{Duration, Spec, conj, constant, fixture, int_range, prop};
 
     pub fn spec() -> Spec {
         conj![
@@ -194,6 +194,33 @@ mod failing_fixture {
                 true
             })
             .attempts(100),
+            prop(
+                "failing crash with large output",
+                constant(1),
+                |_: i32| -> bool {
+                    println!("MINIGUN_TRUNC_HEAD_SENTINEL");
+                    let line = "x".repeat(60);
+                    for i in 0..400 {
+                        println!("{i:04}: {line}");
+                    }
+                    println!("MINIGUN_TRUNC_TAIL_SENTINEL");
+                    let _ = std::io::stdout().flush();
+                    std::process::abort();
+                },
+            )
+            .attempts(1),
+            prop("fixture cleanup on timeout", int_range(0, 3), |x: i32| {
+                let dir = fixture::temporary_path().expect("temp fixture");
+                std::fs::write(dir.join("hang.txt"), format!("{x}"))
+                    .expect("write hang marker");
+                if x >= 2 {
+                    loop {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                true
+            },)
+            .attempts(20),
             prop(
                 "generator crash fails with error",
                 int_range(0, 20).map(|x| {
@@ -260,7 +287,7 @@ mod subprocess_checks {
 
         let hang = test_block(json, "hang timeout on large input");
         assert!(hang.contains("\"_0\": \"6\""), "{hang}");
-        assert!(hang.contains("timed out after 0.25s"), "{hang}");
+        assert!(hang.contains("timed out after 0.5s"), "{hang}");
         assert!(hang.contains("\"minimal\": true"), "{hang}");
 
         let non_crash =
@@ -378,6 +405,65 @@ mod subprocess_checks {
         );
     }
 
+    fn check_output_truncation() {
+        let trunc_rich = run_self(&[
+            "--modules=failing_fixture",
+            "--select=failing crash with large output",
+            "--output=rich",
+            "--color=never",
+            "--seed=19",
+        ]);
+        assert!(!trunc_rich.status.success());
+        let trunc_rich_out = String::from_utf8_lossy(&trunc_rich.stdout);
+        assert!(
+            trunc_rich_out.contains("... (output truncated to last 16 KiB)"),
+            "{trunc_rich_out}"
+        );
+        assert!(
+            trunc_rich_out.contains("MINIGUN_TRUNC_TAIL_SENTINEL"),
+            "{trunc_rich_out}"
+        );
+        assert!(
+            !trunc_rich_out.contains("MINIGUN_TRUNC_HEAD_SENTINEL"),
+            "{trunc_rich_out}"
+        );
+
+        let trunc_quiet = run_self(&[
+            "--modules=failing_fixture",
+            "--select=failing crash with large output",
+            "--output=quiet",
+            "--seed=19",
+        ]);
+        assert!(!trunc_quiet.status.success());
+        let trunc_quiet_out = String::from_utf8_lossy(&trunc_quiet.stdout);
+        assert!(
+            trunc_quiet_out.contains("... (output truncated to last 16 KiB)"),
+            "{trunc_quiet_out}"
+        );
+        assert!(
+            trunc_quiet_out.contains("MINIGUN_TRUNC_TAIL_SENTINEL"),
+            "{trunc_quiet_out}"
+        );
+        assert!(
+            !trunc_quiet_out.contains("MINIGUN_TRUNC_HEAD_SENTINEL"),
+            "{trunc_quiet_out}"
+        );
+
+        let trunc_json = run_self(&[
+            "--modules=failing_fixture",
+            "--select=failing crash with large output",
+            "--output=json",
+            "--seed=19",
+        ]);
+        assert!(!trunc_json.status.success());
+        let trunc_json_out = String::from_utf8_lossy(&trunc_json.stdout);
+        assert!(
+            !trunc_json_out.contains("MINIGUN_TRUNC_TAIL_SENTINEL")
+                && !trunc_json_out.contains("output truncated"),
+            "JSON schema must not include captured output:\n{trunc_json_out}"
+        );
+    }
+
     fn check_generator_crash_and_fixtures_and_regressions() {
         let gen_crash = run_self(&[
             "--modules=failing_fixture",
@@ -422,6 +508,36 @@ mod subprocess_checks {
             count_entries(&temp_root) + count_entries(&sub_temp_root);
         let _ = fs::remove_dir_all(&workdir);
         assert_eq!(leftover, 0, "temporary fixtures leaked after crash");
+
+        let timeout_dir = fresh_temp_dir("timeout-fixtures");
+        let exe = std::env::current_exe().expect("current_exe");
+        let fix_to = Command::new(exe)
+            .current_dir(&timeout_dir)
+            .args([
+                "--modules=failing_fixture",
+                "--select=fixture cleanup on timeout",
+                "--output=quiet",
+                "--seed=19",
+            ])
+            .output()
+            .expect("spawn timeout fixture test");
+        assert!(
+            !fix_to.status.success(),
+            "expected timeout property to fail:\n{}",
+            String::from_utf8_lossy(&fix_to.stdout)
+        );
+        let timeout_out = String::from_utf8_lossy(&fix_to.stdout);
+        assert!(
+            timeout_out.contains("timed out after 0.5s"),
+            "{timeout_out}"
+        );
+        let timeout_leftover =
+            count_entries(&timeout_dir.join(".minigun").join("temporary"));
+        let _ = fs::remove_dir_all(&timeout_dir);
+        assert_eq!(
+            timeout_leftover, 0,
+            "temporary fixtures leaked after timeout"
+        );
 
         let reg_dir = fresh_temp_dir("regressions");
         let reg_arg = format!("--regressions={}", reg_dir.display());
@@ -472,18 +588,18 @@ mod subprocess_checks {
             "expected thread mode to print passing stdout:\n{threaded_out}"
         );
 
-        // --attempt-timeout overrides the main! default (0.25s) on a processes
-        // target; use a longer distinct timeout (0.5s) for CI headroom.
+        // --attempt-timeout overrides the main! default (0.5s) on a processes
+        // target; use a distinct timeout (0.35s) and verify the report.
         let custom_to = run_self(&[
             "--modules=crashes",
             "--select=hang timeout on large input",
-            "--attempt-timeout=0.5",
+            "--attempt-timeout=0.35",
             "--output=json",
             "--seed=19",
         ]);
         assert!(custom_to.status.success());
         let json = String::from_utf8(custom_to.stdout).expect("utf8");
-        assert!(json.contains("timed out after 0.5s"), "{json}");
+        assert!(json.contains("timed out after 0.35s"), "{json}");
 
         // --worker-mode=threads with explicit --attempt-timeout is refused.
         let bad = run_self(&[
@@ -515,6 +631,7 @@ mod subprocess_checks {
     pub fn run_all() {
         check_json_and_parallel();
         check_output_capture();
+        check_output_truncation();
         check_generator_crash_and_fixtures_and_regressions();
         check_cli_overrides();
     }
@@ -563,7 +680,7 @@ fn main() -> ExitCode {
     } else {
         default_modules
     };
-    let options = MainOptions::new().processes(true).attempt_timeout(0.25);
+    let options = MainOptions::new().processes(true).attempt_timeout(0.5);
     let code = main_with_options(modules, 30.0, &options);
     if code == ExitCode::SUCCESS && run_subchecks {
         subprocess_checks::run_all();

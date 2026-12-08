@@ -192,39 +192,67 @@ fn accept_authenticated(
         if cancelled.load(Ordering::Relaxed) {
             return Err(AcceptError::Cancelled);
         }
-        if let Some(stream) = listener.try_accept().map_err(AcceptError::Io)? {
-            let mut reader = LineReader::new(stream);
-            let auth_dl = deadline.min(Instant::now() + AUTH_LINE_TIMEOUT);
-            match reader.read_line_until(Some(auth_dl), Some(cancelled)) {
-                Ok(ReadLine::Line(line)) if line == expected_token => {
-                    return Ok(reader);
-                }
-                Ok(ReadLine::Cancelled) => {
-                    return Err(AcceptError::Cancelled);
-                }
-                Ok(ReadLine::TimedOut) if Instant::now() >= deadline => {
-                    return Err(AcceptError::Timeout);
-                }
-                // Wrong token, stray silent peer, or broken connection: drop
-                // it, check whether our child exited, and keep waiting.
-                Ok(ReadLine::Line(_) | ReadLine::Eof | ReadLine::TimedOut)
-                | Err(_) => {
-                    if let Some(status) =
-                        child.try_wait().map_err(AcceptError::Io)?
-                    {
-                        return Err(AcceptError::Exited(status));
+        match listener.try_accept() {
+            Ok(Some(stream)) => {
+                let mut reader = LineReader::new(stream);
+                let auth_dl = deadline.min(Instant::now() + AUTH_LINE_TIMEOUT);
+                match reader.read_line_until(Some(auth_dl), Some(cancelled)) {
+                    Ok(ReadLine::Line(line)) if line == expected_token => {
+                        return Ok(reader);
+                    }
+                    Ok(ReadLine::Cancelled) => {
+                        return Err(AcceptError::Cancelled);
+                    }
+                    // Wrong token, stray silent peer, or broken connection:
+                    // drop it, check child exit and overall deadline, and keep
+                    // waiting.
+                    Ok(
+                        ReadLine::Line(_) | ReadLine::Eof | ReadLine::TimedOut,
+                    )
+                    | Err(_) => {
+                        if let Some(status) =
+                            child.try_wait().map_err(AcceptError::Io)?
+                        {
+                            return Err(AcceptError::Exited(status));
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(AcceptError::Timeout);
+                        }
                     }
                 }
             }
-        } else {
-            if let Some(status) = child.try_wait().map_err(AcceptError::Io)? {
-                return Err(AcceptError::Exited(status));
+            Ok(None) => {
+                if let Some(status) =
+                    child.try_wait().map_err(AcceptError::Io)?
+                {
+                    return Err(AcceptError::Exited(status));
+                }
+                if Instant::now() >= deadline {
+                    return Err(AcceptError::Timeout);
+                }
+                thread::sleep(Duration::from_millis(sleep_ms));
+                sleep_ms = (sleep_ms * 2).min(10);
             }
-            if Instant::now() >= deadline {
-                return Err(AcceptError::Timeout);
+            // A stray peer reset between accept() and socket option setup:
+            // ignore it instead of failing the worker spawn.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::InvalidInput
+                ) =>
+            {
+                if let Some(status) =
+                    child.try_wait().map_err(AcceptError::Io)?
+                {
+                    return Err(AcceptError::Exited(status));
+                }
+                if Instant::now() >= deadline {
+                    return Err(AcceptError::Timeout);
+                }
             }
-            thread::sleep(Duration::from_millis(sleep_ms));
-            sleep_ms = (sleep_ms * 2).min(10);
+            Err(error) => return Err(AcceptError::Io(error)),
         }
     }
 }
@@ -524,7 +552,9 @@ fn drive_initial_run(
     let mut step_started = Instant::now();
 
     loop {
-        let attempt_dl = ctx.attempt_timeout.map(|lim| step_started + lim);
+        let attempt_dl = ctx
+            .attempt_timeout
+            .and_then(|lim| step_started.checked_add(lim));
         let active_shrink_dl = match &phase {
             RunState::ShrinkingNonCrash(resume)
                 if resume.running_shrink.is_some() =>
@@ -1202,7 +1232,9 @@ fn run_shrink_worker(
     let mut accepted_in_worker = false;
 
     loop {
-        let attempt_dl = ctx.attempt_timeout.map(|lim| step_started + lim);
+        let attempt_dl = ctx
+            .attempt_timeout
+            .and_then(|lim| step_started.checked_add(lim));
         // Only apply shrink_deadline once Node has been rendered and a
         // candidate is actively running, so a zero-budget final render worker
         // still gets to emit Node + ShrinkDone cleanly.

@@ -563,6 +563,9 @@ fn positive_seconds(
     if duration.is_zero() {
         return Err(positive());
     }
+    if Instant::now().checked_add(duration).is_none() {
+        return Err(format!("{flag} is too long, got {text}"));
+    }
     Ok(duration)
 }
 
@@ -1106,6 +1109,10 @@ pub fn main_with_options(
         assert!(
             !duration.is_zero(),
             "main!'s attempt_timeout must be a positive number of seconds, got {seconds}"
+        );
+        assert!(
+            Instant::now().checked_add(duration).is_some(),
+            "main!'s attempt_timeout is too long, got {seconds}"
         );
         duration
     });
@@ -2269,7 +2276,7 @@ mod tests {
                 .unwrap_err()
                 .contains("--worker-mode expects threads or processes")
         );
-        for bad in ["0", "1e-12", "-1", "nan", "inf", "abc"] {
+        for bad in ["0", "1e-12", "1e19", "-1", "nan", "inf", "abc"] {
             assert!(
                 parsed(&[
                     "--worker-mode",

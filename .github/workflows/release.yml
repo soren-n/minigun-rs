@@ -80,6 +80,8 @@ jobs:
         cargo test --workspace --doc
         cargo test -p minigun --test self -- --time-budget 30 | tee self.log
         grep -qx 'Tests: PASS' self.log
+        cargo test -p minigun --test process -- --output quiet | tee process.log
+        grep -qx 'Tests: PASS' process.log
 
     # Both crates at the workspace version: --workspace publishes
     # minigun-macros first, since minigun pins it.

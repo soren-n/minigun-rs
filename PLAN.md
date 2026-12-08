@@ -973,8 +973,18 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
      coverage job running `-p minigun --test process`, consumer smoke test
      covering process mode + crash shrinking + `-r` replay, and tutorial /
      `README.md` / `CHANGELOG.md` updates.
-- Next: step 5 (phase 9 milestone review on a second model and `0.5.0`
-  release prep, after maintainer go-ahead).
+  5. Milestone review on a second model (2026-12-08; 0 High, 1 Medium,
+     4 Low, all addressed): checked `Instant::now().checked_add(duration)`
+     when parsing/configuring `attempt_timeout` and switched worker/supervisor
+     deadline arithmetic to `checked_add`; enforced `accept_authenticated`
+     deadline across rapid stray connections and ignored transient stray peer
+     reset errors; added `tests/process` to `release.yml`; normalized lone
+     `\r` in captured worker output for Rich and Quiet reports; added
+     end-to-end tests for timeout fixture cleanup and >16 KiB output
+     truncation, and enlarged `overflow_stack` frames / increased the
+     integration test's default `attempt_timeout` to 0.5s so Linux CI stack
+     overflows never collide with the hang timer.
+- Next: 0.5.0 release (maintainer's go-ahead).
 
 ## Deferred
 

@@ -236,8 +236,8 @@ fn execute_run(
     let now = Instant::now();
     let allowance = Allowance {
         max_attempts,
-        deadline: deadline.map(|d| now + d),
-        shrink_deadline: shrink_deadline.map(|d| now + d),
+        deadline: deadline.and_then(|d| now.checked_add(d)),
+        shrink_deadline: shrink_deadline.and_then(|d| now.checked_add(d)),
     };
     let mut on_found = |example: &crate::search::CounterExample| {
         let mut stream = writer
@@ -302,7 +302,7 @@ fn execute_shrink(
             return;
         }
     };
-    let deadline = shrink_deadline.map(|d| Instant::now() + d);
+    let deadline = shrink_deadline.and_then(|d| Instant::now().checked_add(d));
     let mut on_node = |args: &str, arguments: &[crate::search::Argument]| {
         let mut stream = writer
             .lock()

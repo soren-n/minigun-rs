@@ -619,7 +619,8 @@ impl Report {
                 if let Some(output) = self.captured.get(&outcome.desc) {
                     let normalized = output
                         .replace("\r\n", "\n")
-                        .trim_end_matches(['\r', '\n'])
+                        .replace('\r', "\n")
+                        .trim_end_matches('\n')
                         .to_string();
                     let _ = write!(
                         text,
@@ -1639,5 +1640,21 @@ mod tests {
             timestamp(UNIX_EPOCH + Duration::new(1_796_649_120, 5_000)),
             "2026-12-07T13:12:00.000005+00:00"
         );
+    }
+
+    #[test]
+    fn captured_output_normalizes_carriage_returns() {
+        let mut report = golden_report();
+        let raw = "step 1\rstep 2\r\nstep 3\r";
+        report.captured.insert("fails 'x'".into(), raw.to_string());
+        let quiet = report.quiet();
+        assert!(quiet.contains("step 1\n    step 2\n    step 3"), "{quiet}");
+        assert!(!quiet.contains('\r'), "raw CR in quiet report:\n{quiet:?}");
+        let rich =
+            super::rich::Painter::detect(super::Color::Never).captured(raw);
+        assert!(rich.contains("step 1"), "{rich}");
+        assert!(rich.contains("step 2"), "{rich}");
+        assert!(rich.contains("step 3"), "{rich}");
+        assert!(!rich.contains('\r'), "raw CR in rich panel:\n{rich:?}");
     }
 }
