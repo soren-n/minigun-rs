@@ -23,6 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::fixture;
+use crate::footprint::{self, LlvmTools};
 use crate::parallel::{Entry, Sink};
 use crate::report::describe_failure_kind;
 use crate::search::{Argument, CounterExample, Failure, Search};
@@ -56,17 +57,54 @@ struct Task {
     allowance: Allowance,
 }
 
+/// Configuration for recording per-property coverage footprints from workers.
+pub(crate) struct FootprintRecorder {
+    pub(crate) tools: LlvmTools,
+    pub(crate) project_root: PathBuf,
+}
+
+/// Coverage footprint data collected during [`evaluate`].
+#[derive(Default)]
+pub(crate) struct ProcessSummary {
+    pub(crate) recorded_files: BTreeMap<String, Vec<String>>,
+    pub(crate) any_profraw: bool,
+    pub(crate) any_no_profraw: bool,
+    pub(crate) footprint_errors: Vec<String>,
+}
+
+enum ProfileEnv {
+    Inherit,
+    Discard,
+    File(PathBuf),
+}
+
+enum FootprintCapture {
+    None,
+    NoProfraw,
+    Recorded(Vec<String>),
+    Error(String),
+}
+
 /// What a supervisor thread sends back to the main thread.
 enum Event {
     Found(usize, CounterExample),
-    Done(usize, usize, Box<Outcome>, Option<String>, Vec<PathBuf>),
+    Done(
+        usize,
+        usize,
+        Box<Outcome>,
+        Option<String>,
+        Vec<PathBuf>,
+        FootprintCapture,
+    ),
 }
 
 /// Running worker process paired with its capture file; kills, reaps, and
-/// removes the capture file on drop if not explicitly finished.
+/// removes the capture (and optional `.profraw`) file on drop if not
+/// explicitly finished.
 struct WorkerProcess {
     child: Child,
     capture_path: PathBuf,
+    profraw_path: Option<PathBuf>,
     reaped: bool,
 }
 
@@ -78,6 +116,7 @@ impl WorkerProcess {
         listener: &Listener,
         fixture_root: &Path,
         cancelled: &AtomicBool,
+        profile_env: ProfileEnv,
     ) -> Result<(WorkerProcess, LineReader), SpawnFailure> {
         let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
         let capture_path =
@@ -88,16 +127,29 @@ impl WorkerProcess {
             let _ = fs::remove_file(&capture_path);
             SpawnFailure::Io(error)
         })?;
-        let mut child = ProcessCommand::new(exe)
-            .args(["--minigun-worker", listener.addr()])
+        let mut cmd = ProcessCommand::new(exe);
+        cmd.args(["--minigun-worker", listener.addr()])
             .stdin(Stdio::piped())
             .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file))
-            .spawn()
-            .map_err(|error| {
-                let _ = fs::remove_file(&capture_path);
-                SpawnFailure::Io(error)
-            })?;
+            .stderr(Stdio::from(stderr_file));
+        let profraw_path = match profile_env {
+            ProfileEnv::Inherit => None,
+            ProfileEnv::Discard => {
+                let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+                cmd.env("LLVM_PROFILE_FILE", sink);
+                None
+            }
+            ProfileEnv::File(path) => {
+                // LLVM expands `%` format specifiers in LLVM_PROFILE_FILE.
+                let escaped = path.to_string_lossy().replace('%', "%%");
+                cmd.env("LLVM_PROFILE_FILE", escaped);
+                Some(path)
+            }
+        };
+        let mut child = cmd.spawn().map_err(|error| {
+            let _ = fs::remove_file(&capture_path);
+            SpawnFailure::Io(error)
+        })?;
         let token = auth_token();
         if let Some(mut stdin) = child.stdin.take() {
             let line = format!("{token} {}\n", encode_path(fixture_root));
@@ -106,6 +158,7 @@ impl WorkerProcess {
         let mut process = WorkerProcess {
             child,
             capture_path,
+            profraw_path,
             reaped: false,
         };
         match accept_authenticated(
@@ -129,8 +182,11 @@ impl WorkerProcess {
         }
     }
 
-    /// Reap the child process and read + delete its capture file.
-    fn finish_and_capture(mut self) -> (Option<ExitStatus>, Option<String>) {
+    /// Reap the child process, read + delete its capture file, and return any
+    /// configured `.profraw` path (caller is responsible for removing it).
+    fn finish_with_profraw(
+        mut self,
+    ) -> (Option<ExitStatus>, Option<String>, Option<PathBuf>) {
         let status = if self.reaped {
             None
         } else {
@@ -138,6 +194,16 @@ impl WorkerProcess {
             self.child.wait().ok()
         };
         let captured = read_and_remove_capture(&self.capture_path);
+        let profraw = self.profraw_path.take();
+        (status, captured, profraw)
+    }
+
+    /// Reap the child process and read + delete its capture file.
+    fn finish_and_capture(self) -> (Option<ExitStatus>, Option<String>) {
+        let (status, captured, profraw) = self.finish_with_profraw();
+        if let Some(path) = profraw {
+            let _ = fs::remove_file(path);
+        }
         (status, captured)
     }
 
@@ -147,6 +213,9 @@ impl WorkerProcess {
             self.reaped = true;
             let _ = self.child.kill();
             let _ = self.child.wait();
+        }
+        if let Some(path) = self.profraw_path.take() {
+            let _ = fs::remove_file(path);
         }
         read_and_remove_capture(&self.capture_path)
     }
@@ -160,6 +229,9 @@ impl Drop for WorkerProcess {
             let _ = self.child.wait();
         }
         let _ = fs::remove_file(&self.capture_path);
+        if let Some(path) = self.profraw_path.take() {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -441,6 +513,7 @@ struct SupervisorCtx<'a> {
     fixture_root: &'a Path,
     seed: u64,
     attempt_timeout: Option<Duration>,
+    footprints: Option<&'a FootprintRecorder>,
     cancelled: &'a AtomicBool,
     events: &'a mpsc::Sender<Event>,
 }
@@ -479,16 +552,29 @@ fn run_property(
     ctx: &SupervisorCtx<'_>,
     task: &Task,
     temp_paths: &mut Vec<PathBuf>,
-) -> (Outcome, Option<String>) {
+) -> (Outcome, Option<String>, FootprintCapture) {
     let started = Instant::now();
+    let profile_env = ctx.footprints.map_or(ProfileEnv::Inherit, |_| {
+        let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+        ProfileEnv::File(
+            ctx.listener
+                .scratch_dir()
+                .join(format!("cov-{seq}.profraw")),
+        )
+    });
     let (process, mut reader) = match WorkerProcess::spawn_and_connect(
         ctx.exe,
         ctx.listener,
         ctx.fixture_root,
         ctx.cancelled,
+        profile_env,
     ) {
         Ok(pair) => pair,
-        Err(err) => return spawn_failure_outcome(&task.entry, started, err),
+        Err(err) => {
+            let (outcome, captured) =
+                spawn_failure_outcome(&task.entry, started, err);
+            return (outcome, captured, FootprintCapture::None);
+        }
     };
 
     let now = Instant::now();
@@ -530,10 +616,47 @@ fn run_property(
                 Vec::new(),
             ),
             captured,
+            FootprintCapture::None,
         );
     }
 
-    drive_initial_run(ctx, task, started, process, reader, temp_paths)
+    let mut profraw_done = None;
+    let (outcome, captured) = drive_initial_run(
+        ctx,
+        task,
+        started,
+        process,
+        reader,
+        temp_paths,
+        &mut profraw_done,
+    );
+    let fp = extract_footprint(ctx, profraw_done);
+    (outcome, captured, fp)
+}
+
+fn extract_footprint(
+    ctx: &SupervisorCtx<'_>,
+    profraw: Option<PathBuf>,
+) -> FootprintCapture {
+    let (Some(rec), Some(profraw)) = (ctx.footprints, profraw) else {
+        return FootprintCapture::None;
+    };
+    let exists = fs::metadata(&profraw).is_ok_and(|meta| meta.len() > 0);
+    if !exists {
+        let _ = fs::remove_file(&profraw);
+        return FootprintCapture::NoProfraw;
+    }
+    let result = footprint::extract_covered_files(
+        &rec.tools,
+        ctx.exe,
+        &profraw,
+        &rec.project_root,
+    );
+    let _ = fs::remove_file(&profraw);
+    match result {
+        Ok(files) => FootprintCapture::Recorded(files),
+        Err(error) => FootprintCapture::Error(error.to_string()),
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -544,6 +667,7 @@ fn drive_initial_run(
     process: WorkerProcess,
     mut reader: LineReader,
     temp_paths: &mut Vec<PathBuf>,
+    profraw_out: &mut Option<PathBuf>,
 ) -> (Outcome, Option<String>) {
     let mut phase = RunState::BuildingSpec;
     let mut stale: Vec<Recorded> = Vec::new();
@@ -702,7 +826,8 @@ fn drive_initial_run(
                     }
                 }
                 Ok(WorkerEvent::Done(outcome)) => {
-                    let (_, captured) = process.finish_and_capture();
+                    let (_, captured, profraw) = process.finish_with_profraw();
+                    *profraw_out = profraw;
                     let captured = if outcome.holds { None } else { captured };
                     return (outcome, captured);
                 }
@@ -1170,11 +1295,17 @@ fn run_shrink_worker(
     remaining_shrink: Option<Duration>,
     temp_paths: &mut Vec<PathBuf>,
 ) -> ShrinkStep {
+    let shrink_profile = if ctx.footprints.is_some() {
+        ProfileEnv::Discard
+    } else {
+        ProfileEnv::Inherit
+    };
     let (process, mut reader) = match WorkerProcess::spawn_and_connect(
         ctx.exe,
         ctx.listener,
         ctx.fixture_root,
         ctx.cancelled,
+        shrink_profile,
     ) {
         Ok(pair) => pair,
         Err(SpawnFailure::ExitedBeforeConnect(status, captured)) => {
@@ -1444,6 +1575,7 @@ struct SuperviseConfig {
     exe: PathBuf,
     fixture_root: PathBuf,
     attempt_timeout: Option<Duration>,
+    footprints: Option<Arc<FootprintRecorder>>,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -1474,6 +1606,7 @@ fn supervise(
                         Box::new(outcome),
                         None,
                         Vec::new(),
+                        FootprintCapture::None,
                     ))
                     .is_err()
                 {
@@ -1489,6 +1622,7 @@ fn supervise(
         fixture_root: &config.fixture_root,
         seed: config.seed,
         attempt_timeout: config.attempt_timeout,
+        footprints: config.footprints.as_deref(),
         cancelled: &config.cancelled,
         events,
     };
@@ -1497,14 +1631,16 @@ fn supervise(
             break;
         }
         let mut temp_paths = Vec::new();
-        let (outcome, captured) = run_property(&ctx, &task, &mut temp_paths);
-        if let Err(mpsc::SendError(Event::Done(_, _, _, _, paths))) = events
+        let (outcome, captured, fp) =
+            run_property(&ctx, &task, &mut temp_paths);
+        if let Err(mpsc::SendError(Event::Done(_, _, _, _, paths, _))) = events
             .send(Event::Done(
                 task.index,
                 config.worker,
                 Box::new(outcome),
                 captured,
                 temp_paths,
+                fp,
             ))
         {
             // Main thread dropped its receiver (e.g. unwinding); clean up any
@@ -1538,7 +1674,7 @@ impl Drop for Pool {
             let _ = thread.join();
         }
         for event in self.events.try_iter() {
-            if let Event::Done(_, _, _, _, paths) = event {
+            if let Event::Done(_, _, _, _, paths, _) = event {
                 fixture::adopt(paths);
             }
         }
@@ -1557,27 +1693,30 @@ impl Drop for Pool {
 ///
 /// When `jobs` is zero, `current_exe` cannot be determined, or a supervisor
 /// thread cannot be spawned.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn evaluate(
     seed: u64,
     module_names: &[&'static str],
     entries: &[Entry],
     jobs: usize,
     attempt_timeout: Option<Duration>,
+    footprints: Option<FootprintRecorder>,
     allowance: &mut dyn FnMut(&str) -> Allowance,
     finished: &mut dyn FnMut(&str),
     sink: &mut dyn Sink,
-) {
+) -> ProcessSummary {
     assert!(jobs >= 1, "process evaluation needs a job, got jobs = 0");
     let count = entries.len();
+    let mut summary = ProcessSummary::default();
     if count == 0 {
-        return;
+        return summary;
     }
     let exe = std::env::current_exe().unwrap_or_else(|error| {
         panic!("cannot determine current test binary for process mode: {error}")
     });
     let root = fixture::root();
     let cancelled = Arc::new(AtomicBool::new(false));
+    let footprints = footprints.map(Arc::new);
     let (sender, events) = mpsc::channel();
     let mut pool = Pool {
         cancelled: Arc::clone(&cancelled),
@@ -1594,6 +1733,7 @@ pub(crate) fn evaluate(
             exe: exe.clone(),
             fixture_root: root.clone(),
             attempt_timeout,
+            footprints: footprints.clone(),
             cancelled: Arc::clone(&cancelled),
         };
         let thread = thread::Builder::new()
@@ -1658,15 +1798,35 @@ pub(crate) fn evaluate(
         }
         match pool.events.recv().expect("a supervisor sends each outcome") {
             Event::Found(index, example) => found[index] = Some(example),
-            Event::Done(index, worker, outcome, captured, paths) => {
+            Event::Done(index, worker, outcome, captured, paths, fp) => {
                 fixture::adopt(paths);
                 finished(&entries[index].desc);
+                match fp {
+                    FootprintCapture::None => {}
+                    FootprintCapture::NoProfraw => {
+                        summary.any_no_profraw = true;
+                    }
+                    FootprintCapture::Recorded(files) => {
+                        summary.any_profraw = true;
+                        summary
+                            .recorded_files
+                            .insert(entries[index].desc.clone(), files);
+                    }
+                    FootprintCapture::Error(err) => {
+                        summary.any_profraw = true;
+                        summary.footprint_errors.push(format!(
+                            "Footprint for \"{}\": {err}",
+                            entries[index].desc
+                        ));
+                    }
+                }
                 outcomes[index] = Some((*outcome, captured));
                 idle.push(worker);
             }
         }
     }
     drop(pool);
+    summary
 }
 
 #[cfg(test)]

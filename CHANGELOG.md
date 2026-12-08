@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Change-based selection (`--footprints FILE` / `-f FILE`, `--since REF`,
+  `--changed PATH`), backed by `minigun::footprint` and `minigun::changes`:
+  - Records per-property covered project files via process mode and
+    `-C instrument-coverage` using toolchain-matched `llvm-profdata` and
+    `llvm-cov` (`rustup component add llvm-tools`), with pure-Rust
+    SHA-256 content digests and atomic JSON file persistence.
+  - Uses a std-only Rust skeleton digest (`changes::skeleton_digest`) to
+    distinguish runtime `fn`-body edits from non-body edits (`const`,
+    `static`, `const fn`, signatures, `macro_rules!`, proc-macros) and
+    non-`.rs` files (`Cargo.toml`, `build.rs`), conservatively running
+    every property on non-body edits.
+  - Supports read-only selection on normal (uninstrumented) builds when
+    `--since` or `--changed` is passed, while failing loudly when
+    recording footprints without `-C instrument-coverage` or `llvm-tools`.
+  - Populates `config.changes` in the v3.0 JSON report and prints the
+    selection summary in rich and quiet reports.
 - A search cut short by its deadline now runs at least
   `budget::MINIMUM_BASELINE` (10) non-discarded evaluations (bounded by
   `max_attempts`), instead of stopping after 1, so properties started

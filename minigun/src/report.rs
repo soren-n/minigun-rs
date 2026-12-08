@@ -45,6 +45,7 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::budget::PropertyPlan;
+use crate::footprint::{Changes, Selection};
 use crate::json::Json;
 use crate::search::{Argument, CounterExample, Failure};
 use crate::specify::{Example, Outcome, general};
@@ -553,6 +554,85 @@ impl ModuleReport {
     }
 }
 
+/// Change-selection summary attached to a [`Report`].
+#[derive(Clone, Debug)]
+pub(crate) struct ChangesReport {
+    pub(crate) changes: Changes,
+    pub(crate) selection: Selection,
+    pub(crate) considered: usize,
+    pub(crate) note: Option<String>,
+}
+
+/// Human-readable description of a footprint-based change selection,
+/// matching `minigun-py`'s `describe_changes`.
+#[must_use]
+pub(crate) fn describe_changes(
+    changes: &Changes,
+    selection: &Selection,
+    considered: usize,
+) -> String {
+    let file_count = changes.files.len();
+    let files = format!(
+        "{file_count} {}",
+        if file_count == 1 {
+            "changed file"
+        } else {
+            "changed files"
+        }
+    );
+    let count = selection.selected.len();
+    let verb = if file_count == 1 { "reaches" } else { "reach" };
+    let reach = if count > 0 {
+        format!(
+            "{verb} {count} of {considered} {}",
+            if considered == 1 {
+                "property"
+            } else {
+                "properties"
+            }
+        )
+    } else {
+        format!("{verb} no property")
+    };
+    let mut reasons = Vec::new();
+    if !selection.unrecorded.is_empty() {
+        reasons.push(format!(
+            "{} without a footprint",
+            selection.unrecorded.len()
+        ));
+    }
+    if !selection.stale.is_empty() {
+        reasons.push(format!(
+            "{} whose files changed since recorded",
+            selection.stale.len()
+        ));
+    }
+    let suffix = if reasons.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", reasons.join(", "))
+    };
+    let mut lines = vec![format!(
+        "Changes {}: {files} {reach}{suffix}",
+        changes.source
+    )];
+    if selection.fallback_all && !changes.module_level.is_empty() {
+        let listed: Vec<&str> =
+            changes.module_level.iter().map(String::as_str).collect();
+        lines.push(format!(
+            "Running all properties: non-body changes in {}",
+            listed.join(", ")
+        ));
+    }
+    if !selection.unattributed.is_empty() {
+        lines.push(format!(
+            "No property depends on: {}",
+            selection.unattributed.join(", ")
+        ));
+    }
+    lines.join("\n")
+}
+
 /// A run's outcomes, for the end of every report.
 pub(crate) struct Report {
     pub(crate) seed: u64,
@@ -567,11 +647,14 @@ pub(crate) struct Report {
     /// The regressions file each property's new counterexample was
     /// recorded in, by description.
     pub(crate) recorded: BTreeMap<String, String>,
-    /// Regressions files that could not be written; they fail the run.
+    /// Errors that failed the run outside property outcomes (such as
+    /// regressions or footprints files that could not be written).
     pub(crate) errors: Vec<String>,
     /// Tail-capped worker `stdout`/`stderr` captured from failing properties
     /// in process mode, by description (omitted from JSON reports).
     pub(crate) captured: BTreeMap<String, String>,
+    /// Change-selection details when `--since` or `--changed` was given.
+    pub(crate) changes: Option<ChangesReport>,
 }
 
 impl Report {
@@ -599,8 +682,20 @@ impl Report {
     /// reproduce it, and the run's seed.
     pub(crate) fn quiet(&self) -> String {
         let holds = self.holds();
-        let mut text =
-            format!("Tests: {}", if holds { "PASS" } else { "FAIL" });
+        let mut text = String::new();
+        if let Some(ch) = &self.changes {
+            text.push_str(&describe_changes(
+                &ch.changes,
+                &ch.selection,
+                ch.considered,
+            ));
+            text.push('\n');
+            if let Some(note) = &ch.note {
+                text.push_str(note);
+                text.push('\n');
+            }
+        }
+        let _ = write!(text, "Tests: {}", if holds { "PASS" } else { "FAIL" });
         if holds {
             return text;
         }
@@ -671,7 +766,10 @@ impl Report {
                                 .collect(),
                         ),
                     ),
-                    ("changes".into(), Json::Null),
+                    (
+                        "changes".into(),
+                        self.changes.as_ref().map_or(Json::Null, changes_json),
+                    ),
                 ]),
             ),
             (
@@ -823,6 +921,49 @@ impl Report {
             ),
         ])
     }
+}
+
+fn changes_json(ch: &ChangesReport) -> Json {
+    Json::Object(vec![
+        ("unimported".into(), Json::Array(Vec::new())),
+        ("imported_every".into(), Json::Null),
+        ("source".into(), Json::Str(ch.changes.source.clone())),
+        (
+            "files".into(),
+            Json::Array(
+                ch.changes.files.iter().cloned().map(Json::Str).collect(),
+            ),
+        ),
+        (
+            "module_level".into(),
+            Json::Array(
+                ch.changes
+                    .module_level
+                    .iter()
+                    .cloned()
+                    .map(Json::Str)
+                    .collect(),
+            ),
+        ),
+        ("considered".into(), Json::count(ch.considered)),
+        ("selected".into(), Json::count(ch.selection.selected.len())),
+        (
+            "unrecorded".into(),
+            Json::count(ch.selection.unrecorded.len()),
+        ),
+        ("stale".into(), Json::count(ch.selection.stale.len())),
+        (
+            "unattributed".into(),
+            Json::Array(
+                ch.selection
+                    .unattributed
+                    .iter()
+                    .cloned()
+                    .map(Json::Str)
+                    .collect(),
+            ),
+        ),
+    ])
 }
 
 /// Drawn arguments as a JSON object of their texts by parameter name:
@@ -1111,6 +1252,7 @@ mod tests {
             )]),
             errors: Vec::new(),
             captured: BTreeMap::new(),
+            changes: None,
         }
     }
 
@@ -1656,5 +1798,45 @@ mod tests {
         assert!(rich.contains("step 2"), "{rich}");
         assert!(rich.contains("step 3"), "{rich}");
         assert!(!rich.contains('\r'), "raw CR in rich panel:\n{rich:?}");
+    }
+
+    #[test]
+    fn changes_report_formats_quiet_and_json() {
+        use std::collections::BTreeSet;
+        let mut report = golden_report();
+        let changes = super::Changes::new(
+            BTreeSet::from(["src/a.rs".into(), "src/unused.rs".into()]),
+            BTreeSet::new(),
+            "since main",
+        );
+        let selection = super::Selection {
+            selected: BTreeSet::from(["holds".into()]),
+            unrecorded: BTreeSet::new(),
+            stale: BTreeSet::new(),
+            unattributed: vec!["src/unused.rs".into()],
+            fallback_all: false,
+        };
+        report.changes = Some(super::ChangesReport {
+            changes,
+            selection,
+            considered: 3,
+            note: Some("Footprints not updated".into()),
+        });
+        let quiet = report.quiet();
+        assert!(
+            quiet.contains(
+                "Changes since main: 2 changed files reach 1 of 3 properties"
+            ),
+            "{quiet}"
+        );
+        assert!(
+            quiet.contains("No property depends on: src/unused.rs"),
+            "{quiet}"
+        );
+        assert!(quiet.contains("Footprints not updated"), "{quiet}");
+        let json = report.json(UNIX_EPOCH, Duration::from_secs(1));
+        assert!(json.contains("\"source\": \"since main\""), "{json}");
+        assert!(json.contains("\"considered\": 3"), "{json}");
+        assert!(json.contains("\"selected\": 1"), "{json}");
     }
 }

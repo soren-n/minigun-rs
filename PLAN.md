@@ -221,7 +221,7 @@ model:
 | `canonical.py`              | none                        | `Debug` is deterministic apart from hash collections and user impls that print addresses |
 | `stateful.py`               | `stateful.rs`               | API shape decided in phase 7 |
 | `fixture.py`                | `fixture.rs`                | Temporary and permanent directories under `.minigun` |
-| `footprint.py`, `changes.py`| none                        | Deferred |
+| `footprint.py`, `changes.py`| `footprint.rs`, `changes.rs`| Per-property `-C instrument-coverage` footprints via process mode + git `--since` / `--changed` |
 
 ## API sketch
 
@@ -987,9 +987,6 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
 
 ## Deferred
 
-- Change-based selection (footprints, `--since`, `--changed`). Rust has no
-  `sys.monitoring`; the counterpart is per-property coverage counters
-  from `-C instrument-coverage` builds. Needs a spike.
 - Async laws; dates behind a `jiff` or `chrono` feature; a `rand_core`
   feature for the `Rng` given to laws; interop with the `arbitrary` crate.
 - Benchmarks. Mutation testing with cargo-mutants: as with minigun-py's

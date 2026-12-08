@@ -82,8 +82,10 @@ extern crate self as minigun;
 
 pub mod budget;
 pub mod cardinality;
+pub mod changes;
 pub mod fixture;
 pub mod float;
+pub mod footprint;
 pub mod generate;
 pub mod integer;
 mod json;

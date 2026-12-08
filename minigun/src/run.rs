@@ -33,8 +33,8 @@
 //!   tests it with ([`first_arguments`](crate::specify::first_arguments)),
 //!   without evaluating any law, as text or, under `-o json`, a JSON
 //!   document; `--time-budget`, `--jobs`, `--regressions`, `--verbose`,
-//!   `--worker-mode` and `--attempt-timeout` are refused with it, as
-//!   they are about running tests;
+//!   `--worker-mode`, `--attempt-timeout`, `--footprints`, `--since` and
+//!   `--changed` are refused with it, as they are about running tests;
 //! - `-r`, `--regressions DIR`: replay the counterexamples recorded in
 //!   `DIR/<module>.json` (see [`regressions`])
 //!   before each property's own attempts, and record the counterexample
@@ -62,6 +62,18 @@
 //!   mode. Strictly opt-in: refused without process mode and refused
 //!   with `--examples`. Overrides `attempt_timeout` in
 //!   [`main!`](crate::main!);
+//! - `-f`, `--footprints FILE`: record per-property covered project files
+//!   in `FILE` (see [`footprint`]) using process mode, `-C
+//!   instrument-coverage` and rustup's `llvm-tools` component. Defaults
+//!   `--worker-mode` to `processes` unless `--worker-mode threads` is
+//!   explicitly passed with `--since`/`--changed` (read-only selection);
+//!   refused with `--examples`, `--list` and `--list-modules`;
+//! - `--since REF`: run only properties reached by git changes since the
+//!   merge base of `REF` and `HEAD` (see [`changes`]). Mutually exclusive
+//!   with `--changed`; requires `--footprints`;
+//! - `--changed PATH`: run only properties reached by `PATH` (repeatable;
+//!   `-` reads paths from stdin). Mutually exclusive with `--since`;
+//!   requires `--footprints`;
 //! - `-l`, `--list-modules`: list the modules and exit;
 //! - `-v`, `--version`: print minigun's version, `Minigun X.Y.Z`, as
 //!   minigun-py's, and exit.
@@ -111,22 +123,26 @@
 //! before it starts are printed as text whatever the report.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::io::BufRead as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::budget::{PropertyPlan, TimeBudget, baseline_attempts, plan};
+use crate::changes;
 use crate::fixture;
+use crate::footprint::{self, Footprint};
 use crate::parallel;
-use crate::process;
+use crate::process::{self, FootprintRecorder, ProcessSummary};
 use crate::regressions::{self, Regression, RegressionsError};
 use crate::report::{
-    Color, ModuleReport, Output, Painter, Report, arguments_text,
-    describe_found, describe_outcome, describe_path, examples_json,
-    examples_text, exception_text, format_distribution, indent, short_of_limit,
+    ChangesReport, Color, ModuleReport, Output, Painter, Report,
+    arguments_text, describe_changes, describe_found, describe_outcome,
+    describe_path, examples_json, examples_text, exception_text,
+    format_distribution, indent, short_of_limit,
 };
 use crate::search::CounterExample;
 use crate::specify::{
@@ -198,6 +214,13 @@ struct Settings {
     worker_mode: Option<WorkerMode>,
     /// `--attempt-timeout`: per-attempt timeout in process mode.
     attempt_timeout: Option<Duration>,
+    /// `--footprints`: JSON file recording which project files each property
+    /// runs.
+    footprints: Option<PathBuf>,
+    /// `--since`: git reference for change-based selection.
+    since: Option<String>,
+    /// `--changed`: explicitly listed changed file paths (`-` reads stdin).
+    changed: Option<Vec<String>>,
 }
 
 /// The harness's usage, printed for `--help` and after an argument
@@ -230,6 +253,13 @@ Options:
                              captures output)
       --attempt-timeout SEC  kill and shrink an evaluation after SEC
                              seconds (requires --worker-mode processes)
+  -f, --footprints FILE      record per-property project file footprints in
+                             FILE (requires -C instrument-coverage and
+                             rustup's llvm-tools component)
+      --since REF            run only properties reached by git changes
+                             since REF (requires --footprints)
+      --changed PATH         run only properties reached by PATH (repeatable;
+                             '-' reads paths from stdin; requires --footprints)
   -l, --list-modules         list the modules and exit
   -v, --version              print minigun's version and exit
   -h, --help                 print this help
@@ -266,6 +296,7 @@ enum Parsed {
 
 /// Parse the harness's arguments, `default_budget` seconds unless
 /// `--time-budget` overrides it.
+#[allow(clippy::too_many_lines)]
 fn parse(
     args: impl IntoIterator<Item = String>,
     default_budget: f64,
@@ -323,6 +354,33 @@ fn parse(
                     );
                 }
                 settings.regressions = Some(PathBuf::from(text));
+            }
+            "-f" | "--footprints" => {
+                let text = value("--footprints")?;
+                if text.is_empty() {
+                    return Err(
+                        "--footprints expects a file path, got ''".to_string()
+                    );
+                }
+                settings.footprints = Some(PathBuf::from(text));
+            }
+            "--since" => {
+                let text = value("--since")?;
+                if text.is_empty() {
+                    return Err(
+                        "--since expects a git reference, got ''".to_string()
+                    );
+                }
+                settings.since = Some(text);
+            }
+            "--changed" => {
+                let text = value("--changed")?;
+                if text.is_empty() {
+                    return Err(
+                        "--changed expects a file path, got ''".to_string()
+                    );
+                }
+                settings.changed.get_or_insert_with(Vec::new).push(text);
             }
             "-o" | "--output" | "-j" | "--jobs" | "-e" | "--examples"
             | "--color" | "--worker-mode" | "--attempt-timeout" => {
@@ -413,6 +471,9 @@ fn check_examples(
         ("--verbose", settings.verbose),
         ("--worker-mode", settings.worker_mode.is_some()),
         ("--attempt-timeout", settings.attempt_timeout.is_some()),
+        ("--footprints", settings.footprints.is_some()),
+        ("--since", settings.since.is_some()),
+        ("--changed", settings.changed.is_some()),
     ]
     .into_iter()
     .filter_map(|(flag, given)| given.then_some(flag))
@@ -453,6 +514,16 @@ fn check_combination(
     if let (Some(flag), Some(_)) = (listing, settings.examples) {
         return Err(format!("{flag} takes no --examples"));
     }
+    if settings.since.is_some() && settings.changed.is_some() {
+        return Err(
+            "--since and --changed cannot be given together".to_string()
+        );
+    }
+    if (settings.since.is_some() || settings.changed.is_some())
+        && settings.footprints.is_none()
+    {
+        return Err("--since and --changed require --footprints".to_string());
+    }
     let patterns = settings.select.iter().chain(filters).chain(&settings.skip);
     if patterns.into_iter().any(String::is_empty) {
         return Err("an empty pattern or filter would select every property"
@@ -461,11 +532,12 @@ fn check_combination(
     let selecting = !(filters.is_empty()
         && settings.select.is_empty()
         && settings.skip.is_empty()
-        && settings.modules.is_empty());
+        && settings.modules.is_empty()
+        && settings.footprints.is_none());
     match listing {
         Some(flag) if selecting => Err(format!(
             "{flag} lists everything: it takes no filter, --modules, \
-             --select or --skip"
+             --select, --skip or --footprints"
         )),
         _ => Ok(()),
     }
@@ -1159,13 +1231,23 @@ fn apply_defaults(
                     .regressions
                     .get_or_insert_with(|| directory.clone());
             }
-            let effective_mode =
-                settings.worker_mode.unwrap_or(if options.processes {
+            let explicit_record = settings.footprints.is_some()
+                && settings.since.is_none()
+                && settings.changed.is_none();
+            let effective_mode = settings.worker_mode.unwrap_or(
+                if options.processes || settings.footprints.is_some() {
                     WorkerMode::Processes
                 } else {
                     WorkerMode::Threads
-                });
+                },
+            );
             settings.worker_mode = Some(effective_mode);
+            if explicit_record && effective_mode == WorkerMode::Threads {
+                return Err(
+                    "recording --footprints requires --worker-mode processes"
+                        .to_string(),
+                );
+            }
             if effective_mode == WorkerMode::Threads
                 && settings.attempt_timeout.is_some()
             {
@@ -1474,6 +1556,7 @@ fn run_to(
     fixture::scope(|| run_to_scoped(modules, settings, painter, out))
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_to_scoped(
     modules: &[Module],
     settings: &Settings,
@@ -1531,6 +1614,16 @@ fn run_to_scoped(
             return refuse((vec![error.message().to_string()], None), out);
         }
     };
+    let all_module_props: BTreeMap<String, BTreeSet<String>> = specs
+        .iter()
+        .map(|(name, spec)| {
+            let descs = specify::collect(spec)
+                .into_iter()
+                .map(|p| p.desc().to_string())
+                .collect();
+            ((*name).to_string(), descs)
+        })
+        .collect();
     let specs = match select_properties(specs, settings) {
         Ok(specs) => specs,
         Err(errors) => {
@@ -1538,15 +1631,28 @@ fn run_to_scoped(
             return refuse((errors, None), out);
         }
     };
-    let report = |modules, plans, regressions, captured| Report {
-        seed,
-        time_budget: settings.time_budget,
-        plans,
-        verbose: settings.verbose,
-        started,
-        captured,
-        ..assemble(&built, modules, regressions)
+    let (specs, mut fp_state) = match prepare_footprints(specs, settings) {
+        Ok(pair) => pair,
+        Err(error) => {
+            report_broken(out);
+            return refuse((vec![error], None), out);
+        }
     };
+    let report =
+        |modules, plans, regressions, captured, changes, extra_errors| {
+            let mut built_report = Report {
+                seed,
+                time_budget: settings.time_budget,
+                plans,
+                verbose: settings.verbose,
+                started,
+                captured,
+                changes,
+                ..assemble(&built, modules, regressions)
+            };
+            built_report.errors.extend(extra_errors);
+            built_report
+        };
     if settings.ignored {
         // A broken module fails the run whatever runs.
         report_broken(out);
@@ -1554,7 +1660,14 @@ fn run_to_scoped(
             out.line("minigun: no property is ignored, so --ignored runs none");
         }
         return finish(
-            &report(Vec::new(), Vec::new(), None, BTreeMap::new()),
+            &report(
+                Vec::new(),
+                Vec::new(),
+                None,
+                BTreeMap::new(),
+                None,
+                Vec::new(),
+            ),
             output,
             painter,
             out,
@@ -1568,9 +1681,35 @@ fn run_to_scoped(
     let plans = plan(&prop_refs);
     if output == Output::Rich {
         out.line(&painter.header(seed, settings.time_budget, &plans));
+        if let Some(cr) =
+            fp_state.as_ref().and_then(|s| s.changes_report.as_ref())
+        {
+            out.line(&describe_changes(
+                &cr.changes,
+                &cr.selection,
+                cr.considered,
+            ));
+        }
     }
     report_broken(out);
-    let (modules, regressions, captured) = evaluate_modules(
+    if specs.is_empty()
+        && fp_state
+            .as_ref()
+            .is_some_and(|s| s.changes_report.is_some())
+    {
+        let changes_rep = fp_state.and_then(|s| s.changes_report);
+        let final_report = report(
+            Vec::new(),
+            plans,
+            regressions,
+            BTreeMap::new(),
+            changes_rep,
+            Vec::new(),
+        );
+        return finish(&final_report, output, painter, out);
+    }
+    let recorder = fp_state.as_mut().and_then(FootprintState::take_recorder);
+    let (modules, regressions, captured, process_summary) = evaluate_modules(
         &modules,
         (&specs, &props),
         seed,
@@ -1579,9 +1718,236 @@ fn run_to_scoped(
         painter,
         out,
         regressions,
+        recorder,
     );
-    let final_report = report(modules, plans, regressions, captured);
+    let mut fp_errors = Vec::new();
+    let prop_modules: BTreeMap<String, String> = specs
+        .iter()
+        .flat_map(|(name, spec)| {
+            specify::collect(spec)
+                .into_iter()
+                .map(move |p| (p.desc().to_string(), (*name).to_string()))
+        })
+        .collect();
+    let changes_rep = finalize_footprints(
+        fp_state,
+        &process_summary,
+        &prop_modules,
+        &all_module_props,
+        !props.is_empty(),
+        &mut fp_errors,
+    );
+    if output == Output::Rich
+        && let Some(note) =
+            changes_rep.as_ref().and_then(|cr| cr.note.as_deref())
+    {
+        out.line(note);
+    }
+    let final_report = report(
+        modules,
+        plans,
+        regressions,
+        captured,
+        changes_rep,
+        fp_errors,
+    );
     finish(&final_report, output, painter, out)
+}
+
+struct FootprintState {
+    path: PathBuf,
+    root: PathBuf,
+    existing: BTreeMap<String, Footprint>,
+    explicit_record: bool,
+    recorder: Option<FootprintRecorder>,
+    changes_report: Option<ChangesReport>,
+}
+
+impl FootprintState {
+    fn take_recorder(&mut self) -> Option<FootprintRecorder> {
+        self.recorder.take()
+    }
+}
+
+fn expand_changed_paths(raw: &[String]) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
+    for item in raw {
+        if item == "-" {
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                let line = line.map_err(|error| {
+                    format!(
+                        "Could not read --changed paths from stdin: {error}"
+                    )
+                })?;
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    paths.push(PathBuf::from(trimmed));
+                }
+            }
+        } else {
+            paths.push(PathBuf::from(item));
+        }
+    }
+    Ok(paths)
+}
+
+type PreparedFootprints<'a> = (Vec<(&'a str, Spec)>, Option<FootprintState>);
+
+fn prepare_footprints<'a>(
+    specs: Vec<(&'a str, Spec)>,
+    settings: &Settings,
+) -> Result<PreparedFootprints<'a>, String> {
+    let Some(fp_path) = settings.footprints.clone() else {
+        return Ok((specs, None));
+    };
+    let root = std::env::current_dir().map_err(|error| {
+        format!(
+            "Could not determine current directory for --footprints: {error}"
+        )
+    })?;
+    let existing =
+        footprint::load(&fp_path).map_err(|error| error.to_string())?;
+    let explicit_record =
+        settings.since.is_none() && settings.changed.is_none();
+    let mode = settings.worker_mode.unwrap_or_default();
+    let tools = if explicit_record {
+        Some(footprint::find_llvm_tools().map_err(|error| error.to_string())?)
+    } else if mode == WorkerMode::Processes {
+        footprint::find_llvm_tools().ok()
+    } else {
+        None
+    };
+    let recorder = tools.map(|tools| FootprintRecorder {
+        tools,
+        project_root: root.clone(),
+    });
+
+    if explicit_record {
+        return Ok((
+            specs,
+            Some(FootprintState {
+                path: fp_path,
+                root,
+                existing,
+                explicit_record: true,
+                recorder,
+                changes_report: None,
+            }),
+        ));
+    }
+
+    let changes = if let Some(reference) = &settings.since {
+        changes::since(&root, reference).map_err(|error| error.to_string())?
+    } else {
+        let raw = settings.changed.as_deref().unwrap_or(&[]);
+        let paths = expand_changed_paths(raw)?;
+        changes::listed(&root, paths).map_err(|error| error.to_string())?
+    };
+    let descs: Vec<String> = specs
+        .iter()
+        .flat_map(|(_, spec)| specify::collect(spec))
+        .map(|p| p.desc().to_string())
+        .collect();
+    let considered = descs.len();
+    let selection = footprint::affected(
+        &existing,
+        &root,
+        &changes,
+        descs.iter().map(String::as_str),
+    );
+    let pruned: Vec<(&'a str, Spec)> = specs
+        .into_iter()
+        .filter_map(|(name, spec)| {
+            Some((
+                name,
+                specify::select(&spec, &|prop| {
+                    selection.selected.contains(prop.desc())
+                })?,
+            ))
+        })
+        .collect();
+    let changes_report = Some(ChangesReport {
+        changes,
+        selection,
+        considered,
+        note: None,
+    });
+    Ok((
+        pruned,
+        Some(FootprintState {
+            path: fp_path,
+            root,
+            existing,
+            explicit_record: false,
+            recorder,
+            changes_report,
+        }),
+    ))
+}
+
+fn finalize_footprints(
+    state: Option<FootprintState>,
+    summary: &ProcessSummary,
+    prop_modules: &BTreeMap<String, String>,
+    all_module_props: &BTreeMap<String, BTreeSet<String>>,
+    ran_any: bool,
+    errors: &mut Vec<String>,
+) -> Option<ChangesReport> {
+    let mut state = state?;
+    let recorded: BTreeMap<String, (String, Vec<String>)> = summary
+        .recorded_files
+        .iter()
+        .filter_map(|(desc, files)| {
+            let module = prop_modules.get(desc)?.clone();
+            Some((desc.clone(), (module, files.clone())))
+        })
+        .collect();
+    if state.explicit_record {
+        errors.extend(summary.footprint_errors.iter().cloned());
+        if ran_any && !summary.any_profraw && summary.any_no_profraw {
+            errors.push(
+                "No coverage profiles were written: build with \
+                 LLVM_PROFILE_FILE=/dev/null RUSTFLAGS=\"-C \
+                 instrument-coverage\" to record footprints"
+                    .to_string(),
+            );
+        }
+        if errors.is_empty() {
+            let updated = footprint::update(
+                &state.existing,
+                &state.root,
+                &recorded,
+                all_module_props,
+            );
+            if let Err(error) = footprint::save(&state.path, &updated) {
+                errors.push(error.to_string());
+            }
+        }
+        return state.changes_report;
+    }
+
+    if summary.any_profraw {
+        errors.extend(summary.footprint_errors.iter().cloned());
+        if summary.footprint_errors.is_empty() {
+            let updated = footprint::update(
+                &state.existing,
+                &state.root,
+                &recorded,
+                all_module_props,
+            );
+            if let Err(error) = footprint::save(&state.path, &updated) {
+                errors.push(error.to_string());
+            }
+        }
+    } else if ran_any && let Some(ref mut cr) = state.changes_report {
+        cr.note = Some(
+            "Footprints not updated (build with -C instrument-coverage and \
+             llvm-tools to refresh)"
+                .to_string(),
+        );
+    }
+    state.changes_report
 }
 
 /// The report of a run's `modules` and `regressions`, broken modules
@@ -1617,6 +1983,7 @@ fn assemble(
         recorded,
         errors,
         captured: BTreeMap::new(),
+        changes: None,
     }
 }
 
@@ -1667,10 +2034,12 @@ fn evaluate_modules(
     painter: Painter,
     out: &mut Out,
     regressions: Option<Regressions>,
+    footprints: Option<FootprintRecorder>,
 ) -> (
     Vec<ModuleReport>,
     Option<Regressions>,
     BTreeMap<String, String>,
+    ProcessSummary,
 ) {
     let jobs = settings.jobs.unwrap_or(1);
     let mut entries = Vec::new();
@@ -1721,31 +2090,35 @@ fn evaluate_modules(
         pending_captured: None,
         captured: BTreeMap::new(),
     };
-    match settings.worker_mode.unwrap_or_default() {
-        WorkerMode::Threads => parallel::evaluate(
-            seed,
-            &entries,
-            jobs,
-            &mut |desc| budget.borrow_mut().allowance(desc),
-            &mut |desc| budget.borrow_mut().finished(desc),
-            &mut sink,
-        ),
+    let summary = match settings.worker_mode.unwrap_or_default() {
+        WorkerMode::Threads => {
+            parallel::evaluate(
+                seed,
+                &entries,
+                jobs,
+                &mut |desc| budget.borrow_mut().allowance(desc),
+                &mut |desc| budget.borrow_mut().finished(desc),
+                &mut sink,
+            );
+            ProcessSummary::default()
+        }
         WorkerMode::Processes => process::evaluate(
             seed,
             &module_names,
             &entries,
             jobs,
             settings.attempt_timeout,
+            footprints,
             &mut |desc| budget.borrow_mut().allowance(desc),
             &mut |desc| budget.borrow_mut().finished(desc),
             &mut sink,
         ),
-    }
+    };
     if !specs.is_empty() {
         sink.enter(specs.len() - 1);
     }
     sink.close();
-    (sink.modules, sink.regressions, sink.captured)
+    (sink.modules, sink.regressions, sink.captured, summary)
 }
 
 /// Check a specification inside an ordinary `#[test]`, with a fresh seed.
@@ -2320,6 +2693,147 @@ mod tests {
     }
 
     #[test]
+    fn footprints_flags_and_change_selection() {
+        use super::{MainOptions, WorkerMode, apply_defaults};
+        let parsed =
+            |args: &[&str]| parse(args.iter().map(|s| (*s).to_string()), 30.0);
+        assert!(
+            parsed(&["--since", "main"])
+                .unwrap_err()
+                .contains("--since and --changed require --footprints")
+        );
+        assert!(
+            parsed(&["--changed", "src/a.rs"])
+                .unwrap_err()
+                .contains("--since and --changed require --footprints")
+        );
+        assert!(
+            parsed(&[
+                "--footprints",
+                "fp.json",
+                "--since",
+                "main",
+                "--changed",
+                "src/a.rs",
+            ])
+            .unwrap_err()
+            .contains("--since and --changed cannot be given together")
+        );
+        assert!(
+            parsed(&["-e", "1", "--footprints", "fp.json"])
+                .unwrap_err()
+                .contains("--footprints")
+        );
+        assert!(
+            parsed(&["--list-modules", "--footprints", "fp.json"])
+                .unwrap_err()
+                .contains("--footprints")
+        );
+        // Recording --footprints auto-enables process mode and refuses threads.
+        assert!(matches!(
+            apply_defaults(
+                parsed(&["-f", "fp.json"]),
+                &MainOptions::new(),
+                None
+            ),
+            Ok(Parsed::Run(s)) if s.worker_mode == Some(WorkerMode::Processes)
+        ));
+        assert!(
+            apply_defaults(
+                parsed(&["-f", "fp.json", "--worker-mode", "threads"]),
+                &MainOptions::new(),
+                None,
+            )
+            .unwrap_err()
+            .contains(
+                "recording --footprints requires --worker-mode processes"
+            )
+        );
+        // Selecting with --changed allows --worker-mode threads (read-only).
+        assert!(matches!(
+            apply_defaults(
+                parsed(&[
+                    "-f",
+                    "fp.json",
+                    "--changed",
+                    "src/a.rs",
+                    "--worker-mode",
+                    "threads",
+                ]),
+                &MainOptions::new(),
+                None,
+            ),
+            Ok(Parsed::Run(s)) if s.worker_mode == Some(WorkerMode::Threads)
+        ));
+    }
+
+    #[test]
+    fn change_selection_runs_selected_properties_and_reports_json() {
+        use super::{MainOptions, Out, Painter, apply_defaults, run_to};
+        use std::collections::BTreeMap;
+
+        fn m_spec() -> Spec {
+            crate::conj![crate::prop(
+                "holds",
+                crate::generate::constant(1),
+                |_: i32| true
+            )]
+        }
+
+        let parsed =
+            |args: &[&str]| parse(args.iter().map(|s| (*s).to_string()), 30.0);
+        let dir = std::env::temp_dir()
+            .join(format!("minigun-run-fp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fp_file = dir.join("footprints.json");
+        let root = std::env::current_dir().unwrap();
+        let mut cache = BTreeMap::new();
+        let mut fps = BTreeMap::new();
+        let cargo_toml = "Cargo.toml".to_string();
+        let d = crate::footprint::digest(&root, [&cargo_toml], &mut cache);
+        fps.insert(
+            "holds".to_string(),
+            crate::footprint::Footprint::new("m", [&cargo_toml], &d),
+        );
+        crate::footprint::save(&fp_file, &fps).unwrap();
+
+        let modules: &[Module] = &[("m", m_spec)];
+        let Ok(Parsed::Run(settings)) = apply_defaults(
+            parsed(&[
+                "--footprints",
+                fp_file.to_str().unwrap(),
+                "--changed",
+                "Cargo.toml",
+                "--worker-mode",
+                "threads",
+                "--output",
+                "json",
+                "--seed",
+                "7",
+            ]),
+            &MainOptions::new(),
+            None,
+        ) else {
+            panic!("expected parsed run");
+        };
+        let mut out = Out::Captured(String::new());
+        let ok =
+            run_to(modules, &settings, Painter::detect(Color::Never), &mut out);
+        let Out::Captured(joined) = out else {
+            unreachable!();
+        };
+        assert!(ok, "{joined}");
+        assert!(
+            joined.contains("\"source\": \"in 1 listed file\""),
+            "{joined}"
+        );
+        assert!(joined.contains("\"considered\": 1"), "{joined}");
+        assert!(joined.contains("\"selected\": 1"), "{joined}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[should_panic(
         expected = "main!'s attempt_timeout requires processes = true"
     )]
@@ -2767,12 +3281,12 @@ mod tests {
             (
                 &["--list", "sort"][..],
                 "--list lists everything: it takes no filter, --modules, \
-                 --select or --skip",
+                 --select, --skip or --footprints",
             ),
             (
                 &["-l", "-m", "a"][..],
                 "--list-modules lists everything: it takes no filter, \
-                 --modules, --select or --skip",
+                 --modules, --select, --skip or --footprints",
             ),
             (&["-k"][..], "--select requires a value"),
         ] {

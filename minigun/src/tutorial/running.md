@@ -288,6 +288,39 @@ run in the parent process for discovery and must remain pure;
 `panic = "unwind"` remains required; and grandchild processes spawned by a
 law are not killed automatically when a worker is killed.
 
+## Change-based selection
+
+To run only the properties reached by recent edits, first record each
+property's covered project files with `-C instrument-coverage` and
+rustup's `llvm-tools` component (`rustup component add llvm-tools`):
+
+```sh
+LLVM_PROFILE_FILE=/dev/null RUSTFLAGS="-C instrument-coverage" \
+  cargo test --test props -- --footprints .minigun/footprints.json
+```
+
+Recording runs in process mode so every worker writes an isolated profile.
+Keep `.minigun/` (including the footprints file) out of version control by
+adding it to `.gitignore`. Later runs pass `--since`
+(git merge base against the working tree, untracked files included) or
+`--changed` (repeatable, `-` reads paths from stdin):
+
+```sh
+cargo test --test props -- \
+  --footprints .minigun/footprints.json --since main
+```
+
+When only runtime `fn` bodies changed in `.rs` files, only the properties
+whose recorded footprints include those files (plus any unrecorded or
+stale properties) run; non-body `.rs` edits (`const`, `static`, `const
+fn`, `struct`, `enum`, `macro_rules!`, proc-macro crates, signatures) and
+non-`.rs` edits (`Cargo.toml`, `build.rs`) conservatively run every
+property. `--footprints` defaults `--worker-mode` to `processes` so an
+instrumented `--since`/`--changed` run automatically refreshes the
+footprints file; on a normal build it runs read-only and notes that
+footprints were not updated (pass `--worker-mode threads` to run a
+read-only selection in threads).
+
 ## Measuring coverage
 
 The runner is an ordinary test binary, so
