@@ -10,7 +10,8 @@
   step whose precondition or postcondition fails. A failing program
   shrinks by removing steps, largest chunks first, then by shrinking
   each step's arguments, keeping only programs that could have run.
-  `Command::step` and `Program::new` make a program by hand.
+  `Command::step` and `Program::new` make a program by hand. The
+  tutorial's state machines section tests a key-value store with it.
 
 ## 0.2.0 (2026-12-07)
 

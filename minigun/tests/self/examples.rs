@@ -55,6 +55,9 @@ mod refine_choice;
 #[path = "../../src/tutorial/examples/refine_map.rs"]
 mod refine_map;
 #[allow(dead_code)]
+#[path = "../../src/tutorial/examples/stateful.rs"]
+mod stateful;
+#[allow(dead_code)]
 #[path = "../../src/tutorial/examples/templates.rs"]
 mod templates;
 
@@ -73,6 +76,7 @@ fn specs() -> Vec<(&'static str, Spec)> {
         ("preconditions", preconditions::spec()),
         ("distribution", distribution::spec()),
         ("modeling", modeling::spec()),
+        ("stateful", stateful::spec()),
         ("nondeterminism", nondeterminism::spec()),
         ("programmatic", programmatic::spec()),
     ]
@@ -221,9 +225,54 @@ fn racy_replicas(seed: u64) -> bool {
         && BTreeSet::from([v0, v1]) == BTreeSet::from([0, 1])
 }
 
+#[prop(
+    "a leaky store shrinks to a put, its delete and a size",
+    seed = seeds()
+)]
+fn leaky_store(seed: u64) -> bool {
+    use minigun::stateful::{Program, programs};
+    use stateful::{Model, Store, store};
+    // The tutorial shows this counterexample. Its program is found by
+    // its text among those the law failed on: names are distinct and
+    // arguments are keys and values, so texts identify programs.
+    let failing = RefCell::new(BTreeMap::new());
+    let law = |program: Program<Model, Store>| {
+        let result = program.run(&mut Store::leaky());
+        if result.is_err() {
+            failing
+                .borrow_mut()
+                .insert(format!("{program:?}"), program.clone());
+        }
+        result
+    };
+    let search = find_counter_example(
+        &mut Rng::seed(seed),
+        law,
+        &programs(&store(), 30),
+        1000,
+        None,
+        None,
+        None,
+    );
+    let Some(found) = search.counter_example else {
+        return false;
+    };
+    let Some(program) = failing.borrow().get(&found.args).cloned() else {
+        return false;
+    };
+    let steps = program.steps();
+    let names: Vec<&str> =
+        steps.iter().map(minigun::stateful::Step::name).collect();
+    let put = steps[0].arguments::<(String, i32)>();
+    let deleted = steps.get(1).and_then(|step| step.arguments::<String>());
+    names == ["put", "delete", "size"]
+        && put.is_some_and(|(key, value)| *value == 0 && Some(key) == deleted)
+}
+
 pub fn spec() -> Spec {
     let mut terms: Vec<Spec> = vec![
         all_covered(),
+        leaky_store(),
         racy_replicas(),
         labels_absent(),
         cover_fails_apart(),

@@ -487,17 +487,35 @@ pub fn interpret(program: &Program) -> Generator<Value> {
     }
 }
 
+/// The number of nodes of a value: itself and those of its parts.
+fn nodes(value: &Value) -> usize {
+    use Value as V;
+    1 + match value {
+        V::List(items) | V::Tuple(items) | V::Set(items) => {
+            items.iter().map(nodes).sum()
+        }
+        V::Map(entries) => {
+            entries.iter().map(|(k, v)| nodes(k) + nodes(v)).sum()
+        }
+        V::Opt(Some(inner)) | V::Ok(inner) | V::Err(inner) => nodes(inner),
+        V::Steps(steps) => steps.iter().map(|(_, v)| nodes(v)).sum(),
+        V::Str(text) => text.chars().count(),
+        _ => 0,
+    }
+}
+
 /// An arbitrary precondition of `put<index>` over the model and the
-/// arguments, as minigun-py's (over the arguments' `Debug` text, where
-/// minigun-py takes their canonical text).
+/// arguments, as minigun-py's, counting the arguments' nodes where
+/// minigun-py counts their canonical text: it runs on every step of
+/// every shrink candidate, and formatting floats there made some
+/// attempts take over a second.
 fn put_allowed(
     index: usize,
     modulus: usize,
     model: &[Value],
     arguments: &Value,
 ) -> bool {
-    !(model.len() + format!("{arguments:?}").len() + index)
-        .is_multiple_of(modulus)
+    !(model.len() + nodes(arguments) + index).is_multiple_of(modulus)
 }
 
 /// The model with the first occurrence of `taken` removed; its callers

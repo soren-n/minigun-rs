@@ -77,6 +77,12 @@
 #![doc = include_str!("tutorial/modeling.md")]
 #![doc = concat!(
     "```rust\n",
+    include_str!("tutorial/examples/stateful.rs"),
+    "```\n"
+)]
+#![doc = include_str!("tutorial/stateful.md")]
+#![doc = concat!(
+    "```rust\n",
     include_str!("tutorial/examples/nondeterminism.rs"),
     "```\n"
 )]

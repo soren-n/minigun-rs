@@ -808,7 +808,18 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   the universal laws cover `programs`; with it the stateful laws of the
   first shrink and of shrinks that could have been drawn. The model
   holds the values put, where minigun-py holds their canonical texts,
-  and the precondition counts the arguments' `Debug` text.
+  and the precondition counts the arguments' nodes, not their text,
+  since it runs on every step of every shrink candidate and formatting
+  floats there made some attempts take over a second.
+- Open, both versions (found 2026-12-08): the budget gives a property
+  a share of the time remaining and no floor, so attempts that overrun
+  their share (slow laws, or a loaded machine) can leave the run's last
+  properties almost no time, and one that needs a counterexample (a
+  negated algebra law) then fails. Seen once here under load from
+  concurrent builds (`-t 10`, algebra's module took 0.002s), and in
+  minigun-py's `-j auto` run at seed 12 on 2026-12-07. A floor of
+  attempts, or a reserve kept for the remaining properties, would
+  change the shared budget policy: the maintainer's decision.
 - Done in phase 7: a golden of minigun-py's texts
   (`tools/golden/stateful.py`, `golden/stateful.txt`): a counter
   machine over integers, so both languages write the same text, with
@@ -821,6 +832,12 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   where minigun-py runs processes with different hash seeds: Rust's
   `RandomState` differs between set instances in one process, so the
   canonical comparison is exercised (a mutant without it fails).
+- Done in phase 7: the tutorial's state machines section, as
+  minigun-py's: the key-value store example (`examples/stateful.rs`,
+  one file shown whole where minigun-py shows three parts), its text
+  split around it (`modeling.md`, `stateful.md`), the leaky store's
+  shrunk counterexample as `check` prints it, and the examples law that
+  it shrinks to a put of 0, its delete and a size.
 
 ## Deferred
 

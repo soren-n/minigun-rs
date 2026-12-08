@@ -14,52 +14,27 @@ performant compiler of the DSL against a much simpler and slower one.
 ## State machines
 
 The stack example built every piece by hand: the denotation of programs,
-their generator and shrinker, and the evaluator. minigun-py's
-`minigun.stateful` provides those pieces for any system with mutable
-state, from a description of each command; this version has no
-counterpart yet, so build them by hand as above.
+their generator and shrinker, and the evaluator.
+[`stateful`](crate::stateful) provides those pieces for any system with
+mutable state. We describe each command once: how it draws its
+arguments, when it may run (its precondition, over the model), how it
+changes the model (its next state) and what it must return (its
+postcondition, over the model before it ran).
+[`programs`](crate::stateful::programs) then draws programs whose every
+step meets its precondition, and
+[`Program::run`](crate::stateful::Program::run) runs one against a fresh
+system, checking every result against the model.
 
-## Nondeterminism
-
-When several clients use a system at once, or the nodes of a distributed
-system exchange messages, the order in which requests and messages
-arrive is not under our control. Different runs of the same work may
-produce different results, depending on scheduling and network delays.
-
-We do not need to run anything concurrently to test this. When each step
-runs to completion before the next one starts, such as a request handled
-by a server, a message handled by a node, or a transaction in a
-database, the order of arrival is the only nondeterminism there is. A
-generator can draw that order, and running the steps sequentially in
-that order then covers every behaviour the real system can have. The
-test stays reproducible from its seed, and a failing order shrinks like
-any other value.
-
-[`interleave`](crate::generate::interleave) draws one program from each
-of several generators, a vector of steps per client or node, and merges
-them in a random order that keeps the order of each program. The
-interleaving shrinks each program with its own generator's shrinks, so a
-program keeps whatever structure its generator gives it, and it shrinks
-toward fewer switches between programs, so a counterexample keeps only
-the switches it needs.
-
-Let us consider a replicated register, as found in distributed key-value
-stores. Each node holds a replica; a client writes a value at a node
-with a timestamp, and the node sends the write to every other node. A
-replica keeps the write with the latest timestamp, and when two writes
-have the same timestamp the node that wrote it breaks the tie.
-`racy_receive` gets that last part wrong: it compares timestamps only,
-so of two writes with the same timestamp the one that arrives last wins.
-
-What can happen in the network are writes at a node and receipts of
-messages from another node. The simulation runs the events against the
-replicas, connected by first-in first-out channels, as TCP connections
-would be. A node receiving from an empty channel is waiting, so nothing
-happens. The network delivers every message eventually, so the
-simulation ends by delivering what is still in flight. Each node's
-program is a vector of writes and receipts, and the schedule interleaves
-the programs of all nodes. The property needs no reference model of the
-schedule: it states what the replicas must agree on once the network is
-quiet, whatever order the messages arrived in, which is that they
-converge on the same value:
+Let us consider a key-value store that keeps a count of its entries, and
+a leaky one that forgets to count down when a key is deleted. The model
+is a plain map. It is never changed in place, because generation and
+shrinking replay it through a program many times, so each next state is
+a new map. Every function of a command gets the command's arguments,
+`()` for a command drawing them from `constant(())`. A deletion draws
+its key from the model, and says so in its precondition: its
+`arguments_in` gives `None` when the model is empty, meaning the command
+cannot run yet, and the precondition keeps a shrunk program from
+deleting a key whose put was removed. The machine is built by a
+function, as generators are, and the property runs each program against
+a fresh store:
 
