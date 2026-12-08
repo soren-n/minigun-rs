@@ -74,7 +74,7 @@ fn refuse(
 }
 
 /// The expansion of `#[derive(Generate)]` on `input`.
-pub fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
+pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     refuse(
         &options(&input.attrs)?,
         Some("`with` belongs on a field"),

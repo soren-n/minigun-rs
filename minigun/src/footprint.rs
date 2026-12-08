@@ -49,13 +49,13 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Error reading, writing, or extracting a footprints file.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FootprintsError {
+pub struct FootprintError {
     message: String,
 }
 
-impl FootprintsError {
-    pub(crate) fn new(message: impl Into<String>) -> FootprintsError {
-        FootprintsError {
+impl FootprintError {
+    pub(crate) fn new(message: impl Into<String>) -> FootprintError {
+        FootprintError {
             message: message.into(),
         }
     }
@@ -67,13 +67,13 @@ impl FootprintsError {
     }
 }
 
-impl fmt::Display for FootprintsError {
+impl fmt::Display for FootprintError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
     }
 }
 
-impl Error for FootprintsError {}
+impl Error for FootprintError {}
 
 /// The project files a property ran when recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -423,34 +423,31 @@ fn get<'a>(entries: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
 ///
 /// # Errors
 ///
-/// Returns [`FootprintsError`] if the file cannot be read or fails strict
+/// Returns [`FootprintError`] if the file cannot be read or fails strict
 /// schema validation.
 pub fn load(
     path: &Path,
-) -> Result<BTreeMap<String, Footprint>, FootprintsError> {
+) -> Result<BTreeMap<String, Footprint>, FootprintError> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return Ok(BTreeMap::new());
         }
         Err(error) => {
-            return Err(FootprintsError::new(format!(
+            return Err(FootprintError::new(format!(
                 "Could not read footprints file {}: {error}",
                 path.display()
             )));
         }
     };
     let value = json::parse(&text).map_err(|error| {
-        FootprintsError::new(format!(
+        FootprintError::new(format!(
             "Footprints file {} is not valid JSON: {error}",
             path.display()
         ))
     })?;
     let bad = |why: &str| {
-        FootprintsError::new(format!(
-            "Footprints file {} {why}",
-            path.display()
-        ))
+        FootprintError::new(format!("Footprints file {} {why}", path.display()))
     };
     let Json::Object(top) = &value else {
         return Err(bad("must be a JSON object"));
@@ -484,7 +481,7 @@ pub fn load(
     let mut out = BTreeMap::new();
     for (index, item) in items.iter().enumerate() {
         let entry_err = |why: &str| {
-            FootprintsError::new(format!(
+            FootprintError::new(format!(
                 "Entry {index} of footprints file {} {why}",
                 path.display()
             ))
@@ -535,16 +532,16 @@ pub fn load(
 ///
 /// # Errors
 ///
-/// Returns [`FootprintsError`] if the directory or file cannot be written.
+/// Returns [`FootprintError`] if the directory or file cannot be written.
 pub fn save(
     path: &Path,
     footprints: &BTreeMap<String, Footprint>,
-) -> Result<(), FootprintsError> {
+) -> Result<(), FootprintError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).map_err(|error| {
-            FootprintsError::new(format!(
+            FootprintError::new(format!(
                 "Could not create directory {}: {error}",
                 parent.display()
             ))
@@ -583,7 +580,7 @@ pub fn save(
         .with_file_name(format!(".{file_name}.{}.{n}.tmp", std::process::id()));
     if let Err(error) = fs::write(&tmp, doc.as_bytes()) {
         let _ = fs::remove_file(&tmp);
-        return Err(FootprintsError::new(format!(
+        return Err(FootprintError::new(format!(
             "Could not write footprints file {}: {error}",
             path.display()
         )));
@@ -597,7 +594,7 @@ pub fn save(
             }
         }
         let _ = fs::remove_file(&tmp);
-        return Err(FootprintsError::new(format!(
+        return Err(FootprintError::new(format!(
             "Could not replace footprints file {}: {error}",
             path.display()
         )));
@@ -723,20 +720,20 @@ pub(crate) struct LlvmTools {
 }
 
 /// Locate the rustup `llvm-tools` binaries matching the active `rustc`.
-pub(crate) fn find_llvm_tools() -> Result<LlvmTools, FootprintsError> {
+pub(crate) fn find_llvm_tools() -> Result<LlvmTools, FootprintError> {
     let rustc = std::env::var_os("RUSTC")
         .unwrap_or_else(|| std::ffi::OsString::from("rustc"));
     let sysroot_out = Command::new(&rustc)
         .args(["--print", "sysroot"])
         .output()
         .map_err(|error| {
-            FootprintsError::new(format!(
+            FootprintError::new(format!(
                 "Could not run `rustc --print sysroot` to locate llvm-tools: \
                  {error}"
             ))
         })?;
     if !sysroot_out.status.success() {
-        return Err(FootprintsError::new(
+        return Err(FootprintError::new(
             "`rustc --print sysroot` failed; cannot locate llvm-tools",
         ));
     }
@@ -782,7 +779,7 @@ pub(crate) fn find_llvm_tools() -> Result<LlvmTools, FootprintsError> {
             return Ok(LlvmTools { profdata, cov });
         }
     }
-    Err(FootprintsError::new(
+    Err(FootprintError::new(
         "Recording footprints requires rustup's llvm-tools component \
          (`llvm-profdata` and `llvm-cov`). Install it with:\n  \
          rustup component add llvm-tools",
@@ -795,7 +792,7 @@ pub(crate) fn extract_covered_files(
     exe: &Path,
     profraw: &Path,
     root: &Path,
-) -> Result<Vec<String>, FootprintsError> {
+) -> Result<Vec<String>, FootprintError> {
     let profdata = profraw.with_extension("profdata");
     let merge = Command::new(&tools.profdata)
         .args(["merge", "-sparse"])
@@ -804,14 +801,14 @@ pub(crate) fn extract_covered_files(
         .arg(&profdata)
         .output()
         .map_err(|error| {
-            FootprintsError::new(format!(
+            FootprintError::new(format!(
                 "Could not run {}: {error}",
                 tools.profdata.display()
             ))
         })?;
     if !merge.status.success() {
         let _ = fs::remove_file(&profdata);
-        return Err(FootprintsError::new(format!(
+        return Err(FootprintError::new(format!(
             "llvm-profdata merge failed: {}",
             String::from_utf8_lossy(&merge.stderr).trim()
         )));
@@ -824,13 +821,13 @@ pub(crate) fn extract_covered_files(
         .output();
     let _ = fs::remove_file(&profdata);
     let export = export.map_err(|error| {
-        FootprintsError::new(format!(
+        FootprintError::new(format!(
             "Could not run {}: {error}",
             tools.cov.display()
         ))
     })?;
     if !export.status.success() {
-        return Err(FootprintsError::new(format!(
+        return Err(FootprintError::new(format!(
             "llvm-cov export failed: {}",
             String::from_utf8_lossy(&export.stderr).trim()
         )));
@@ -839,7 +836,7 @@ pub(crate) fn extract_covered_files(
     let filenames = parse_cov_export_files(&stdout)?;
     let kept = project_files(root, &filenames);
     if !filenames.is_empty() && kept.is_empty() {
-        return Err(FootprintsError::new(format!(
+        return Err(FootprintError::new(format!(
             "No covered source files resolved under {} (check current \
              working directory or --remap-path-prefix)",
             root.display()
@@ -862,19 +859,19 @@ fn is_valid_relative_file(file: &str) -> bool {
 
 /// Parse the filenames with `summary.regions.covered > 0` from `llvm-cov
 /// export --summary-only` JSON output.
-fn parse_cov_export_files(text: &str) -> Result<Vec<String>, FootprintsError> {
+fn parse_cov_export_files(text: &str) -> Result<Vec<String>, FootprintError> {
     let parsed = json::parse(text).map_err(|error| {
-        FootprintsError::new(format!(
+        FootprintError::new(format!(
             "Could not parse llvm-cov export JSON: {error}"
         ))
     })?;
     let Json::Object(top) = &parsed else {
-        return Err(FootprintsError::new(
+        return Err(FootprintError::new(
             "llvm-cov export JSON was not an object",
         ));
     };
     let Some(Json::Array(data)) = get(top, "data") else {
-        return Err(FootprintsError::new(
+        return Err(FootprintError::new(
             "llvm-cov export JSON missing `data` array",
         ));
     };

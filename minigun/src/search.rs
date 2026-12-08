@@ -81,6 +81,7 @@ pub enum Failure {
     /// The law returned `Err`, rendered with `Debug`.
     Err(String),
     /// The law panicked.
+    #[non_exhaustive]
     Panic {
         /// The source location of the panic, `file:line:column`; `None`
         /// when the panic was not raised through the panic hook (a
@@ -91,6 +92,7 @@ pub enum Failure {
     },
     /// The worker process ended abnormally (or exited before reporting) while
     /// evaluating the law in process mode.
+    #[non_exhaustive]
     Crash {
         /// Unix signal number (e.g. `6` for `SIGABRT`, `11` for `SIGSEGV`),
         /// when terminated by a signal.
@@ -101,10 +103,17 @@ pub enum Failure {
     },
     /// A single evaluation exceeded the configured attempt timeout in process
     /// mode and its worker was killed.
+    #[non_exhaustive]
     Timeout {
         /// The configured per-attempt timeout that expired.
         limit: Duration,
     },
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::report::describe_failure_kind(self))
+    }
 }
 
 impl Failure {
@@ -190,17 +199,21 @@ pub fn discard() -> ! {
 
 /// A requirement, made by [`cover`], that a share of a property's tested
 /// attempts carry a label.
-///
-/// [`cover`] refuses a NaN fraction, so the requirements it makes
-/// compare as equal values: `Eq` holds for those, not for one built by
-/// hand with a NaN fraction.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Coverage {
     /// The label.
     pub name: String,
     /// The required fraction of the tested attempts, `0 < fraction <= 1`.
     pub fraction: f64,
+}
+
+impl PartialEq for Coverage {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+            && (self.fraction == other.fraction
+                || (self.fraction.is_nan() && other.fraction.is_nan()))
+    }
 }
 
 impl Eq for Coverage {}
@@ -698,7 +711,7 @@ impl Search {
     /// Attempts on which the law was evaluated.
     #[must_use]
     pub fn evaluations(&self) -> usize {
-        self.attempts - self.discards
+        self.attempts.saturating_sub(self.discards)
     }
 }
 

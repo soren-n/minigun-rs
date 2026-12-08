@@ -497,10 +497,14 @@ fn braid_node<T: Clone + 'static>(
     Dissection::new(head, Stream::braid(dimensions))
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
 /// Tuples of dissections, which [`tuple()`] and [`product`] combine.
 ///
-/// Implemented for tuples of one to twelve dissections.
-pub trait Product {
+/// Sealed and implemented for tuples of one to twelve dissections.
+pub trait Product: sealed::Sealed {
     /// The tuple of the components' values.
     type Output;
 
@@ -524,6 +528,7 @@ pub trait Product {
 ///     pair.shrinks.iter().map(|child| child.head).collect();
 /// assert_eq!(alternatives, [(false, 2), (true, 0), (true, 1)]);
 /// ```
+#[must_use]
 pub fn tuple<P: Product>(dissections: P) -> Dissection<P::Output> {
     dissections.tuple()
 }
@@ -542,6 +547,7 @@ pub fn tuple<P: Product>(dissections: P) -> Dissection<P::Output> {
 ///     pair.shrinks.iter().map(|child| child.head).collect();
 /// assert_eq!(alternatives, [(0, 2), (4, 0), (2, 2), (4, 1), (3, 2)]);
 /// ```
+#[must_use]
 pub fn product<P: Product>(dissections: P) -> Dissection<P::Output> {
     dissections.product()
 }
@@ -566,6 +572,8 @@ impl Weave {
 
 macro_rules! product_impls {
     ($( ($($T:ident $index:tt),+) )+) => {$(
+        impl<$($T: Clone + 'static),+> sealed::Sealed for ($(Dissection<$T>,)+) {}
+
         impl<$($T: Clone + 'static),+> Product for ($(Dissection<$T>,)+) {
             type Output = ($($T,)+);
 

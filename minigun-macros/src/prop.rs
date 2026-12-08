@@ -48,7 +48,7 @@ const MAX_PARAMETERS: usize = 12;
 
 /// The attribute's arguments: a description, then named generators,
 /// `attempts`, and (for `async fn`) `runner`, in any order.
-pub struct Args {
+pub(crate) struct Args {
     desc: LitStr,
     overrides: Vec<(Ident, Expr)>,
     attempts: Option<Expr>,
@@ -216,7 +216,7 @@ fn tuple_shape(
 }
 
 /// The expansion of `#[prop(args)] item`.
-pub fn expand(args: Args, item: ItemFn) -> syn::Result<TokenStream> {
+pub(crate) fn expand(args: Args, item: ItemFn) -> syn::Result<TokenStream> {
     let Args {
         desc,
         mut overrides,

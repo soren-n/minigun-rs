@@ -21,7 +21,8 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use crate::footprint::{Changes, SKIPPED_DIRS, posix_path, sha256_hex};
+pub use crate::footprint::Changes;
+use crate::footprint::{SKIPPED_DIRS, posix_path, sha256_hex};
 
 /// Error determining which files changed.
 #[derive(Clone, Debug, PartialEq, Eq)]

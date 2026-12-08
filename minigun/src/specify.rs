@@ -69,6 +69,8 @@ use crate::search::{
 };
 
 /// A specification: a tree of properties under negation and conjunction.
+///
+/// The three-variant algebra (`Prop`, `Neg`, `Conj`) is closed by design.
 #[derive(Clone, Debug)]
 pub enum Spec {
     /// A property.
@@ -404,6 +406,7 @@ impl Prop {
 /// [`Verdict`]: `bool`, `()` or `Result<(), E>`, and a panic is a
 /// failure. A law should not rely on shared state that a panic could
 /// leave half-updated (see [`crate::search`]).
+#[must_use]
 pub fn prop<A, V>(
     desc: impl Into<String>,
     generator: Generator<A>,
@@ -502,6 +505,7 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
 ///     x * x >= 0
 /// }));
 /// ```
+#[must_use]
 pub fn async_prop<A, Fut, V>(
     desc: impl Into<String>,
     generator: Generator<A>,
@@ -537,6 +541,7 @@ where
 ///     |x: i32| async move { (x * 2) % 2 == 0 },
 /// ));
 /// ```
+#[must_use]
 pub fn async_prop_with<A, Fut, V>(
     desc: impl Into<String>,
     generator: Generator<A>,
@@ -579,12 +584,14 @@ where
 /// The negation of a specification: holds when its term fails. A negated
 /// property holds when a counterexample is found; a negated conjunction
 /// holds when any of its terms, negated, holds.
+#[must_use]
 pub fn neg(spec: impl Into<Spec>) -> Spec {
     Spec::Neg(Box::new(spec.into()))
 }
 
 /// The conjunction of specifications: holds when every term holds. See
 /// also [`conj!`](crate::conj!).
+#[must_use]
 pub fn conj(specs: impl IntoIterator<Item = Spec>) -> Spec {
     Spec::Conj(specs.into_iter().collect())
 }
@@ -651,6 +658,7 @@ pub fn leaves(spec: &Spec) -> Vec<(&Prop, bool)> {
 ///
 /// One of the runner's internals, public for tools built on minigun:
 /// it may change in any 0.x release.
+#[must_use]
 pub fn combine(spec: &Spec, holds: &impl Fn(&str) -> bool) -> bool {
     fn visit(
         spec: &Spec,
@@ -703,11 +711,27 @@ pub fn select(spec: &Spec, keep: &impl Fn(&Prop) -> bool) -> Option<Spec> {
 
 /// A specification cannot be evaluated as written.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpecificationError(pub String);
+pub struct SpecificationError {
+    message: String,
+}
+
+impl SpecificationError {
+    pub(crate) fn new(message: impl Into<String>) -> SpecificationError {
+        SpecificationError {
+            message: message.into(),
+        }
+    }
+
+    /// The reason the specification could not be evaluated.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
 
 impl fmt::Display for SpecificationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -726,7 +750,7 @@ pub fn check_unique(spec: &Spec) -> Result<(), SpecificationError> {
     let mut seen = BTreeSet::new();
     for prop in collect(spec) {
         if !seen.insert(prop.desc.as_str()) {
-            return Err(SpecificationError(format!(
+            return Err(SpecificationError::new(format!(
                 "Duplicate property description \"{}\"; descriptions must be \
                  unique within a specification",
                 prop.desc
@@ -891,7 +915,7 @@ impl Outcome {
     /// Attempts on which the law was evaluated.
     #[must_use]
     pub fn evaluations(&self) -> usize {
-        self.attempts - self.discards
+        self.attempts.saturating_sub(self.discards)
     }
 }
 
@@ -946,7 +970,7 @@ pub fn first_arguments(
         kept.extend(prop.law.draw(&mut rng));
     }
     if kept.len() < count {
-        return Err(SpecificationError(format!(
+        return Err(SpecificationError::new(format!(
             "The generators of \"{}\" discarded all but {} of {draws} draws; \
              {count} arguments were requested",
             prop.desc,
@@ -1409,7 +1433,11 @@ mod tests {
     fn duplicate_descriptions_are_rejected() {
         let spec = crate::conj![named("a"), neg(named("a"))];
         let error = check_unique(&spec).unwrap_err();
-        assert!(error.0.contains("Duplicate property description \"a\""));
+        assert!(
+            error
+                .message()
+                .contains("Duplicate property description \"a\"")
+        );
         assert!(check_unique(&crate::conj![named("a"), named("b")]).is_ok());
     }
 

@@ -24,8 +24,28 @@ use std::ops::{Add, Mul};
 
 /// The effective size of a generator's domain: a non-negative count of
 /// distinct values, or infinity for an unbounded domain.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug)]
 pub struct Cardinality(f64);
+
+impl PartialEq for Cardinality {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Cardinality {}
+
+impl PartialOrd for Cardinality {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Cardinality {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
 
 impl Cardinality {
     /// The empty domain.
@@ -49,7 +69,8 @@ impl Cardinality {
             size >= 0.0,
             "a cardinality must be non-negative, got size = {size}"
         );
-        Cardinality(size)
+        // Normalize -0.0 to +0.0 so total_cmp agrees with IEEE equality.
+        Cardinality(if size == 0.0 { 0.0 } else { size })
     }
 
     /// A finite cardinality of `count` values. Counts above 2^53 are
@@ -175,6 +196,29 @@ mod tests {
         assert_eq!(Cardinality::ZERO.pow(inf), Cardinality::ZERO);
         assert!(!inf.is_finite() && two.is_finite());
         assert_eq!(Cardinality::new(f64::MAX) * two, inf);
+    }
+
+    #[test]
+    fn total_order_and_zero_normalization() {
+        let neg_zero = Cardinality::new(-0.0);
+        assert_eq!(neg_zero, Cardinality::ZERO);
+        assert_eq!(neg_zero.cmp(&Cardinality::ZERO), std::cmp::Ordering::Equal);
+        let mut items = [
+            Cardinality::INFINITE,
+            Cardinality::finite(10),
+            Cardinality::ZERO,
+            Cardinality::ONE,
+        ];
+        items.sort();
+        assert_eq!(
+            items,
+            [
+                Cardinality::ZERO,
+                Cardinality::ONE,
+                Cardinality::finite(10),
+                Cardinality::INFINITE,
+            ]
+        );
     }
 
     #[test]

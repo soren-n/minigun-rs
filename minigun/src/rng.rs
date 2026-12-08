@@ -15,6 +15,10 @@
 //! properties run or in what order. A child source made by
 //! [`fork`](Rng::fork) is seeded from one draw on its parent.
 //!
+//! With `feature = "rand_core"`, [`Rng`] also implements
+//! `rand_core::TryRng` (and therefore `rand_core::Rng`) and
+//! `rand_core::SeedableRng`.
+//!
 //! ```
 //! use minigun::Rng;
 //!
@@ -306,6 +310,7 @@ impl Rng {
 }
 
 #[cfg(feature = "rand_core")]
+#[cfg_attr(docsrs, doc(cfg(feature = "rand_core")))]
 impl rand_core::TryRng for Rng {
     type Error = core::convert::Infallible;
 
@@ -332,6 +337,7 @@ impl rand_core::TryRng for Rng {
 }
 
 #[cfg(feature = "rand_core")]
+#[cfg_attr(docsrs, doc(cfg(feature = "rand_core")))]
 impl rand_core::SeedableRng for Rng {
     type Seed = [u8; 32];
 

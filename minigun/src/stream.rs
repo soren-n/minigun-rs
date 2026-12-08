@@ -194,6 +194,21 @@ impl<T: 'static> Stream<T> {
     }
 }
 
+impl<T: 'static> Default for Stream<T> {
+    fn default() -> Stream<T> {
+        Stream::empty()
+    }
+}
+
+impl<T: 'static> IntoIterator for Stream<T> {
+    type Item = T;
+    type IntoIter = Box<dyn Iterator<Item = T>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 impl<T: 'static> IntoIterator for &Stream<T> {
     type Item = T;
     type IntoIter = Box<dyn Iterator<Item = T>>;
@@ -296,5 +311,14 @@ mod tests {
         assert_eq!(made.get(), 0);
         assert_eq!(values.next(), Some(1));
         assert_eq!(made.get(), 2);
+    }
+
+    #[test]
+    fn default_and_owned_into_iterator() {
+        let empty = Stream::<u8>::default();
+        assert!(empty.into_iter().next().is_none());
+        let collected: Vec<u8> =
+            Stream::from_vec(vec![4, 5, 6]).into_iter().collect();
+        assert_eq!(collected, [4, 5, 6]);
     }
 }

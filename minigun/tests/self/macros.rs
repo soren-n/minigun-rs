@@ -101,11 +101,8 @@ fn alike(seed: u64, written: &Spec, by_hand: &Prop) -> bool {
     let failure = |o: &specify::Outcome| {
         o.counter_example.as_ref().map(|c| {
             let kind = match &c.failure {
-                Failure::Panic { message, .. } => Failure::Panic {
-                    location: None,
-                    message: message.clone(),
-                },
-                other => other.clone(),
+                Failure::Panic { message, .. } => format!("panic:{message}"),
+                other => format!("{other:?}"),
             };
             (kind, c.args.clone(), c.attempt, c.shrinks, c.path.clone())
         })

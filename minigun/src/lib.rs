@@ -9,7 +9,8 @@
 //! minigun with complete examples.
 //!
 //! - [`rng`]: the random source, [`Rng`], whose draws are pinned.
-//! - [`integer`]: the [`Integer`] trait over the primitive integer types.
+//! - [`integer`]: the sealed [`Integer`] trait over primitive integer types.
+//! - [`float`]: the sealed [`Float`] trait over `f32` and `f64`.
 //! - [`stream`]: lazy, re-traversable streams.
 //! - [`cardinality`]: the sizes of generator domains, [`Cardinality`].
 //! - [`shrink`]: shrink trees, [`Dissection`], and minigun's shrink
@@ -22,12 +23,14 @@
 //!   [`async_prop_with`], [`block_on`], [`conj!`] and [`neg`], and their
 //!   evaluation into [`Outcome`]s.
 //! - The [`#[prop]`](macro@prop) attribute: a property written as a
-//!   function of its arguments.
+//!   function of its arguments (sync or `async`).
 //! - [`budget`]: the attempt policy and the time budget.
 //! - [`stateful`]: stateful testing, programs of a state machine's
 //!   commands run against a system and a model.
 //! - [`regressions`]: regressions files, the recorded failing draws a
 //!   run replays first.
+//! - [`footprint`] and [`changes`]: per-property file coverage footprints
+//!   and change-based selection (`--footprints`, `--since`, `--changed`).
 //! - [`fixture`]: filesystem fixtures, temporary and permanent directories
 //!   under [`.minigun`](fixture::ROOT).
 //! - [`run`]: the harness behind [`main!`], and [`check`] and
@@ -35,6 +38,21 @@
 //! - [`report`]: how a run writes its outcomes: the rich, quiet and JSON
 //!   reports.
 //! - [`tutorial`]: the tutorial, ported from minigun-py's.
+//!
+//! # Optional Cargo features
+//!
+//! Default features are empty (`default = []`), keeping the core crate
+//! std-only with zero extra runtime dependencies:
+//!
+//! - `rand_core`: implements `rand_core::TryRng` (and `rand_core::Rng`) and
+//!   `rand_core::SeedableRng` for [`Rng`].
+//! - `arbitrary`: adds `generate::from_arbitrary` and
+//!   `generate::from_arbitrary_bytes` for `arbitrary::Arbitrary` types.
+//! - `jiff`: adds `generate::jiff` (`dates`, `datetimes`, `timestamps`) and
+//!   [`Generate`] impls for `jiff::civil::Date`, `DateTime`, and `Timestamp`.
+//! - `chrono`: adds `generate::chrono` (`dates`, `datetimes`,
+//!   `utc_datetimes`) and [`Generate`] impls for `chrono::NaiveDate`,
+//!   `NaiveDateTime`, and `DateTime<Utc>`.
 //!
 //! A test target that runs properties declares `harness = false` and
 //! takes its `main` from [`main!`]:
@@ -68,6 +86,8 @@
 //! budget and fixes the seed; `cargo test --test props sort` runs only
 //! the properties whose descriptions contain `sort`. The [`run`] module
 //! lists every flag.
+
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 // A failing law is caught by unwinding; under panic = "abort" it would
 // end the process instead of being reported and shrunk.

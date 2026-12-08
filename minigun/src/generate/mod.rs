@@ -25,6 +25,16 @@
 //! pass and fail on the same value, and a seed no longer replays it: use
 //! the `btree_` forms when the order matters.
 //!
+//! # Optional feature generators
+//!
+//! - `feature = "arbitrary"`: `from_arbitrary`, `from_arbitrary_bytes`,
+//!   and `ARBITRARY_MAX_BYTES` wrap `arbitrary::Arbitrary` types.
+//! - `feature = "jiff"`: `jiff` (`dates`, `datetimes`, `timestamps`) and
+//!   [`Generate`] impls for `jiff::civil::Date`, `DateTime`, and `Timestamp`.
+//! - `feature = "chrono"`: `chrono` (`dates`, `datetimes`,
+//!   `utc_datetimes`) and [`Generate`] impls for `chrono::NaiveDate`,
+//!   `NaiveDateTime`, and `DateTime<Utc>`.
+//!
 //! ```
 //! use minigun::generate::{int_range, vecs};
 //! use minigun::Rng;
@@ -46,20 +56,23 @@ use crate::shrink::{self, Dissection, Product};
 #[cfg(feature = "arbitrary")]
 mod arbitrary_gen;
 #[cfg(feature = "chrono")]
+#[cfg_attr(docsrs, doc(cfg(feature = "chrono")))]
 #[path = "chrono_gen.rs"]
 pub mod chrono;
 mod collections;
 mod combinators;
 mod inferred;
 #[cfg(feature = "jiff")]
+#[cfg_attr(docsrs, doc(cfg(feature = "jiff")))]
 #[path = "jiff_gen.rs"]
 pub mod jiff;
 mod numbers;
 mod strings;
 
 #[cfg(feature = "arbitrary")]
+#[cfg_attr(docsrs, doc(cfg(feature = "arbitrary")))]
 pub use arbitrary_gen::{
-    DEFAULT_MAX_BYTES, from_arbitrary, from_arbitrary_bytes,
+    ARBITRARY_MAX_BYTES, from_arbitrary, from_arbitrary_bytes,
 };
 
 pub use collections::{
@@ -116,6 +129,7 @@ impl<T> fmt::Debug for Generator<T> {
 impl<T: Clone + 'static> Generator<T> {
     /// A generator from a sampler and the cardinality of its domain (an
     /// upper bound when the exact size is unknown).
+    #[must_use]
     pub fn new(
         cardinality: Cardinality,
         sample: impl Fn(&mut Rng) -> Option<Dissection<T>> + 'static,
@@ -406,10 +420,14 @@ fn sized_cardinality(
     }
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
 /// Tuples of generators, which [`tuples`] combines.
 ///
-/// Implemented for tuples of one to twelve generators.
-pub trait Tuple {
+/// Sealed and implemented for tuples of one to twelve generators.
+pub trait Tuple: sealed::Sealed {
     /// The tuple of the generators' values.
     type Output;
 
@@ -438,6 +456,8 @@ pub fn tuples<P: Tuple>(generators: P) -> Generator<P::Output> {
 
 macro_rules! tuple_impls {
     ($( ($($T:ident $index:tt),+) )+) => {$(
+        impl<$($T: Clone + 'static),+> sealed::Sealed for ($(Generator<$T>,)+) {}
+
         impl<$($T: Clone + 'static),+> Tuple for ($(Generator<$T>,)+) {
             type Output = ($($T,)+);
 

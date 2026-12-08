@@ -124,6 +124,7 @@ fn panic_same_location(seed: u64, split: i32) -> bool {
         Some(Failure::Panic {
             message: first,
             location: Some(at),
+            ..
         }),
     ) = (result.counter_example, found_failure)
     else {
@@ -136,8 +137,11 @@ fn panic_same_location(seed: u64, split: i32) -> bool {
     found.args == expected.to_string()
         && matches!(
             &found.failure,
-            Failure::Panic { message, location: Some(location) }
-                if *message == expected.to_string() && *location == at
+            Failure::Panic {
+                message,
+                location: Some(location),
+                ..
+            } if *message == expected.to_string() && *location == at
         )
 }
 

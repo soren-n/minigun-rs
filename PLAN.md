@@ -990,6 +990,30 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
 
 (All deferred items from the 0.5.0 plan have been implemented.)
 
+## 1.0 Readiness Notes
+
+Completed pre-1.0 API polish (post-0.6.0): encapsulated `SpecificationError`,
+sealed `shrink::Product` and `generate::Tuple`, marked `Failure`'s struct
+variants `#[non_exhaustive]` and added `Display`, made `Coverage`'s `Eq`
+NaN-safe, added `Eq`/`Ord` on `Cardinality` and `Default`/owned `IntoIterator`
+on `Stream`, renamed `FootprintsError` -> `FootprintError` and
+`DEFAULT_MAX_BYTES` -> `ARBITRARY_MAX_BYTES`, re-exported `Changes` from
+`changes`, added `#[must_use]` on core constructors, and enabled
+`docs.rs` `doc_cfg` feature badges.
+
+Remaining deliberate decisions to review before freezing `1.0.0`:
+- Runner internal functions (`find_counter_example`, `evaluate_property`,
+  `evaluate_recorded`, `property_rng`, `TimeBudget`, `PropertyPlan`,
+  `main_with`, `footprint::update`/`digest`, `changes::skeleton_digest`):
+  decide which to commit to as stable public API vs demote/remove.
+- Parameter order alignment between `generate::examples(gen, count, seed)`
+  and `specify::first_arguments(prop, seed, count)`.
+- Signature ergonomics: `combine`/`select` (`&impl Fn` vs `impl Fn`),
+  `MainOptions::regressions` vs `CheckOptions::regressions` path bounds,
+  and `MainOptions::attempt_timeout` (`f64` vs `Duration`).
+- Public 0.x optional dependencies (`rand_core 0.10`, `chrono 0.4`) and
+  removing `"may change in any 0.x release"` disclaimers.
+
 ## Open questions (decide in their phase)
 
 - **Staleness and hash collections (phase 6).** `Debug` of `HashMap` and

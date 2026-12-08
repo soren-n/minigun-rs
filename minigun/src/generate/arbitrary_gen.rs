@@ -9,11 +9,13 @@ use arbitrary::{Arbitrary, Unstructured};
 
 use crate::generate::{Generator, bounded_vecs, ints};
 
-/// Default upper bound on the byte buffer drawn for [`from_arbitrary`].
-pub const DEFAULT_MAX_BYTES: usize = 1024;
+/// Default upper bound on the byte buffer drawn for [`from_arbitrary`]
+/// (requires `feature = "arbitrary"`).
+pub const ARBITRARY_MAX_BYTES: usize = 1024;
 
 /// A generator for any type implementing [`arbitrary::Arbitrary`], drawing up
-/// to [`DEFAULT_MAX_BYTES`] bytes of entropy per attempt.
+/// to [`ARBITRARY_MAX_BYTES`] bytes of entropy per attempt (requires
+/// `feature = "arbitrary"`).
 ///
 /// Counterexamples shrink by trimming the underlying byte buffer (chunk
 /// removal, then byte values toward `0`) and re-running
@@ -24,11 +26,11 @@ pub fn from_arbitrary<T>() -> Generator<T>
 where
     T: for<'a> Arbitrary<'a> + Clone + 'static,
 {
-    from_arbitrary_bytes(0, DEFAULT_MAX_BYTES)
+    from_arbitrary_bytes(0, ARBITRARY_MAX_BYTES)
 }
 
 /// [`from_arbitrary`] with an explicit byte-buffer length range
-/// `min_bytes..=max_bytes`.
+/// `min_bytes..=max_bytes` (requires `feature = "arbitrary"`).
 ///
 /// # Panics
 ///

@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- 1.0.0 public API readiness polish:
+  - Encapsulated `specify::SpecificationError` behind `.message()` (matching
+    every other error type in the crate).
+  - Sealed `shrink::Product` and `generate::Tuple` (matching `Integer` and
+    `Float`).
+  - Marked `search::Failure`'s struct variants (`Panic`, `Crash`, `Timeout`)
+    `#[non_exhaustive]` and implemented `fmt::Display` for `Failure`.
+  - Fixed `search::Coverage`'s `PartialEq`/`Eq` implementation to handle NaN
+    reflexively, implemented `Eq` + `Ord` on `Cardinality`, implemented
+    `Default` and owned `IntoIterator` on `Stream`, and guarded
+    `Search::evaluations()` / `Outcome::evaluations()` with `saturating_sub`.
+  - Renamed `footprint::FootprintsError` to `footprint::FootprintError`,
+    re-exported `Changes` from `minigun::changes`, renamed
+    `generate::DEFAULT_MAX_BYTES` to `generate::ARBITRARY_MAX_BYTES`, added
+    `#[must_use]` on core constructors (`prop`, `async_prop`,
+    `async_prop_with`, `neg`, `conj`, `combine`, `Generator::new`,
+    `shrink::tuple`, `shrink::product`), and enabled `docs.rs` feature
+    badges (`doc_cfg`).
 - `#[prop("...")]` now supports `async fn` laws (including borrowed `&str`,
   `&[T]`, and `&T` parameters and named-argument counterexample rendering),
   driving them with `minigun::block_on` by default or a caller-supplied
