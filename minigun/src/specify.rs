@@ -58,7 +58,8 @@ use crate::cardinality::Cardinality;
 use crate::generate::{EXAMPLE_DRAWS_PER_VALUE, Generator};
 use crate::rng::Rng;
 use crate::search::{
-    self, Argument, CounterExample, Coverage, Replay, Search, Verdict,
+    self, Argument, CounterExample, Coverage, Failure, Replay, Search,
+    SearchEvent, ShrinkOutcome, Verdict,
 };
 
 /// A specification: a tree of properties under negation and conjunction.
@@ -78,17 +79,52 @@ impl From<Prop> for Spec {
     }
 }
 
+/// Callback notified once recorded draws have been validated, receiving the
+/// stale entries and the `(seed, attempt)` metadata of valid replays.
+pub(crate) type ReplaysChecked<'a> =
+    &'a mut dyn FnMut(&[Recorded], &[(u64, usize)]);
+
+/// Explicit progress callback forwarded into [`search::search_with_progress`]
+/// and [`search::shrink_from`].
+pub(crate) type Progress<'a> = &'a mut dyn FnMut(SearchEvent<'_>);
+
 /// The search a property runs, its law and generator erased.
 trait Law {
     /// The search, after the replays of the `recorded` draws that still
     /// draw what they recorded, and the stale ones.
+    #[allow(clippy::too_many_arguments)]
     fn search(
         &self,
         rng: &mut Rng,
         allowance: &Allowance,
         on_found: Option<&mut dyn FnMut(&CounterExample)>,
         replaying: (&str, &[Recorded]),
+        on_replays_checked: Option<ReplaysChecked<'_>>,
+        progress: Option<Progress<'_>>,
     ) -> (Search, Vec<Recorded>);
+
+    /// Resume shrinking from `accepted_path` in the dissection drawn by
+    /// `rng_state`, skipping the first `start_index` immediate children.
+    #[allow(clippy::too_many_arguments, dead_code)]
+    fn shrink_from(
+        &self,
+        rng_state: [u64; 4],
+        accepted_path: &[usize],
+        start_index: usize,
+        expected_failure: &Failure,
+        deadline: Option<Instant>,
+        on_node: &mut dyn FnMut(&str, &[Argument]),
+        progress: Option<Progress<'_>>,
+    ) -> ShrinkOutcome;
+
+    /// Render the node at `accepted_path` in the dissection drawn by
+    /// `rng_state` without evaluating the law.
+    #[allow(dead_code)]
+    fn render_node(
+        &self,
+        rng_state: [u64; 4],
+        accepted_path: &[usize],
+    ) -> Option<(String, Vec<Argument>)>;
 
     /// The arguments of one draw from `rng`, or `None` when the
     /// generator discards it.
@@ -123,27 +159,37 @@ where
         allowance: &Allowance,
         on_found: Option<&mut dyn FnMut(&CounterExample)>,
         (desc, recorded): (&str, &[Recorded]),
+        on_replays_checked: Option<ReplaysChecked<'_>>,
+        progress: Option<Progress<'_>>,
     ) -> (Search, Vec<Recorded>) {
         let mut replays = Vec::new();
+        let mut replay_meta = Vec::new();
         let mut stale = Vec::new();
         for entry in recorded {
-            match self.redraw(desc, entry.seed, entry.attempt) {
-                Some(dissection)
+            match self.redraw_with_state(desc, entry.seed, entry.attempt) {
+                Some((dissection, rng_state))
                     if same_drawn(
                         &self.drawn_text(&dissection.head),
                         &entry.drawn,
                     ) =>
                 {
+                    if on_replays_checked.is_some() {
+                        replay_meta.push((entry.seed, entry.attempt));
+                    }
                     replays.push(Replay {
                         seed: entry.seed,
                         attempt: entry.attempt,
                         dissection,
+                        rng_state,
                     });
                 }
                 _ => stale.push(entry.clone()),
             }
         }
-        let search = search::search_rendered(
+        if let Some(notify) = on_replays_checked {
+            notify(&stale, &replay_meta);
+        }
+        let search = search::search_with_progress(
             rng,
             &self.law,
             &self.generator,
@@ -151,8 +197,46 @@ where
             (allowance.deadline, allowance.shrink_deadline),
             on_found,
             (self.render.as_deref(), replays),
+            progress,
         );
         (search, stale)
+    }
+
+    fn shrink_from(
+        &self,
+        rng_state: [u64; 4],
+        accepted_path: &[usize],
+        start_index: usize,
+        expected_failure: &Failure,
+        deadline: Option<Instant>,
+        on_node: &mut dyn FnMut(&str, &[Argument]),
+        progress: Option<Progress<'_>>,
+    ) -> ShrinkOutcome {
+        search::shrink_from(
+            &self.law,
+            &self.generator,
+            self.render.as_deref(),
+            rng_state,
+            accepted_path,
+            start_index,
+            expected_failure,
+            deadline,
+            on_node,
+            progress,
+        )
+    }
+
+    fn render_node(
+        &self,
+        rng_state: [u64; 4],
+        accepted_path: &[usize],
+    ) -> Option<(String, Vec<Argument>)> {
+        search::render_node(
+            &self.generator,
+            self.render.as_deref(),
+            rng_state,
+            accepted_path,
+        )
     }
 
     fn drawn_at(
@@ -161,8 +245,8 @@ where
         seed: u64,
         attempt: usize,
     ) -> Option<Vec<(String, String)>> {
-        self.redraw(desc, seed, attempt)
-            .map(|dissection| self.drawn_text(&dissection.head))
+        self.redraw_with_state(desc, seed, attempt)
+            .map(|(dissection, _)| self.drawn_text(&dissection.head))
     }
 
     fn draw(&self, rng: &mut Rng) -> Option<Example> {
@@ -191,22 +275,25 @@ fn same_drawn(a: &[(String, String)], b: &[(String, String)]) -> bool {
 }
 
 impl<A: Clone + Debug + 'static, F> TypedLaw<A, F> {
-    /// What attempt `attempt` of a run seeded with `seed` drew, or `None`
-    /// when it was discarded. The attempts of a run draw in sequence from
-    /// the property's source, and the law never draws from it: the
+    /// What attempt `attempt` of a run seeded with `seed` drew, together with
+    /// the `Rng` state captured immediately before drawing that attempt, or
+    /// `None` when it was discarded. The attempts of a run draw in sequence
+    /// from the property's source, and the law never draws from it: the
     /// attempts before it are drawn and dropped.
-    fn redraw(
+    fn redraw_with_state(
         &self,
         desc: &str,
         seed: u64,
         attempt: usize,
-    ) -> Option<crate::shrink::Dissection<A>> {
+    ) -> Option<(crate::shrink::Dissection<A>, [u64; 4])> {
         let mut source = property_rng(seed, desc);
         let mut drawn = None;
+        let mut state = source.state();
         for _ in 0..=attempt {
+            state = source.state();
             drawn = self.generator.sample(&mut source);
         }
-        drawn
+        drawn.map(|dissection| (dissection, state))
     }
 }
 
@@ -297,6 +384,41 @@ impl Prop {
         assert!(attempts >= 1, "attempts requires attempts >= 1, got 0");
         self.attempts = Some(attempts);
         self
+    }
+
+    /// Resume shrinking from `accepted_path` in the dissection drawn by
+    /// `rng_state`, skipping the first `start_index` immediate children.
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub(crate) fn shrink_from(
+        &self,
+        rng_state: [u64; 4],
+        accepted_path: &[usize],
+        start_index: usize,
+        expected_failure: &Failure,
+        deadline: Option<Instant>,
+        on_node: &mut dyn FnMut(&str, &[Argument]),
+        progress: Option<Progress<'_>>,
+    ) -> ShrinkOutcome {
+        self.law.shrink_from(
+            rng_state,
+            accepted_path,
+            start_index,
+            expected_failure,
+            deadline,
+            on_node,
+            progress,
+        )
+    }
+
+    /// Render the node at `accepted_path` in the dissection drawn by
+    /// `rng_state` without evaluating the law.
+    #[allow(dead_code)]
+    pub(crate) fn render_node(
+        &self,
+        rng_state: [u64; 4],
+        accepted_path: &[usize],
+    ) -> Option<(String, Vec<Argument>)> {
+        self.law.render_node(rng_state, accepted_path)
     }
 }
 
@@ -927,6 +1049,69 @@ pub fn evaluate_property(
     evaluate_recorded(seed, prop, negated, allowance, on_found, &[])
 }
 
+/// Assemble the final [`Outcome`] of a property from its [`Search`] and any
+/// stale recorded draws, applying [`judge`] and [`stale_error`].
+pub(crate) fn finish_outcome(
+    desc: &str,
+    negated: bool,
+    duration: Duration,
+    search: Search,
+    stale: Vec<Recorded>,
+) -> Outcome {
+    let (mut holds, mut error) = judge(desc, &search, negated);
+    if !stale.is_empty() {
+        holds = false;
+        let mut text = stale_error(desc, &stale);
+        if let Some(error) = error {
+            text.push('\n');
+            text.push_str(&error);
+        }
+        error = Some(text);
+    }
+    Outcome {
+        desc: desc.to_string(),
+        negated,
+        holds,
+        duration,
+        attempts: search.attempts,
+        discards: search.discards,
+        counter_example: search.counter_example,
+        error,
+        labels: search.labels,
+        coverage: search.coverage,
+        replayed: search.replayed,
+        stale,
+    }
+}
+
+/// [`evaluate_recorded`], emitting replay checks and [`SearchEvent`] progress
+/// callbacks for process-mode workers. Unlike [`evaluate_recorded`], `on_found`
+/// is forwarded even when `negated` is `true` so a supervisor can track
+/// in-process shrinking before gating user-facing reporting on `!negated`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_with_progress(
+    seed: u64,
+    prop: &Prop,
+    negated: bool,
+    allowance: &Allowance,
+    on_found: Option<&mut dyn FnMut(&CounterExample)>,
+    recorded: &[Recorded],
+    on_replays_checked: Option<ReplaysChecked<'_>>,
+    progress: Option<Progress<'_>>,
+) -> Outcome {
+    let started = Instant::now();
+    let mut rng = property_rng(seed, &prop.desc);
+    let (search, stale) = prop.law.search(
+        &mut rng,
+        allowance,
+        on_found,
+        (&prop.desc, recorded),
+        on_replays_checked,
+        progress,
+    );
+    finish_outcome(&prop.desc, negated, started.elapsed(), search, stale)
+}
+
 /// [`evaluate_property`], replaying the `recorded` draws of earlier runs
 /// in order before the property's own attempts. One whose attempt no
 /// longer draws the arguments it recorded is stale: it is not replayed,
@@ -947,37 +1132,10 @@ pub fn evaluate_recorded(
     on_found: Option<&mut dyn FnMut(&CounterExample)>,
     recorded: &[Recorded],
 ) -> Outcome {
-    let started = Instant::now();
-    let mut rng = property_rng(seed, &prop.desc);
     let on_found = if negated { None } else { on_found };
-    let (search, stale) =
-        prop.law
-            .search(&mut rng, allowance, on_found, (&prop.desc, recorded));
-    let duration = started.elapsed();
-    let (mut holds, mut error) = judge(&prop.desc, &search, negated);
-    if !stale.is_empty() {
-        holds = false;
-        let mut text = stale_error(&prop.desc, &stale);
-        if let Some(error) = error {
-            text.push('\n');
-            text.push_str(&error);
-        }
-        error = Some(text);
-    }
-    Outcome {
-        desc: prop.desc.clone(),
-        negated,
-        holds,
-        duration,
-        attempts: search.attempts,
-        discards: search.discards,
-        counter_example: search.counter_example,
-        error,
-        labels: search.labels,
-        coverage: search.coverage,
-        replayed: search.replayed,
-        stale,
-    }
+    evaluate_with_progress(
+        seed, prop, negated, allowance, on_found, recorded, None, None,
+    )
 }
 
 /// The error of a property with stale recorded draws, as minigun-py
@@ -1310,5 +1468,167 @@ mod tests {
         let mut record = Record::default();
         assert!(evaluate(1, &spec, &mut record).is_err());
         assert_eq!(record.started, Vec::<String>::new());
+    }
+
+    #[test]
+    fn evaluate_with_progress_reports_replays_and_shrink_from_matches() {
+        let p = prop("bounded", int_range(0, 200), |x: i32| x < 180);
+        // Find a failing draw at attempt > 0 under seed 11 and a passing draw
+        // under seed 12.
+        let baseline =
+            super::evaluate_property(11, &p, false, &Allowance::new(500), None);
+        let failing = baseline.counter_example.expect("failing");
+        assert!(
+            failing.attempt > 0,
+            "want attempt > 0 to exercise state capture"
+        );
+        let failing_drawn = p.drawn_at(11, failing.attempt).expect("drawn");
+        let passing_attempt = (0..50)
+            .find(|&i| {
+                let d = p.drawn_at(12, i).expect("drawn");
+                d[0].1.parse::<i32>().unwrap() < 180
+            })
+            .expect("passing attempt");
+        let passing_drawn = p.drawn_at(12, passing_attempt).expect("drawn");
+
+        let stale_entry =
+            super::Recorded::new(99, 0, vec![("_0".into(), "999999".into())]);
+        let recorded = vec![
+            stale_entry.clone(),
+            super::Recorded::new(12, passing_attempt, passing_drawn),
+            super::Recorded::new(11, failing.attempt, failing_drawn),
+        ];
+
+        let mut checked = None;
+        let mut replay_states = Vec::new();
+        let outcome = super::evaluate_with_progress(
+            7,
+            &p,
+            false,
+            &Allowance::new(10),
+            None,
+            &recorded,
+            Some(&mut |stale, valid| {
+                checked = Some((stale.to_vec(), valid.to_vec()));
+            }),
+            Some(&mut |event| {
+                if let crate::search::SearchEvent::TryingReplay {
+                    index,
+                    replayed,
+                    rng_state,
+                } = event
+                {
+                    replay_states.push((index, replayed, rng_state));
+                }
+            }),
+        );
+        assert_eq!(
+            checked,
+            Some((
+                vec![stale_entry],
+                vec![(12, passing_attempt), (11, failing.attempt)]
+            ))
+        );
+        assert_eq!(replay_states.len(), 2);
+        assert_eq!((replay_states[0].0, replay_states[0].1), (0, 0));
+        assert_eq!((replay_states[1].0, replay_states[1].1), (1, 1));
+        assert!(!outcome.holds);
+        assert!(outcome.error.as_deref().is_some_and(
+            |e| e.contains("stale") || e.contains("no longer draw")
+        ));
+        let replayed_ce = outcome.counter_example.expect("replayed ce");
+        assert_eq!(replayed_ce.seed, Some(11));
+        assert_eq!(replayed_ce.args, "180");
+
+        // Prop::shrink_from + Prop::render_node on replay 1's captured
+        // rng_state redraws and shrinks in O(1) to the exact same result.
+        let fail_state = replay_states[1].2;
+        let mut root = None;
+        let shrunk = p.shrink_from(
+            fail_state,
+            &[],
+            0,
+            &crate::search::Failure::False,
+            None,
+            &mut |args, _| root = Some(args.to_string()),
+            None,
+        );
+        let crate::search::ShrinkOutcome::Finished { minimal, steps, .. } =
+            shrunk
+        else {
+            panic!("expected Finished");
+        };
+        assert!(minimal);
+        assert_eq!(steps.last().map(|(_, a, _, _)| a.as_str()), Some("180"));
+        assert_eq!(p.render_node(fail_state, &[]).map(|(a, _)| a), root);
+    }
+
+    #[test]
+    fn evaluate_with_progress_emits_replays_finished_and_negated_on_found() {
+        let p = prop("bounded", int_range(0, 200), |x: i32| {
+            crate::search::assume(x % 2 == 0);
+            x < 50
+        });
+        let odd_attempt = (0..100)
+            .find(|&i| {
+                let d = p.drawn_at(12, i).expect("drawn");
+                d[0].1.parse::<i32>().unwrap() % 2 != 0
+            })
+            .expect("odd attempt");
+        let even_pass = (0..100)
+            .find(|&i| {
+                let d = p.drawn_at(12, i).expect("drawn");
+                let v = d[0].1.parse::<i32>().unwrap();
+                v % 2 == 0 && v < 50
+            })
+            .expect("even passing attempt");
+        let recorded = vec![
+            super::Recorded::new(
+                12,
+                even_pass,
+                p.drawn_at(12, even_pass).unwrap(),
+            ),
+            super::Recorded::new(
+                12,
+                odd_attempt,
+                p.drawn_at(12, odd_attempt).unwrap(),
+            ),
+        ];
+
+        let mut finished_replayed = None;
+        let mut saw_found = false;
+        let negated_outcome = super::evaluate_with_progress(
+            11,
+            &p,
+            true,
+            &Allowance::new(500),
+            Some(&mut |_| saw_found = true),
+            &recorded,
+            None,
+            Some(&mut |event| {
+                if let crate::search::SearchEvent::ReplaysFinished {
+                    replayed,
+                } = event
+                {
+                    finished_replayed = Some(replayed);
+                }
+            }),
+        );
+        assert!(negated_outcome.holds);
+        assert_eq!(negated_outcome.replayed, 1);
+        assert_eq!(finished_replayed, Some(1));
+        assert!(saw_found);
+
+        // evaluate_recorded still suppresses on_found when negated == true.
+        let mut recorded_saw_found = false;
+        let _ = super::evaluate_recorded(
+            11,
+            &p,
+            true,
+            &Allowance::new(500),
+            Some(&mut |_| recorded_saw_found = true),
+            &recorded,
+        );
+        assert!(!recorded_saw_found);
     }
 }

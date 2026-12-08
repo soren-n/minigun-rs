@@ -629,6 +629,71 @@ pub(crate) struct Replay<A> {
     pub(crate) attempt: usize,
     /// The arguments drawn again.
     pub(crate) dissection: Dissection<A>,
+    /// The `Rng` state captured immediately before drawing this replay, so a
+    /// respawned shrink worker can redraw it in `O(1)`.
+    pub(crate) rng_state: [u64; 4],
+}
+
+/// Progress events emitted by [`search_with_progress`] and [`shrink_from`].
+///
+/// Passed explicitly rather than stored in a thread-local, so a law that runs
+/// a nested search (such as `minigun::check`) never emits events into an outer
+/// process-mode worker's IPC channel.
+#[allow(dead_code)] // Consumed by process mode in phase 9 step 3.
+pub(crate) enum SearchEvent<'a> {
+    /// About to evaluate recorded replay `index` (after `replayed` replays
+    /// have already been evaluated), with the `Rng` state that draws it.
+    TryingReplay {
+        index: usize,
+        replayed: usize,
+        rng_state: [u64; 4],
+    },
+    /// About to call the law for recorded replay `index`.
+    RunningReplay { index: usize },
+    /// All recorded replays finished without failing; `replayed` is the
+    /// exact count of non-discarded replays.
+    ReplaysFinished { replayed: usize },
+    /// About to draw attempt `attempt` (with `discards` prior discards) from
+    /// `rng_state`.
+    TryingDraw {
+        attempt: usize,
+        discards: usize,
+        rng_state: [u64; 4],
+    },
+    /// About to call the law for attempt `attempt`.
+    RunningAttempt { attempt: usize },
+    /// About to advance `shrinks.next()` to build the next shrink candidate,
+    /// clearing any previous `RunningShrink` attribution.
+    PreparingShrink,
+    /// About to call the law for immediate shrink child `index` of the
+    /// current node.
+    RunningShrink { index: usize },
+    /// Shrinking accepted child `index` of the current node in-process.
+    AcceptedShrink {
+        index: usize,
+        args: &'a str,
+        arguments: &'a [Argument],
+        failure: &'a Failure,
+    },
+}
+
+/// Result of resuming shrinking from an already-accepted path in a dissection
+/// (used by process mode's respawned shrink workers).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Consumed by process mode in phase 9 step 3.
+pub(crate) enum ShrinkOutcome {
+    /// The root draw was discarded or `accepted_path` did not exist
+    /// (non-deterministic generator).
+    InvalidPath,
+    /// Reached a local minimum (`minimal = true`) or stopped at `deadline`
+    /// (`minimal = false`) without crashing. Carries the formatted node at
+    /// `accepted_path` plus any further in-process accepted steps.
+    Finished {
+        node_args: String,
+        node_arguments: Vec<Argument>,
+        minimal: bool,
+        steps: Vec<(usize, String, Vec<Argument>, Failure)>,
+    },
 }
 
 impl Search {
@@ -694,9 +759,95 @@ pub(crate) fn search_rendered<A, V>(
     law: impl Fn(A) -> V,
     generator: &Generator<A>,
     max_attempts: usize,
+    deadlines: (Option<Instant>, Option<Instant>),
+    on_found: Option<&mut dyn FnMut(&CounterExample)>,
+    rendered: (Option<&Render<A>>, Vec<Replay<A>>),
+) -> Search
+where
+    A: Clone + Debug + 'static,
+    V: Verdict,
+{
+    search_with_progress(
+        rng,
+        law,
+        generator,
+        max_attempts,
+        deadlines,
+        on_found,
+        rendered,
+        None,
+    )
+}
+
+/// The first failing candidate found by replays or fresh draws, ready to trim.
+struct FailedAttempt<A> {
+    dissection: Dissection<A>,
+    attempt: usize,
+    failure: Failure,
+    seed: Option<u64>,
+}
+
+/// Run recorded regressions before any fresh draws, returning
+/// how many were evaluated (not discarded) and the first failing replay.
+fn run_replays<'p, A, V>(
+    law: &impl Fn(A) -> V,
+    replays: Vec<Replay<A>>,
+    mut progress: Option<&mut (dyn FnMut(SearchEvent<'_>) + 'p)>,
+) -> (usize, Option<FailedAttempt<A>>)
+where
+    A: Clone + 'static,
+    V: Verdict,
+{
+    let had_replays = !replays.is_empty();
+    let _replaying = Recording::start(None);
+    let mut replayed = 0;
+    for (index, replay) in replays.into_iter().enumerate() {
+        if let Some(progress) = progress.as_deref_mut() {
+            progress(SearchEvent::TryingReplay {
+                index,
+                replayed,
+                rng_state: replay.rng_state,
+            });
+        }
+        let args = replay.dissection.head.clone();
+        if let Some(progress) = progress.as_deref_mut() {
+            progress(SearchEvent::RunningReplay { index });
+        }
+        match evaluate(law, args) {
+            Evaluation::Discarded => {}
+            Evaluation::Holds => replayed += 1,
+            Evaluation::Fails(failure) => {
+                replayed += 1;
+                return (
+                    replayed,
+                    Some(FailedAttempt {
+                        dissection: replay.dissection,
+                        attempt: replay.attempt,
+                        failure,
+                        seed: Some(replay.seed),
+                    }),
+                );
+            }
+        }
+    }
+    if had_replays && let Some(progress) = progress {
+        progress(SearchEvent::ReplaysFinished { replayed });
+    }
+    (replayed, None)
+}
+
+/// [`search_rendered`], emitting explicit [`SearchEvent`] progress callbacks
+/// when `progress` is `Some`.
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
+pub(crate) fn search_with_progress<A, V>(
+    rng: &mut Rng,
+    law: impl Fn(A) -> V,
+    generator: &Generator<A>,
+    max_attempts: usize,
     (deadline, shrink_deadline): (Option<Instant>, Option<Instant>),
     on_found: Option<&mut dyn FnMut(&CounterExample)>,
     (render, replays): (Option<&Render<A>>, Vec<Replay<A>>),
+    mut progress: Option<&mut dyn FnMut(SearchEvent<'_>)>,
 ) -> Search
 where
     A: Clone + Debug + 'static,
@@ -707,27 +858,8 @@ where
     let _hook = HookGuard::acquire();
     // Replays come first, their labels unrecorded; the first that still
     // fails is the counterexample, and no attempt is made.
-    let mut replayed = 0;
-    let mut failed = None;
-    {
-        let _replaying = Recording::start(None);
-        for replay in replays {
-            match evaluate(&law, replay.dissection.head.clone()) {
-                Evaluation::Discarded => {}
-                Evaluation::Holds => replayed += 1,
-                Evaluation::Fails(failure) => {
-                    replayed += 1;
-                    failed = Some((
-                        replay.dissection,
-                        replay.attempt,
-                        failure,
-                        Some(replay.seed),
-                    ));
-                    break;
-                }
-            }
-        }
-    }
+    let (replayed, mut failed) =
+        run_replays(&law, replays, progress.as_deref_mut());
     let recording = Recording::start(Some(Recorder::default()));
     let limit = if failed.is_some() { 0 } else { max_attempts };
     let mut attempts = limit;
@@ -739,12 +871,23 @@ where
             attempts = attempt;
             break;
         }
+        if let Some(progress) = progress.as_deref_mut() {
+            progress(SearchEvent::TryingDraw {
+                attempt,
+                discards,
+                rng_state: rng.state(),
+            });
+        }
         let Some(dissection) = generator.sample(rng) else {
             discards += 1;
             continue;
         };
+        let args = dissection.head.clone();
+        if let Some(progress) = progress.as_deref_mut() {
+            progress(SearchEvent::RunningAttempt { attempt });
+        }
         record(|recorder| recorder.given.clear());
-        let evaluation = evaluate(&law, dissection.head.clone());
+        let evaluation = evaluate(&law, args);
         if !matches!(evaluation, Evaluation::Discarded) {
             record(Recorder::count);
         }
@@ -753,7 +896,12 @@ where
             Evaluation::Discarded => discards += 1,
             Evaluation::Fails(failure) => {
                 attempts = attempt + 1;
-                failed = Some((dissection, attempt, failure, None));
+                failed = Some(FailedAttempt {
+                    dissection,
+                    attempt,
+                    failure,
+                    seed: None,
+                });
                 break;
             }
         }
@@ -761,7 +909,13 @@ where
     let recorder = recording
         .finish()
         .expect("the search's recorder is installed until finished");
-    let counter_example = failed.map(|(dissection, attempt, failure, seed)| {
+    let counter_example = failed.map(|failed| {
+        let FailedAttempt {
+            dissection,
+            attempt,
+            failure,
+            seed,
+        } = failed;
         if let Some(on_found) = on_found {
             on_found(&CounterExample {
                 args: format!("{:?}", dissection.head),
@@ -781,6 +935,7 @@ where
             (attempt, failure),
             shrink_deadline,
             &arguments,
+            progress,
         );
         found.seed = seed;
         found
@@ -795,6 +950,137 @@ where
     }
 }
 
+/// Walk `accepted_path` from the dissection drawn by `rng_state`.
+fn walk_dissection<A: Clone + 'static>(
+    generator: &Generator<A>,
+    rng_state: [u64; 4],
+    accepted_path: &[usize],
+) -> Option<Dissection<A>> {
+    let mut rng = Rng::from_state(rng_state);
+    let mut node = generator.sample(&mut rng)?;
+    for &step in accepted_path {
+        node = node.shrinks.iter().nth(step)?;
+    }
+    Some(node)
+}
+
+/// Format the node at `accepted_path` in the dissection drawn by `rng_state`
+/// without evaluating any law.
+#[allow(dead_code)] // Consumed by process mode in phase 9 step 3.
+pub(crate) fn render_node<A: Clone + Debug + 'static>(
+    generator: &Generator<A>,
+    render: Option<&Render<A>>,
+    rng_state: [u64; 4],
+    accepted_path: &[usize],
+) -> Option<(String, Vec<Argument>)> {
+    let node = walk_dissection(generator, rng_state, accepted_path)?;
+    let args = format!("{:?}", node.head);
+    let arguments = render.map_or_else(Vec::new, |render| render(&node.head));
+    Some((args, arguments))
+}
+
+/// Resume shrinking from `accepted_path` in the dissection drawn by
+/// `rng_state`, skipping the first `start_index` immediate children of that
+/// node.
+///
+/// Calls `on_node` once with the formatted `(args, arguments)` of the node at
+/// `accepted_path` before evaluating any child, so a supervisor always has
+/// the accepted node's text even if child `start_index` crashes immediately.
+/// Emits [`SearchEvent::PreparingShrink`] before advancing `iter.next()`,
+/// [`SearchEvent::RunningShrink`] before calling `law`, and
+/// [`SearchEvent::AcceptedShrink`] whenever an in-process candidate fails
+/// with a failure matching `expected_failure` (for resuming non-crash shrinks).
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(crate) fn shrink_from<A, V>(
+    law: &impl Fn(A) -> V,
+    generator: &Generator<A>,
+    render: Option<&Render<A>>,
+    rng_state: [u64; 4],
+    accepted_path: &[usize],
+    start_index: usize,
+    expected_failure: &Failure,
+    deadline: Option<Instant>,
+    on_node: &mut dyn FnMut(&str, &[Argument]),
+    mut progress: Option<&mut dyn FnMut(SearchEvent<'_>)>,
+) -> ShrinkOutcome
+where
+    A: Clone + Debug + 'static,
+    V: Verdict,
+{
+    let Some(mut node) = walk_dissection(generator, rng_state, accepted_path)
+    else {
+        return ShrinkOutcome::InvalidPath;
+    };
+    let arguments =
+        |value: &A| render.map_or_else(Vec::new, |render| render(value));
+    let node_args = format!("{:?}", node.head);
+    let node_arguments = arguments(&node.head);
+    on_node(&node_args, &node_arguments);
+
+    let _hook = HookGuard::acquire();
+    let _shrinking = Recording::start(None);
+    let mut failure = expected_failure.clone();
+    let mut steps = Vec::new();
+    let mut skip = start_index;
+    let minimal = 'descend: loop {
+        let mut iter = node.shrinks.iter();
+        let mut index = 0;
+        if skip > 0 {
+            if let Some(progress) = progress.as_deref_mut() {
+                progress(SearchEvent::PreparingShrink);
+            }
+            while index < skip {
+                if iter.next().is_none() {
+                    break 'descend true;
+                }
+                index += 1;
+            }
+            skip = 0;
+        }
+        loop {
+            if let Some(progress) = progress.as_deref_mut() {
+                progress(SearchEvent::PreparingShrink);
+            }
+            let Some(child) = iter.next() else {
+                break;
+            };
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break 'descend false;
+            }
+            let args = child.head.clone();
+            if let Some(progress) = progress.as_deref_mut() {
+                progress(SearchEvent::RunningShrink { index });
+            }
+            if let Evaluation::Fails(child_failure) = evaluate(law, args)
+                && failure.same_kind(&child_failure)
+            {
+                node = child;
+                failure = child_failure;
+                let args = format!("{:?}", node.head);
+                let named = arguments(&node.head);
+                if let Some(progress) = progress.as_deref_mut() {
+                    progress(SearchEvent::AcceptedShrink {
+                        index,
+                        args: &args,
+                        arguments: &named,
+                        failure: &failure,
+                    });
+                }
+                steps.push((index, args, named, failure.clone()));
+                continue 'descend;
+            }
+            index += 1;
+        }
+        break true;
+    };
+    ShrinkOutcome::Finished {
+        node_args,
+        node_arguments,
+        minimal,
+        steps,
+    }
+}
+
 /// Walk to a locally minimal dissection failing in the same way. Each
 /// candidate is evaluated once; the failure of the last accepted
 /// candidate is kept, so the report matches the arguments shown. No
@@ -805,6 +1091,7 @@ fn trim<A, V>(
     (attempt, found_failure): (usize, Failure),
     deadline: Option<Instant>,
     arguments: &dyn Fn(&A) -> Vec<Argument>,
+    mut progress: Option<&mut dyn FnMut(SearchEvent<'_>)>,
 ) -> CounterExample
 where
     A: Clone + Debug + 'static,
@@ -817,20 +1104,42 @@ where
     let mut path = vec![format!("{:?}", node.head)];
     let mut path_arguments = vec![arguments(&node.head)];
     let minimal = 'descend: loop {
-        for child in &node.shrinks {
+        let mut iter = node.shrinks.iter();
+        let mut index = 0;
+        loop {
+            if let Some(progress) = progress.as_deref_mut() {
+                progress(SearchEvent::PreparingShrink);
+            }
+            let Some(child) = iter.next() else {
+                break;
+            };
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 break 'descend false;
             }
-            if let Evaluation::Fails(child_failure) =
-                evaluate(law, child.head.clone())
+            let args = child.head.clone();
+            if let Some(progress) = progress.as_deref_mut() {
+                progress(SearchEvent::RunningShrink { index });
+            }
+            if let Evaluation::Fails(child_failure) = evaluate(law, args)
                 && failure.same_kind(&child_failure)
             {
                 node = child;
                 failure = child_failure;
-                path.push(format!("{:?}", node.head));
-                path_arguments.push(arguments(&node.head));
+                let args = format!("{:?}", node.head);
+                let named = arguments(&node.head);
+                if let Some(progress) = progress.as_deref_mut() {
+                    progress(SearchEvent::AcceptedShrink {
+                        index,
+                        args: &args,
+                        arguments: &named,
+                        failure: &failure,
+                    });
+                }
+                path.push(args);
+                path_arguments.push(named);
                 continue 'descend;
             }
+            index += 1;
         }
         break true;
     };
@@ -1168,5 +1477,359 @@ mod tests {
         let _ = search(&int_range(0, 9), 5, |x| x < 3);
         let caught = std::panic::catch_unwind(|| panic!("outside"));
         assert!(caught.is_err());
+    }
+
+    struct ShrinkFixture {
+        generator: Generator<(i32, Vec<i32>)>,
+        expected: CounterExample,
+        rng_state: [u64; 4],
+        accepted_indices: Vec<usize>,
+    }
+
+    fn shrink_baseline_fixture() -> ShrinkFixture {
+        let generator = tuples((int_range(0, 500), vecs(int_range(0, 9))));
+        let render = |pair: &(i32, Vec<i32>)| {
+            vec![
+                super::Argument::new("x", &pair.0),
+                super::Argument::new("xs", &pair.1),
+            ]
+        };
+        let mut rng = Rng::seed(19);
+        let mut captured_state = None;
+        let mut accepted_indices = Vec::new();
+        let baseline = super::search_with_progress(
+            &mut rng,
+            |(x, xs): (i32, Vec<i32>)| x < 42 || xs.len() < 3,
+            &generator,
+            500,
+            (None, None),
+            None,
+            (Some(&render), Vec::new()),
+            Some(&mut |event| match event {
+                super::SearchEvent::TryingDraw { rng_state, .. } => {
+                    captured_state = Some(rng_state);
+                }
+                super::SearchEvent::AcceptedShrink { index, .. } => {
+                    accepted_indices.push(index);
+                }
+                _ => {}
+            }),
+        );
+        ShrinkFixture {
+            generator,
+            expected: baseline.counter_example.expect("counterexample"),
+            rng_state: captured_state.expect("captured rng state"),
+            accepted_indices,
+        }
+    }
+
+    #[test]
+    fn shrink_from_matches_in_process_trim_across_respawns() {
+        let ShrinkFixture {
+            generator,
+            expected,
+            rng_state,
+            accepted_indices,
+        } = shrink_baseline_fixture();
+        let render = |pair: &(i32, Vec<i32>)| {
+            vec![
+                super::Argument::new("x", &pair.0),
+                super::Argument::new("xs", &pair.1),
+            ]
+        };
+        let law = |(x, xs): (i32, Vec<i32>)| x < 42 || xs.len() < 3;
+        assert_ne!(accepted_indices, [] as [usize; 0]);
+
+        let mut root_node = None;
+        let outcome = super::shrink_from(
+            &law,
+            &generator,
+            Some(&render),
+            rng_state,
+            &[],
+            0,
+            &Failure::False,
+            None,
+            &mut |args, arguments| {
+                root_node = Some((args.to_string(), arguments.to_vec()));
+            },
+            None,
+        );
+        let super::ShrinkOutcome::Finished {
+            node_args,
+            node_arguments,
+            minimal,
+            steps,
+        } = outcome
+        else {
+            panic!("expected Finished");
+        };
+        assert!(minimal);
+        assert_eq!(root_node, Some((node_args.clone(), node_arguments)));
+        assert_eq!(steps.len(), expected.shrinks);
+        let mut rebuilt_path = vec![node_args];
+        rebuilt_path.extend(steps.iter().map(|(_, a, _, _)| a.clone()));
+        assert_eq!(rebuilt_path, expected.path);
+        assert_eq!(
+            steps.last().map(|(_, a, _, _)| a.as_str()),
+            Some(expected.args.as_str())
+        );
+
+        let mut path = Vec::new();
+        let crash = Failure::Crash {
+            signal: Some(6),
+            code: None,
+        };
+        for &idx in &accepted_indices {
+            let mut first_run = None;
+            let step_outcome = super::shrink_from(
+                &law,
+                &generator,
+                Some(&render),
+                rng_state,
+                &path,
+                idx,
+                &crash,
+                None,
+                &mut |_, _| {},
+                Some(&mut |event| {
+                    if let super::SearchEvent::RunningShrink { index } = event {
+                        first_run.get_or_insert(index);
+                    }
+                }),
+            );
+            assert!(matches!(
+                step_outcome,
+                super::ShrinkOutcome::Finished { minimal: true, .. }
+            ));
+            assert_eq!(first_run, Some(idx));
+            path.push(idx);
+        }
+        let (final_args, final_named) =
+            super::render_node(&generator, Some(&render), rng_state, &path)
+                .expect("final node");
+        assert_eq!(final_args, expected.args);
+        assert_eq!(final_named, expected.arguments);
+    }
+
+    #[test]
+    fn shrink_from_handles_invalid_paths_deadlines_and_skips() {
+        let generator = int_range(0, 100);
+        let rng_state = Rng::seed(5).state();
+        let law = |x: i32| x < 10;
+
+        assert_eq!(
+            super::render_node(&generator, None, rng_state, &[999_999]),
+            None
+        );
+        assert_eq!(
+            super::shrink_from(
+                &law,
+                &generator,
+                None,
+                rng_state,
+                &[999_999],
+                0,
+                &Failure::False,
+                None,
+                &mut |_, _| panic!("on_node must not run for InvalidPath"),
+                None,
+            ),
+            super::ShrinkOutcome::InvalidPath
+        );
+        let empty_gen = int_range(0, 9).filter(|_| false);
+        assert_eq!(
+            super::shrink_from(
+                &|_: i32| false,
+                &empty_gen,
+                None,
+                rng_state,
+                &[],
+                0,
+                &Failure::False,
+                None,
+                &mut |_, _| panic!("on_node must not run for discarded root"),
+                None,
+            ),
+            super::ShrinkOutcome::InvalidPath
+        );
+        let expired = Instant::now().checked_sub(Duration::from_secs(1));
+        assert!(matches!(
+            super::shrink_from(
+                &law,
+                &generator,
+                None,
+                rng_state,
+                &[],
+                0,
+                &Failure::False,
+                expired,
+                &mut |_, _| {},
+                None,
+            ),
+            super::ShrinkOutcome::Finished {
+                minimal: false,
+                steps,
+                ..
+            } if steps.is_empty()
+        ));
+    }
+
+    #[test]
+    fn shrink_from_skip_resets_child_index_and_handles_exhaustion() {
+        let generator = int_range(0, 100);
+        let rng_state = Rng::seed(5).state();
+        let law = |x: i32| x < 10;
+        let expired = Instant::now().checked_sub(Duration::from_secs(1));
+        assert!(matches!(
+            super::shrink_from(
+                &law,
+                &generator,
+                None,
+                rng_state,
+                &[],
+                100_000,
+                &Failure::False,
+                expired,
+                &mut |_, _| {},
+                None,
+            ),
+            super::ShrinkOutcome::Finished {
+                minimal: true,
+                steps,
+                ..
+            } if steps.is_empty()
+        ));
+        // skip == children.len() past deadline also reports minimal = true.
+        let child_count = {
+            let mut r = Rng::from_state(rng_state);
+            generator.sample(&mut r).unwrap().shrinks.iter().count()
+        };
+        assert!(matches!(
+            super::shrink_from(
+                &law,
+                &generator,
+                None,
+                rng_state,
+                &[],
+                child_count,
+                &Failure::False,
+                expired,
+                &mut |_, _| {},
+                None,
+            ),
+            super::ShrinkOutcome::Finished {
+                minimal: true,
+                steps,
+                ..
+            } if steps.is_empty()
+        ));
+        // Starting with skip > 0 and accepting a shrink resets child index to
+        // 0 on the new node.
+        let mut run_indices = Vec::new();
+        let mut accepted = Vec::new();
+        let skipped = super::shrink_from(
+            &law,
+            &generator,
+            None,
+            rng_state,
+            &[],
+            1,
+            &Failure::False,
+            None,
+            &mut |_, _| {},
+            Some(&mut |event| match event {
+                super::SearchEvent::RunningShrink { index } => {
+                    run_indices.push(index);
+                }
+                super::SearchEvent::AcceptedShrink { index, .. } => {
+                    accepted.push(index);
+                }
+                _ => {}
+            }),
+        );
+        assert!(matches!(
+            skipped,
+            super::ShrinkOutcome::Finished { minimal: true, .. }
+        ));
+        assert_eq!(run_indices.first().copied(), Some(1));
+        assert_ne!(accepted, [] as [usize; 0]);
+        assert!(run_indices.contains(&0));
+    }
+
+    #[test]
+    fn progress_events_track_discards_and_ignore_nested_searches() {
+        let mut log = Vec::new();
+        let mut rng = Rng::seed(7);
+        let generator = int_range(0, 20).filter(|&x| x % 2 == 0);
+        let result = super::search_with_progress(
+            &mut rng,
+            |x: i32| {
+                let inner = find_counter_example(
+                    &mut Rng::seed(1),
+                    |y: i32| y < 5,
+                    &int_range(0, 9),
+                    20,
+                    None,
+                    None,
+                    None,
+                );
+                assert!(inner.counter_example.is_some());
+                x < 10
+            },
+            &generator,
+            50,
+            (None, None),
+            None,
+            (None, Vec::new()),
+            Some(&mut |event| match event {
+                super::SearchEvent::TryingDraw {
+                    attempt, discards, ..
+                } => log.push(format!("D:{attempt}:{discards}")),
+                super::SearchEvent::RunningAttempt { attempt } => {
+                    log.push(format!("A:{attempt}"));
+                }
+                super::SearchEvent::PreparingShrink => {
+                    log.push("P".to_string());
+                }
+                super::SearchEvent::RunningShrink { index } => {
+                    log.push(format!("S:{index}"));
+                }
+                super::SearchEvent::AcceptedShrink { index, .. } => {
+                    log.push(format!("OK:{index}"));
+                }
+                super::SearchEvent::TryingReplay { .. }
+                | super::SearchEvent::RunningReplay { .. }
+                | super::SearchEvent::ReplaysFinished { .. } => {
+                    log.push("R".to_string());
+                }
+            }),
+        );
+        let found = result.counter_example.expect("failing draw");
+        assert_eq!(found.args, "10");
+        // Every RunningAttempt was preceded by a TryingDraw for the same
+        // attempt, and every RunningShrink was preceded by PreparingShrink.
+        for pair in log.windows(2) {
+            if let Some(attempt) = pair[1].strip_prefix("A:") {
+                assert!(
+                    pair[0].starts_with(&format!("D:{attempt}:")),
+                    "{log:?}"
+                );
+            }
+            if pair[1].starts_with("S:") {
+                assert_eq!(pair[0], "P", "{log:?}");
+            }
+        }
+        // Final TryingDraw reported the exact discard count before the failing
+        // attempt, there were no inner-search D: events, and no replay events
+        // were emitted.
+        assert!(log.iter().all(|entry| entry != "R"));
+        let draw_count = log.iter().filter(|e| e.starts_with("D:")).count();
+        assert_eq!(draw_count, result.attempts);
+        assert!(
+            log.contains(&format!("D:{}:{}", found.attempt, result.discards))
+        );
+        assert!(log.contains(&format!("A:{}", found.attempt)));
+        assert!(log.iter().any(|entry| entry.starts_with("OK:")));
     }
 }

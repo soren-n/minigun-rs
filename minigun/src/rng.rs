@@ -114,6 +114,17 @@ impl Rng {
         Rng::seed(self.next_u64())
     }
 
+    /// The internal 256-bit xoshiro256** state, captured before an attempt
+    /// so a respawned shrink worker can redraw that attempt in `O(1)`.
+    pub(crate) fn state(&self) -> [u64; 4] {
+        self.state
+    }
+
+    /// Restore a source from a 256-bit state captured by [`Rng::state`].
+    pub(crate) fn from_state(state: [u64; 4]) -> Rng {
+        Rng { state }
+    }
+
     /// The next 64 random bits; the step of xoshiro256**.
     pub fn next_u64(&mut self) -> u64 {
         let [s0, s1, s2, s3] = &mut self.state;
@@ -597,5 +608,19 @@ mod golden {
     #[test]
     fn draws_are_pinned() {
         assert_eq!(transcript(), EXPECTED);
+    }
+
+    #[test]
+    fn state_round_trips_exact_future_draws() {
+        let mut rng = Rng::for_property(42, "state round-trip");
+        for _ in 0..37 {
+            let _ = rng.next_u64();
+        }
+        let saved = rng.state();
+        let mut restored = Rng::from_state(saved);
+        assert_eq!(restored.state(), saved);
+        for _ in 0..50 {
+            assert_eq!(rng.next_u64(), restored.next_u64());
+        }
     }
 }
