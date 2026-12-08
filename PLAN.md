@@ -19,6 +19,7 @@ as work lands, and record a decision here when it changes.
 | 7     | Stateful testing         | 0.3.0   | Done (2026-12-08) |
 | 8     | Module files, fixtures   | 0.4.0   | Done (2026-12-08) |
 | 9     | Process mode             | 0.5.0   | Done (2026-12-08) |
+| 10    | Change selection, features, tools | 0.6.0   | Done (2026-12-08) |
 
 ## Goals
 

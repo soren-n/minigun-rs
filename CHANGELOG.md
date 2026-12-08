@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (2026-12-08)
+
+Change-based test selection (`-f`/`--footprints`, `--since`, `--changed`),
+runtime-agnostic async laws (`block_on`, `async_prop`, `async_prop_with`),
+optional ecosystem Cargo features (`rand_core`, `arbitrary`, `jiff`,
+`chrono`; all off by default so the core crate stays std-only with zero
+extra runtime dependencies), a deadline attempt floor
+(`budget::MINIMUM_BASELINE = 10`) preventing late-property starvation, and
+standalone microbenchmark (`tools/bench/`) and mutation-testing
+(`tools/mutate.py`) harnesses. This is a minor bump: new public modules
+(`footprint`, `changes`), async helpers, and opt-in features are additive,
+and nothing public was removed.
 
 - Repeatable microbenchmarks (`tools/bench/`) and mutation testing harness
   (`tools/mutate.py`):
