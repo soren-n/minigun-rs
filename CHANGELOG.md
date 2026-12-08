@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `Failure::Crash { signal, code }` and `Failure::Timeout { limit }`
+  variants on `search::Failure`, with `same_kind` matching crashes by
+  signal and exit code and timeouts with each other, and report
+  formatting for Unix signals, Windows NTSTATUS crash codes and
+  timeouts (foundation for phase 9's process mode).
+
 ## 0.4.0 (2026-12-08)
 
 Filesystem fixtures (`minigun::fixture`), module-file checking for

@@ -10,7 +10,8 @@
 //! arithmetic overflow work in laws. Shrinking preserves the kind of
 //! [`Failure`]: a shrunk alternative is accepted only when it fails as
 //! the found counterexample did, by returning `false`, by returning
-//! `Err`, or by panicking at the same source location. Without this a
+//! `Err`, by panicking at the same source location, by crashing with the
+//! same signal and exit code, or by timing out. Without this a
 //! counterexample found by a `false` result could shrink into arguments
 //! that merely crash the law, and the report would describe a different
 //! failure than the one found.
@@ -65,7 +66,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::panic::{self, AssertUnwindSafe, PanicHookInfo};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::generate::Generator;
 use crate::rng::Rng;
@@ -88,24 +89,48 @@ pub enum Failure {
         /// The panic message.
         message: String,
     },
+    /// The worker process ended abnormally (or exited before reporting) while
+    /// evaluating the law in process mode.
+    Crash {
+        /// Unix signal number (e.g. `6` for `SIGABRT`, `11` for `SIGSEGV`),
+        /// when terminated by a signal.
+        signal: Option<i32>,
+        /// Process exit code (including Windows NTSTATUS codes), when the
+        /// process exited with a status.
+        code: Option<i32>,
+    },
+    /// A single evaluation exceeded the configured attempt timeout in process
+    /// mode and its worker was killed.
+    Timeout {
+        /// The configured per-attempt timeout that expired.
+        limit: Duration,
+    },
 }
 
 impl Failure {
     /// Whether two failures are of the same kind: both `false`, both
-    /// `Err`, or both panics at the same location. Shrinking accepts
-    /// only an alternative that fails in the same kind as the
-    /// counterexample found.
+    /// `Err`, both panics at the same location, both crashes with the same
+    /// signal and exit code, or both timeouts. Shrinking accepts only an
+    /// alternative that fails in the same kind as the counterexample found.
     #[must_use]
     pub fn same_kind(&self, other: &Failure) -> bool {
         match (self, other) {
             (Failure::False, Failure::False)
-            | (Failure::Err(_), Failure::Err(_)) => true,
+            | (Failure::Err(_), Failure::Err(_))
+            | (Failure::Timeout { .. }, Failure::Timeout { .. }) => true,
             (
                 Failure::Panic { location, .. },
                 Failure::Panic {
                     location: other, ..
                 },
             ) => location == other,
+            (
+                Failure::Crash { signal, code },
+                Failure::Crash {
+                    signal: other_signal,
+                    code: other_code,
+                },
+            ) => signal == other_signal && code == other_code,
             _ => false,
         }
     }
@@ -959,6 +984,46 @@ mod tests {
         assert!(Failure::Err("a".into()).same_kind(&Failure::Err("b".into())));
         assert!(!Failure::False.same_kind(&Failure::Err("b".into())));
         assert!(!Failure::False.same_kind(&panic_at("a:1:1", "x")));
+
+        let sigabrt = Failure::Crash {
+            signal: Some(6),
+            code: None,
+        };
+        let sigsegv = Failure::Crash {
+            signal: Some(11),
+            code: None,
+        };
+        let exit1 = Failure::Crash {
+            signal: None,
+            code: Some(1),
+        };
+        let exit2 = Failure::Crash {
+            signal: None,
+            code: Some(2),
+        };
+        let bare_crash = Failure::Crash {
+            signal: None,
+            code: None,
+        };
+        let timeout1 = Failure::Timeout {
+            limit: Duration::from_millis(50),
+        };
+        let timeout2 = Failure::Timeout {
+            limit: Duration::from_secs(2),
+        };
+        assert!(sigabrt.same_kind(&sigabrt));
+        assert!(!sigabrt.same_kind(&sigsegv));
+        assert!(exit1.same_kind(&exit1));
+        assert!(!exit1.same_kind(&exit2));
+        assert!(!sigabrt.same_kind(&exit1));
+        assert!(bare_crash.same_kind(&bare_crash));
+        assert!(!bare_crash.same_kind(&sigabrt));
+        assert!(!bare_crash.same_kind(&exit1));
+        assert!(timeout1.same_kind(&timeout2));
+        assert!(!sigabrt.same_kind(&timeout1));
+        assert!(!Failure::False.same_kind(&sigabrt));
+        assert!(!Failure::False.same_kind(&timeout1));
+        assert!(!panic_at("a:1:1", "x").same_kind(&sigabrt));
     }
 
     #[test]

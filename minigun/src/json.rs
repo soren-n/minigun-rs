@@ -11,7 +11,7 @@ pub(crate) enum Json {
     Bool(bool),
     Int(u64),
     /// An integer outside `u64`'s range, as written: negative or large.
-    /// Only read, never built.
+    /// Read from JSON, or built by [`Json::signed`] for negative values.
     BigInt(String),
     Float(f64),
     Str(String),
@@ -22,6 +22,63 @@ pub(crate) enum Json {
 impl Json {
     pub(crate) fn count(count: usize) -> Json {
         Json::Int(u64::try_from(count).expect("a count fits in a u64"))
+    }
+
+    /// A signed integer: non-negative values as [`Json::Int`], negative ones
+    /// as [`Json::BigInt`] (matching how [`parse`] reads them back).
+    #[allow(dead_code)] // Used by wire serialization (phase 9).
+    pub(crate) fn signed(value: i64) -> Json {
+        u64::try_from(value)
+            .map_or_else(|_| Json::BigInt(value.to_string()), Json::Int)
+    }
+
+    /// The value as a single-line JSON string with no extra whitespace or
+    /// embedded newlines, suitable for line-delimited IPC frames. Floats must
+    /// be finite to produce RFC 8259 JSON readable by [`parse`].
+    #[allow(dead_code)] // Used by wire serialization (phase 9).
+    pub(crate) fn compact(&self) -> String {
+        let mut text = String::new();
+        self.write_compact(&mut text);
+        text
+    }
+
+    /// Write the value compactly on a single line.
+    #[allow(dead_code)] // Used by wire serialization (phase 9).
+    fn write_compact(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(value) => {
+                out.push_str(if *value { "true" } else { "false" });
+            }
+            Json::BigInt(text) => out.push_str(text),
+            Json::Int(value) => {
+                let _ = write!(out, "{value}");
+            }
+            Json::Float(value) => out.push_str(&float_text(*value)),
+            Json::Str(text) => write_string(out, text),
+            Json::Array(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    item.write_compact(out);
+                }
+                out.push(']');
+            }
+            Json::Object(entries) => {
+                out.push('{');
+                for (index, (key, value)) in entries.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    write_string(out, key);
+                    out.push(':');
+                    value.write_compact(out);
+                }
+                out.push('}');
+            }
+        }
     }
 
     /// The value written as a document: as Python's
@@ -465,8 +522,23 @@ mod tests {
         check(prop(
             "a written value reads back",
             values(3),
-            |value: Json| parse(&value.document()) == Ok(value),
+            |value: Json| {
+                let compact = value.compact();
+                !compact.contains('\n')
+                    && !compact.contains('\r')
+                    && parse(&value.document()) == Ok(value.clone())
+                    && parse(&compact) == Ok(value)
+            },
         ));
+    }
+
+    #[test]
+    fn signed_integers_round_trip() {
+        for value in [i64::MIN, -1_073_741_819, -1, 0, 1, 42, i64::MAX] {
+            let encoded = Json::signed(value);
+            let compact = encoded.compact();
+            assert_eq!(parse(&compact), Ok(encoded), "{value}");
+        }
     }
 
     #[test]

@@ -99,6 +99,7 @@ pub mod specify;
 pub mod stateful;
 pub mod stream;
 pub mod tutorial;
+mod wire;
 
 #[cfg(test)]
 mod testing;

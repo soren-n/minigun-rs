@@ -18,6 +18,7 @@ as work lands, and record a decision here when it changes.
 | 6     | Debugging aids           | 0.2.0   | Done (2026-12-07) |
 | 7     | Stateful testing         | 0.3.0   | Done (2026-12-08) |
 | 8     | Module files, fixtures   | 0.4.0   | Done (2026-12-08) |
+| 9     | Process mode             | 0.5.0   | In progress       |
 
 ## Goals
 
@@ -900,13 +901,73 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
 - Next: 0.4.0 release (maintainer's go-ahead), then a process mode as
   its own phase (see Deferred).
 
+### Phase 9: process mode (0.5.0)
+
+- Decided (the maintainer, 2026-12-08, after a design review on a second
+  model): an opt-in process mode for `minigun::main!` targets so runs
+  survive and shrink process-ending failures (`abort`, stack overflow,
+  `exit`, FFI segfaults) and hangs, isolate process-global state between
+  properties, and capture law `stdout`/`stderr`.
+  - **CLI & `main!` opt-in:** `--worker-mode threads|processes` on the
+    CLI (default `threads`, overriding `main!` symmetrically so a user
+    can attach a debugger to a `processes = true` target), plus optional
+    `processes = true` and `attempt_timeout = SECONDS` in `main!`.
+    `--attempt-timeout SECONDS` is strictly opt-in (no implicit kill at
+    remaining run budget), refused without process mode and with
+    `--examples`.
+  - **Worker lifecycle:** fresh worker process per property by default
+    (eliminating reused-fd truncation NUL holes, Windows append-truncate
+    errors, and C-stdio bleed between properties, and isolating
+    process-global state between properties), benchmarking `tests/self`
+    in step 3 before considering persistent workers.
+  - **Captured output:** suppressed on pass (also under `--nocapture`,
+    since cargo-nextest passes it unconditionally), tail-capped at 16
+    KiB and printed on failure/crash/error in rich and quiet reports
+    only; not added to `CounterExample` or the v3.0 JSON schema (keeping
+    exact parity with minigun-py).
+  - **`spec()` location:** `build(&modules)` stays in the parent,
+    keeping `BROKEN` reporting and main-thread `Regressions::record`
+    unchanged; `spec()` must stay pure while laws and draws run in
+    worker processes.
+  - **Transport & protocol (std-only, `forbid(unsafe_code)`, Edition
+    2024):** exact internal CLI sentinel `["--minigun-worker", addr]`
+    (no env vars, since `remove_var` is unsafe in Edition 2024 and env
+    vars would leak into grandchild processes) + `stdin` 128-bit auth
+    token & fixture root handshake + `UnixListener` (short path under
+    104/108-byte `sun_path` limit, `/tmp` fallback) on Unix and
+    `TcpListener` (`127.0.0.1:0`, `set_nodelay(true)`) on Windows;
+    strictly half-duplex during execution (preventing Winsock TCP `RST`
+    frame loss), treating `ConnectionReset`/`ConnectionAborted`/
+    `BrokenPipe` as crash-EOF.
+  - **Hot-path ticks & `O(1)` crash shrinking:** stack-formatted ASCII
+    ticks (`D`/`A`/`RD`/`R`/`P`/`S`/`T`) carry cumulative discards,
+    replayed counts, and `Rng`'s `[u64; 4]` state so shrink respawns
+    redraw the failing attempt in `O(1)` without formatting rejected
+    shrink candidates; `T` (fixture creation hook after `create_dir`,
+    before `copy_dir_contents`) never resets `attempt_timeout`;
+    `Json::compact` carries cold-path control and result frames.
+  - **Limitations (documented):** `check()` stays in-process (libtest
+    owns `main`), `panic = "unwind"` stays required, and grandchild
+    processes spawned by a law are not killed automatically (needs
+    unsafe process groups / Job Objects).
+- Order:
+  1. `Failure::Crash` & `Failure::Timeout`, report formatting,
+     `Json::compact` + signed ints, and wire round-trips (`wire.rs`).
+  2. `Rng` state access, `specify::judge`, explicit `SearchEvent`
+     progress hook, and `shrink_from` (verified against in-process
+     `trim`).
+  3. `process` module (transport, fixture hook, worker/supervisor,
+     `O(1)` crash/hang shrinker, `Pool` drop guard) and
+     `minigun/tests/process.rs`.
+  4. CLI, `main!`, CI coverage job, smoke test, and tutorial/docs.
+  5. Phase 9 milestone review on a second model and `0.5.0` release
+     prep.
+
 ## Deferred
 
 - Change-based selection (footprints, `--since`, `--changed`). Rust has no
   `sys.monitoring`; the counterpart is per-property coverage counters
   from `-C instrument-coverage` builds. Needs a spike.
-- A process mode: survive aborts, stack overflows and hangs, and shrink
-  crashes by evaluating candidates in fresh processes.
 - Async laws; dates behind a `jiff` or `chrono` feature; a `rand_core`
   feature for the `Rng` given to laws; interop with the `arbitrary` crate.
 - Benchmarks. Mutation testing with cargo-mutants: as with minigun-py's

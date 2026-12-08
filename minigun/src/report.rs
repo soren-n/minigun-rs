@@ -81,6 +81,71 @@ impl Output {
     }
 }
 
+/// Common Unix signal names on the current target.
+///
+/// Signal numbers for `SIGBUS` and `SIGSYS` vary across OSes and some
+/// architectures (Linux MIPS/SPARC/Alpha use 10/12; x86/ARM/RISC-V/etc. use
+/// 7/31).
+fn signal_name(signal: i32) -> Option<&'static str> {
+    match signal {
+        4 => Some("SIGILL"),
+        5 => Some("SIGTRAP"),
+        6 => Some("SIGABRT"),
+        8 => Some("SIGFPE"),
+        9 => Some("SIGKILL"),
+        11 => Some("SIGSEGV"),
+        13 => Some("SIGPIPE"),
+        15 => Some("SIGTERM"),
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        ))]
+        7 => Some("SIGBUS"),
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        ))]
+        31 => Some("SIGSYS"),
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        10 => Some("SIGBUS"),
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        12 => Some("SIGSYS"),
+        _ => None,
+    }
+}
+
+/// Common Windows NTSTATUS exception names for abnormal process exit codes.
+fn ntstatus_name(raw: u32) -> Option<&'static str> {
+    match raw {
+        0xC000_0005 => Some("STATUS_ACCESS_VIOLATION"),
+        0xC000_001D => Some("STATUS_ILLEGAL_INSTRUCTION"),
+        0xC000_0094 => Some("STATUS_INTEGER_DIVIDE_BY_ZERO"),
+        0xC000_00FD => Some("STATUS_STACK_OVERFLOW"),
+        0xC000_0409 => Some("STATUS_STACK_BUFFER_OVERRUN"),
+        _ => None,
+    }
+}
+
 /// The text of a failure, after "A test case of "desc" ".
 pub(crate) fn describe_failure_kind(failure: &Failure) -> String {
     match failure {
@@ -94,6 +159,32 @@ pub(crate) fn describe_failure_kind(failure: &Failure) -> String {
             location: None,
             message,
         } => format!("panicked: {message}"),
+        Failure::Crash {
+            signal: Some(signal),
+            ..
+        } => match signal_name(*signal) {
+            Some(name) => format!("crashed with signal {signal} ({name})"),
+            None => format!("crashed with signal {signal}"),
+        },
+        Failure::Crash {
+            signal: None,
+            code: Some(code),
+        } => {
+            let raw = code.cast_unsigned();
+            match ntstatus_name(raw) {
+                Some(name) => {
+                    format!("crashed with status 0x{raw:08X} ({name})")
+                }
+                None => format!("exited with status {code}"),
+            }
+        }
+        Failure::Crash {
+            signal: None,
+            code: None,
+        } => "crashed".to_string(),
+        Failure::Timeout { limit } => {
+            format!("timed out after {}s", general(limit.as_secs_f64()))
+        }
     }
 }
 
@@ -844,9 +935,10 @@ fn civil(days: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Example, Json, ModuleReport, Report, civil, describe_outcome,
-        describe_path, examples_json, examples_text, format_arguments,
-        format_distribution, reproduce_flags, rounded, shell_quote, timestamp,
+        Example, Json, ModuleReport, Report, civil, describe_failure_kind,
+        describe_outcome, describe_path, examples_json, examples_text,
+        exception_text, format_arguments, format_distribution, reproduce_flags,
+        rounded, shell_quote, timestamp,
     };
     use crate::budget::PropertyPlan;
     use crate::cardinality::Cardinality;
@@ -1221,6 +1313,133 @@ mod tests {
         assert_eq!(
             describe_outcome(&outcome(panic, true)),
             "A test case of \"p\" panicked at a.rs:1:2: boom\n3"
+        );
+    }
+
+    #[test]
+    fn crash_signals_and_statuses_are_formatted() {
+        let sig_text = |s| {
+            describe_failure_kind(&Failure::Crash {
+                signal: Some(s),
+                code: None,
+            })
+        };
+        for (sig, name) in [
+            (4, "SIGILL"),
+            (5, "SIGTRAP"),
+            (6, "SIGABRT"),
+            (8, "SIGFPE"),
+            (9, "SIGKILL"),
+            (11, "SIGSEGV"),
+            (13, "SIGPIPE"),
+            (15, "SIGTERM"),
+        ] {
+            assert_eq!(
+                sig_text(sig),
+                format!("crashed with signal {sig} ({name})")
+            );
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        {
+            assert_eq!(sig_text(10), "crashed with signal 10 (SIGBUS)");
+            assert_eq!(sig_text(12), "crashed with signal 12 (SIGSYS)");
+        }
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        ))]
+        {
+            assert_eq!(sig_text(7), "crashed with signal 7 (SIGBUS)");
+            assert_eq!(sig_text(31), "crashed with signal 31 (SIGSYS)");
+        }
+        assert_eq!(sig_text(99), "crashed with signal 99");
+        assert_eq!(
+            describe_failure_kind(&Failure::Crash {
+                signal: None,
+                code: Some(42),
+            }),
+            "exited with status 42"
+        );
+        for (raw, name) in [
+            (0xC000_0005u32, "STATUS_ACCESS_VIOLATION"),
+            (0xC000_001D, "STATUS_ILLEGAL_INSTRUCTION"),
+            (0xC000_0094, "STATUS_INTEGER_DIVIDE_BY_ZERO"),
+            (0xC000_00FD, "STATUS_STACK_OVERFLOW"),
+            (0xC000_0409, "STATUS_STACK_BUFFER_OVERRUN"),
+        ] {
+            let f = Failure::Crash {
+                signal: None,
+                code: Some(raw.cast_signed()),
+            };
+            assert_eq!(
+                describe_failure_kind(&f),
+                format!("crashed with status 0x{raw:08X} ({name})")
+            );
+        }
+        assert_eq!(
+            describe_failure_kind(&Failure::Crash {
+                signal: None,
+                code: None,
+            }),
+            "crashed"
+        );
+    }
+
+    #[test]
+    fn timeouts_and_found_crashes_are_formatted() {
+        let make = |failure: Failure| CounterExample {
+            seed: None,
+            args: "3".into(),
+            arguments: vec![],
+            attempt: 4,
+            failure,
+            shrinks: 0,
+            minimal: true,
+            path: vec![],
+            path_arguments: vec![],
+        };
+        for (limit, expected) in [
+            (Duration::ZERO, "timed out after 0s"),
+            (Duration::from_nanos(1), "timed out after 1e-09s"),
+            (Duration::from_millis(25), "timed out after 0.025s"),
+            (Duration::from_secs(5), "timed out after 5s"),
+            (Duration::from_secs(1_000_000), "timed out after 1e+06s"),
+        ] {
+            let f = Failure::Timeout { limit };
+            assert_eq!(describe_failure_kind(&f), expected);
+            assert_eq!(exception_text(&f).as_deref(), Some(expected));
+        }
+
+        let abort = Failure::Crash {
+            signal: Some(6),
+            code: None,
+        };
+        assert_eq!(
+            exception_text(&abort).as_deref(),
+            Some("crashed with signal 6 (SIGABRT)")
+        );
+        assert_eq!(
+            super::describe_found("p", &make(abort)),
+            "A test case of \"p\" crashed with signal 6 (SIGABRT) on attempt \
+             5; shrinking the counter example:\n3"
+        );
+        let timeout = Failure::Timeout {
+            limit: Duration::from_millis(25),
+        };
+        assert_eq!(
+            super::describe_found("p", &make(timeout)),
+            "A test case of \"p\" timed out after 0.025s on attempt 5; \
+             shrinking the counter example:\n3"
         );
     }
 
