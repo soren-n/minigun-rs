@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Mutation-testing hardening (`cargo-mutants` via `tools/mutate.py` across
+  453 mutants in `budget`, `cardinality`, `stream`, `shrink`, and `search`):
+  removed dead negative-exponent branch in `Cardinality`'s `Display` and
+  added unit tests killing survivors in `TimeBudget`, `Cardinality`,
+  `Stream`, `shrink::floating`, `Failure::Display`, `Coverage::eq`,
+  `cover`/`label`, `HookGuard`, and `shrink_from`.
 - Generator and shrink-tree allocation optimizations (preserving all pinned
   draw transcripts and shrink orders): zero-allocation `Stream::empty()`
   with short-circuiting combinators, shared `Rc` mappers/predicates in

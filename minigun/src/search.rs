@@ -1877,4 +1877,188 @@ mod tests {
         assert!(log.contains(&format!("A:{}", found.attempt)));
         assert!(log.iter().any(|entry| entry.starts_with("OK:")));
     }
+
+    #[test]
+    fn failure_display_and_coverage_eq_cover_all_variants_and_nan() {
+        assert_ne!(Failure::False.to_string(), "");
+        assert!(Failure::Err("bad".to_string()).to_string().contains("bad"));
+        assert!(
+            Failure::Panic {
+                location: None,
+                message: "boom".to_string(),
+            }
+            .to_string()
+            .contains("boom")
+        );
+        assert!(
+            Failure::Timeout {
+                limit: Duration::from_secs(2),
+            }
+            .to_string()
+            .contains("2s")
+        );
+
+        let a = super::Coverage::new("pos", 0.5);
+        let b = super::Coverage::new("pos", 0.5);
+        let diff_name = super::Coverage::new("neg", 0.5);
+        let diff_frac = super::Coverage::new("pos", 0.25);
+        let nan_a = super::Coverage::new("x", f64::NAN);
+        let nan_b = super::Coverage::new("x", f64::NAN);
+        assert_eq!(a, b);
+        assert_ne!(a, diff_name);
+        assert_ne!(a, diff_frac);
+        assert_eq!(nan_a, nan_b);
+        assert_ne!(nan_a, a);
+        assert_ne!(
+            super::Coverage::new("x", f64::NAN),
+            super::Coverage::new("x", 0.5)
+        );
+    }
+
+    #[test]
+    fn cover_and_label_record_counts_and_reject_conflicting_requirements() {
+        let mut rng = Rng::seed(3);
+        let result = find_counter_example(
+            &mut rng,
+            |x: i32| {
+                super::label("seen");
+                super::cover(0.2, x >= 0, "nonneg");
+                // Repeated identical requirement is allowed and deduplicated.
+                super::cover(0.2, x >= 0, "nonneg");
+                true
+            },
+            &int_range(-10, 10),
+            40,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(result.labels.get("seen"), Some(&40));
+        assert_eq!(result.coverage, vec![super::Coverage::new("nonneg", 0.2)]);
+        let nonneg_count = *result.labels.get("nonneg").unwrap_or(&0);
+        assert!(nonneg_count > 1 && nonneg_count < 40);
+
+        // Conflicting cover requirements fail the law with a clear panic.
+        let conflict = find_counter_example(
+            &mut Rng::seed(1),
+            |_: i32| {
+                super::cover(0.2, true, "dup");
+                super::cover(0.5, true, "dup");
+                true
+            },
+            &int_range(0, 5),
+            5,
+            None,
+            None,
+            None,
+        );
+        let ce = conflict.counter_example.expect("conflicting cover panics");
+        assert!(
+            ce.failure
+                .to_string()
+                .contains("a label has one requirement")
+        );
+    }
+
+    #[test]
+    fn hook_guard_tracks_nesting_and_restores_previous_hook() {
+        // Repeated acquire/drop cycles must not leak user counts.
+        for _ in 0..100 {
+            let g1 = super::HookGuard::acquire();
+            let g2 = super::HookGuard::acquire();
+            assert!(super::HOOK.lock().unwrap().users >= 2);
+            assert!(super::HOOK.lock().unwrap().previous.is_some());
+            drop(g2);
+            drop(g1);
+        }
+        assert!(super::HOOK.lock().unwrap().users < 64);
+
+        // Once all active searches finish (users == 0), the previous hook
+        // must be restored (previous.is_none()).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let state = super::HOOK.lock().unwrap();
+            if state.users == 0 {
+                assert!(
+                    state.previous.is_none(),
+                    "HookGuard leaked previous hook when users reached 0"
+                );
+                break;
+            }
+            drop(state);
+            assert!(
+                Instant::now() < deadline,
+                "HOOK.users never returned to 0"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn shrink_from_tracks_exact_indices_and_preparing_events() {
+        let generator = int_range(0i32, 100);
+        let mut rng = Rng::seed(9);
+        let state = loop {
+            let s = rng.state();
+            if generator.sample(&mut rng).unwrap().head >= 50 {
+                break s;
+            }
+        };
+        let law = |x: i32| x < 50;
+        let mut prev_preparing = false;
+        let mut prep_zero = 0usize;
+        let out = super::shrink_from(
+            &law,
+            &generator,
+            None,
+            state,
+            &[],
+            0,
+            &Failure::False,
+            None,
+            &mut |_, _| {},
+            Some(&mut |ev| {
+                let is_prep = matches!(ev, super::SearchEvent::PreparingShrink);
+                assert!(
+                    !(prev_preparing && is_prep),
+                    "start_index == 0 must not emit consecutive PreparingShrink events"
+                );
+                prev_preparing = is_prep;
+                if is_prep {
+                    prep_zero += 1;
+                }
+            }),
+        );
+        let super::ShrinkOutcome::Finished { steps, minimal, .. } = out else {
+            panic!("expected Finished");
+        };
+        assert!(minimal);
+        // At least one step must accept a child at index > 0 (since child 0 is
+        // target 0, which holds!).
+        assert!(steps.iter().any(|(idx, ..)| *idx > 0));
+        // Skipping index 0 still finishes minimally and emits one fewer inner
+        // PreparingShrink plus the skip PreparingShrink (equal total count).
+        let mut prep_skip = 0usize;
+        let out_skip = super::shrink_from(
+            &law,
+            &generator,
+            None,
+            state,
+            &[],
+            1,
+            &Failure::False,
+            None,
+            &mut |_, _| {},
+            Some(&mut |ev| {
+                if matches!(ev, super::SearchEvent::PreparingShrink) {
+                    prep_skip += 1;
+                }
+            }),
+        );
+        assert!(matches!(
+            out_skip,
+            super::ShrinkOutcome::Finished { minimal: true, .. }
+        ));
+        assert_eq!(prep_skip, prep_zero);
+    }
 }

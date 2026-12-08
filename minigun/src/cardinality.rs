@@ -140,10 +140,9 @@ impl fmt::Display for Cardinality {
             let (mantissa, exponent) = plain
                 .split_once('e')
                 .expect("scientific notation has an exponent");
-            let exponent: i32 =
-                exponent.parse().expect("the exponent is an integer");
-            let sign = if exponent < 0 { '-' } else { '+' };
-            return write!(f, "{mantissa}e{sign}{:02}", exponent.abs());
+            let exponent: u32 =
+                exponent.parse().expect("exponent of >= 1e6 is positive");
+            return write!(f, "{mantissa}e+{exponent:02}");
         }
         // Truncated toward zero as Python's int() does; below a million,
         // so the cast is exact.
@@ -202,6 +201,8 @@ mod tests {
     fn total_order_and_zero_normalization() {
         let neg_zero = Cardinality::new(-0.0);
         assert_eq!(neg_zero, Cardinality::ZERO);
+        assert_ne!(Cardinality::ZERO, Cardinality::ONE);
+        assert_ne!(Cardinality::ONE, Cardinality::INFINITE);
         assert_eq!(neg_zero.cmp(&Cardinality::ZERO), std::cmp::Ordering::Equal);
         let mut items = [
             Cardinality::INFINITE,

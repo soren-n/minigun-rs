@@ -418,11 +418,41 @@ mod tests {
         let start = budget.end().checked_sub(Duration::from_secs(30)).unwrap();
         let a = budget.allowance("a").deadline.unwrap();
         // Two workers hold 60 worker-seconds among three properties.
+        assert_eq!(budget.total(), Duration::from_secs(30));
         assert!(a.saturating_duration_since(start) > Duration::from_secs(19));
         let c = budget.allowance("c").deadline.unwrap();
         assert!(c <= budget.end());
         budget.finished("a");
         budget.finished("c");
+    }
+
+    #[test]
+    fn single_worker_clears_previous_running_deadline_while_multi_worker_tracks_it()
+     {
+        let plans = vec![
+            PropertyPlan::new("a", Cardinality::INFINITE, 1000, false),
+            PropertyPlan::new("b", Cardinality::INFINITE, 1000, false),
+        ];
+        // One worker: starting "b" without calling finished("a") clears "a",
+        // so "b" receives the full remaining ~30s instead of ~15s.
+        let mut single = TimeBudget::new(Duration::from_secs(30), &plans, 1);
+        let start = std::time::Instant::now();
+        let _ = single.allowance("a");
+        let b_single = single.allowance("b").deadline.unwrap();
+        assert!(
+            b_single.saturating_duration_since(start) > Duration::from_secs(25)
+        );
+
+        // Two workers: starting "b" without finished("a") keeps "a" running,
+        // so "b" receives <= 30s (remaining 60 worker-secs minus "a"'s ~30s).
+        let mut multi = TimeBudget::new(Duration::from_secs(30), &plans, 2);
+        let mstart = std::time::Instant::now();
+        let a_multi = multi.allowance("a").deadline.unwrap();
+        let b_multi = multi.allowance("b").deadline.unwrap();
+        assert!(
+            a_multi.saturating_duration_since(mstart) > Duration::from_secs(25)
+        );
+        assert!(b_multi <= multi.end());
     }
 
     #[test]

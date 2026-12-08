@@ -978,6 +978,50 @@ mod tests {
         assert_eq!(heads(&floating(2.5, 1000.0)).len(), 30);
     }
 
+    #[test]
+    fn float_alternatives_enforce_truncation_and_side_guards() {
+        // target=5.0, value=2.5: trunc(2.5)=2.0 is farther from 5.0 than 2.5,
+        // so 2.0 must NOT be offered; halving goes 5.0, then midpoint 3.75.
+        let lt = heads(&floating(5.0f64, 2.5));
+        assert_eq!(&lt[..2], &[5.0, 3.75]);
+        assert!(!lt.contains(&2.0));
+
+        // target=1.0, value=1.5: trunc(1.5)=1.0 == target, so 1.0 appears once.
+        let eq_target = heads(&floating(1.0f64, 1.5));
+        assert_eq!(
+            eq_target
+                .iter()
+                .filter(|&&x| x.to_bits() == 1.0f64.to_bits())
+                .count(),
+            1
+        );
+        assert_eq!(&eq_target[..2], &[1.0, 1.25]);
+
+        // target=-2.0, value=0.5: trunc(0.5)=0.0 is strictly between -2.0 and
+        // 0.5, so 0.0 IS offered after -2.0.
+        let cross_zero = heads(&floating(-2.0f64, 0.5));
+        assert_eq!(&cross_zero[..3], &[-2.0, 0.0, 0.25]);
+
+        // target=0.5, value=-0.5: trunc(-0.5)=+0.0 is strictly between 0.5 and
+        // -0.5, so 0.0 IS offered after 0.5.
+        let cross_neg = heads(&floating(0.5f64, -0.5));
+        assert_eq!(&cross_neg[..3], &[0.5, 0.0, -0.25]);
+
+        // target=0.5, value=0.25: trunc(0.25)=0.0 is on the same side of 0.5
+        // but farther from 0.5 than 0.25 (0.5 > 0.25), so 0.0 is NOT offered.
+        let farther = heads(&floating(0.5f64, 0.25));
+        assert_eq!(&farther[..2], &[0.5, 0.375]);
+        assert!(!farther.contains(&0.0));
+
+        // Tiny sub-resolution delta stops immediately after target.
+        let tiny = heads(&floating(1.0f64, 1.0 + 1e-12));
+        assert_eq!(tiny, [1.0]);
+
+        // Subnormal value where (value - previous)/2 rounds to 0 stops cleanly.
+        let subnormal = heads(&floating(0.0f64, f64::from_bits(1)));
+        assert_eq!(subnormal, [0.0]);
+    }
+
     /// String trees from minigun-py's `shrink.string`.
     #[test]
     fn string_alternatives_follow_minigun_py() {

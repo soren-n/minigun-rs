@@ -359,6 +359,7 @@ mod tests {
     #[test]
     fn default_and_owned_into_iterator() {
         let empty = Stream::<u8>::default();
+        assert_eq!(format!("{empty:?}"), "Stream(..)");
         assert!(empty.into_iter().next().is_none());
         let collected: Vec<u8> =
             Stream::from_vec(vec![4, 5, 6]).into_iter().collect();
