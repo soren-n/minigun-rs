@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-08)
+
+Opt-in process mode for `minigun::main!` targets (`--worker-mode
+processes`, `--attempt-timeout SECONDS`, and `processes = true` /
+`attempt_timeout = SECONDS` in `main!`), catching and shrinking
+process-ending crashes (`abort`, stack overflow, `exit`, FFI segfaults)
+and per-attempt hangs in `O(1)` per shrink respawn while isolating
+process-global state and capturing law output. This is a minor bump:
+`search::Failure` is `#[non_exhaustive]` and gains `Crash` and
+`Timeout` variants, `minigun::main!` accepts optional `processes` and
+`attempt_timeout` keys, and nothing public was removed.
 
 - Opt-in process mode for `minigun::main!` targets (`--worker-mode
   threads|processes`, `--attempt-timeout SECONDS`, and optional

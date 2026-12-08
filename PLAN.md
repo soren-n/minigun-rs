@@ -18,7 +18,7 @@ as work lands, and record a decision here when it changes.
 | 6     | Debugging aids           | 0.2.0   | Done (2026-12-07) |
 | 7     | Stateful testing         | 0.3.0   | Done (2026-12-08) |
 | 8     | Module files, fixtures   | 0.4.0   | Done (2026-12-08) |
-| 9     | Process mode             | 0.5.0   | In progress       |
+| 9     | Process mode             | 0.5.0   | Done (2026-12-08) |
 
 ## Goals
 
@@ -216,7 +216,7 @@ model:
 | `budget.py`                 | `budget.rs`                 | Same policy and constants |
 | `reporter.py`               | `report/`                   | Plain, quiet, rich (ANSI), JSON with minigun-py's schema |
 | `orchestrator.py`, `cli.py` | `run.rs`, `main!`           | An explicit module list instead of file discovery |
-| `parallel.py`               | `parallel.rs`               | Threads |
+| `parallel.py`               | `parallel.rs`, `process/`, `wire.rs` | Threads by default; opt-in process mode (phase 9) |
 | `regressions.py`            | `regressions.rs`            | `drawn` from `Debug` text (see open questions) |
 | `canonical.py`              | none                        | `Debug` is deterministic apart from hash collections and user impls that print addresses |
 | `stateful.py`               | `stateful.rs`               | API shape decided in phase 7 |
@@ -984,7 +984,7 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
      truncation, and enlarged `overflow_stack` frames / increased the
      integration test's default `attempt_timeout` to 0.5s so Linux CI stack
      overflows never collide with the hang timer.
-- Next: 0.5.0 release (maintainer's go-ahead).
+- Released in 0.5.0 (2026-12-08).
 
 ## Deferred
 
