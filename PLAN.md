@@ -870,6 +870,12 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   replayed again. Every module the runner defines counts, not only
   those `-m` selects; each test target needs its own directory. This
   changes shipped behaviour: minigun-rs 0.4.0 and a minigun-py release.
+- Done in phase 8: `regressions::check_modules`, called by the runner
+  before any property runs with every module `main!` declares (broken
+  ones and those `-m` leaves out included); only `.json` files count,
+  and a missing directory holds none. minigun-py's check compares with
+  the candidate modules of its test directory, since a `--modules` run
+  imports only the named ones.
 - Then filesystem fixtures, minigun-py's `fixture` module (temporary and
   permanent directories under `.minigun`, temporary ones removed when
   the run ends) and the tutorial's "Filesystem fixtures" section.

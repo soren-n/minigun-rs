@@ -1,6 +1,6 @@
 //! Regressions files: what is recorded loads back, each draw once and
-//! in the order given, and a malformed file or an entry of an undefined
-//! property is refused. The file's layout is compared with minigun-py's
+//! in the order given, and a malformed file, an entry of an undefined
+//! property or the file of an undefined module is refused. The file's layout is compared with minigun-py's
 //! by the golden test in the module's unit tests.
 
 use std::collections::{BTreeSet, HashSet};
@@ -9,12 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use minigun::generate::{
-    Generator, PRINTABLE, bounded_btree_sets, bounded_vecs, int_range, options,
-    strings, tuples,
+    Generator, PRINTABLE, bounded_btree_sets, bounded_vecs, int_range, one_of,
+    options, strings, tuples,
 };
 use minigun::generate::{constant, hash_sets};
 use minigun::regressions::{
-    self, Regression, check_properties, load, module_file, record,
+    self, Regression, check_modules, check_properties, load, module_file,
+    record,
 };
 use minigun::specify::{
     Allowance, Recorded, evaluate_property, evaluate_recorded, first_arguments,
@@ -361,6 +362,56 @@ fn undefined_refused(
     checked.map_err(|error| error.message().to_string()) == Err(message)
 }
 
+/// Module names, short so that drawn sets overlap.
+fn module_names() -> Generator<String> {
+    one_of(&["a", "b", "c", "d"].map(String::from))
+}
+
+#[minigun::prop(
+    "files of modules a runner lacks are refused, by name",
+    defined = bounded_btree_sets(0, 3, module_names()),
+    json = bounded_btree_sets(0, 3, module_names()),
+    other = bounded_btree_sets(0, 3, module_names())
+)]
+fn undefined_modules_refused(
+    defined: BTreeSet<String>,
+    json: BTreeSet<String>,
+    other: BTreeSet<String>,
+) -> bool {
+    let scratch = Scratch::new();
+    fs::create_dir_all(&scratch.0).expect("created");
+    for name in &json {
+        fs::write(module_file(&scratch.0, name), "").expect("written");
+    }
+    // Files that are not .json files of modules never count.
+    for name in &other {
+        fs::write(scratch.0.join(format!("{name}.txt")), "").expect("written");
+        fs::create_dir_all(scratch.0.join(format!("{name}{name}.json")))
+            .expect("created");
+    }
+    let checked = check_modules(&scratch.0, defined.iter().map(String::as_str));
+    let unknown: Vec<String> = json
+        .difference(&defined)
+        .map(|name| format!("\"{name}.json\""))
+        .collect();
+    if unknown.is_empty() {
+        return checked.is_ok();
+    }
+    let message = format!(
+        "The regressions directory {} holds the files of test modules the \
+         run does not define: {}; rename or remove them",
+        scratch.0.display(),
+        unknown.join(", ")
+    );
+    checked.map_err(|error| error.message().to_string()) == Err(message)
+}
+
+#[minigun::prop("a missing regressions directory holds no module's file")]
+fn missing_directory_holds_none() -> bool {
+    let scratch = Scratch::new();
+    check_modules(&scratch.0, []).is_ok()
+}
+
 #[minigun::prop("a regression's names must be distinct")]
 fn names_distinct() -> bool {
     let twice = || vec![("x".to_string(), "1".to_string()); 2];
@@ -512,6 +563,8 @@ pub fn spec() -> Spec {
         record_keeps_malformed(),
         record_refuses_duplicates(),
         undefined_refused(),
+        undefined_modules_refused(),
+        missing_directory_holds_none(),
         names_distinct(),
         format_and_version(),
         check_replays(),

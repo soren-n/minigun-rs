@@ -119,14 +119,17 @@ replay that still fails is shrunk and reported like any counterexample,
 marked with the recorded seed and attempt; a replay that holds, because
 the bug was fixed, lets the property go on to its attempts. A failure
 found by a replay is not recorded again.
-`check_with(spec, &CheckOptions::new().regressions("tests/regressions/spec.json"))`
+`check_with(spec, &CheckOptions::new().regressions("tests/spec_regressions.json"))`
 does the same with one file per specification: a file recording another
-specification's properties is refused, so give each `#[test]` its own.
+specification's properties is refused, so give each `#[test]` its own,
+outside any target's regressions directory, where it would be the file
+of no module.
 So that every run replays them without the flag, plain `cargo test`
 and runners that do not pass your flags on (cargo-nextest) included,
 give the target's `main!` the directory, relative to the package's root
 under `cargo test`; `--regressions` on the command line overrides it.
-Give each target its own directory, since files are named by module:
+Give each target its own directory, since files are named by module and
+a file named after no module of the target fails its runs:
 
 ```rust,ignore
 minigun::main!(
@@ -170,11 +173,13 @@ that changes from one process to the next; but a value whose `Debug`
 text shows other per-process state, such as an address, makes its
 entries stale in every other run, so give its type a `Debug` of its
 own. For the same reason, a change to a type's `Debug`, the standard
-library's included, makes its entries stale. Keep the directory in version control so that everyone replays
+library's included, makes its entries stale. Keep the directory in
+version control so that everyone replays
 the same failures. Entries are only removed by hand, and an entry
 naming a property its module no longer defines is an error reported
 before anything runs, so renaming a property cannot silently drop the
-failures recorded for it. The files have minigun-py's layout, but
+failures recorded for it; nor can renaming a module, since a file in
+the directory named after no module of the target is an error too. The files have minigun-py's layout, but
 their entries belong to one language: a Rust value's text is not a
 Python value's.
 

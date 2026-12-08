@@ -60,7 +60,8 @@ const KEYS: [&str; 6] = [
 const TOP_KEYS: [&str; 4] = ["format", "note", "regressions", "version"];
 
 /// A regressions file that cannot be read or written, or that records
-/// properties the specification does not define.
+/// properties the specification does not define, or a regressions
+/// directory holding the file of a module the runner does not define.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegressionsError {
     message: String,
@@ -559,6 +560,69 @@ pub fn check_properties<'a>(
          the specification does not define: {}; rename or remove their \
          entries",
         path.display(),
+        names.join(", ")
+    )))
+}
+
+/// Check that every regressions file in `directory` is the file of one
+/// of the test `modules` a runner defines, given all their names.
+///
+/// The file of a module that was renamed or removed would otherwise
+/// never be read again, and the bugs it records would silently lose
+/// their coverage. Every module counts, run or not; a directory shared
+/// by runners with other modules fails, so give each its own. Only the
+/// directory's `.json` files count, links followed, and a missing
+/// directory has none.
+///
+/// # Errors
+///
+/// When the directory holds the file of another module, naming the files,
+/// or cannot be read.
+pub fn check_modules<'a>(
+    directory: &Path,
+    modules: impl IntoIterator<Item = &'a str>,
+) -> Result<(), RegressionsError> {
+    let cannot = |error: std::io::Error| {
+        RegressionsError::new(format!(
+            "The regressions directory {} cannot be read: {error}",
+            directory.display()
+        ))
+    };
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(cannot(error)),
+    };
+    let defined: BTreeSet<&str> = modules.into_iter().collect();
+    let mut unknown = BTreeSet::new();
+    for entry in entries {
+        let path = entry.map_err(cannot)?.path();
+        if path.extension().is_none_or(|extension| extension != "json") {
+            continue;
+        }
+        // Through a link, as the file would be read; an error is
+        // reported, not taken for something else.
+        if !fs::metadata(&path).map_err(cannot)?.is_file() {
+            continue;
+        }
+        let known = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| defined.contains(stem));
+        if !known {
+            let name = path.file_name().unwrap_or_default();
+            unknown.insert(name.to_string_lossy().into_owned());
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let names: Vec<String> =
+        unknown.iter().map(|name| format!("\"{name}\"")).collect();
+    Err(RegressionsError::new(format!(
+        "The regressions directory {} holds the files of test modules the \
+         run does not define: {}; rename or remove them",
+        directory.display(),
         names.join(", ")
     )))
 }

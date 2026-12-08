@@ -89,7 +89,8 @@ Invalid arguments to generators and combinators panic at construction
 with a message naming the argument, documented under `# Panics`. A module
 whose `spec()` panics is reported as broken and fails the run. Duplicate
 property descriptions, `--select` patterns matching nothing, unknown
-module names and unknown flags are hard errors. The libtest flags the
+module names, unknown flags, and regressions entries of undefined
+properties or files of undefined modules are hard errors. The libtest flags the
 harness accepts are listed explicitly, not ignored wholesale.
 
 ### Seeded Reproducibility
@@ -166,7 +167,8 @@ diff.
   each a Linux job installing its tool from a release archive; and a
   consumer smoke test on Linux (`tools/smoke/run.sh`: the README's
   example as a user's harness target under clippy pedantic, `check` in
-  `#[test]`s, `check_with` and `main!`'s `regressions` recording and replaying, `--no-capture` and a filter matching no property; its
+  `#[test]`s, `check_with` and `main!`'s `regressions` recording and
+  replaying and refusing a file of no module, `--no-capture` and a filter matching no property; its
   `Cargo.lock` is not kept, so it resolves dependencies as a new user
   does). `deny.yml` runs cargo-deny
   (`deny.toml`) on every change and weekly. CI does not replace the local

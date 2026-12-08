@@ -41,7 +41,7 @@ seed, so they suit an ordinary `#[test]`.
 [`CheckOptions`](crate::CheckOptions): a seed, shrink paths
 (`verbose`), and a regressions file, which works as `--regressions`
 does for a module, with one file per specification:
-`minigun::check_with(spec(), &CheckOptions::new().regressions("tests/regressions/spec.json"))`.
+`minigun::check_with(spec(), &CheckOptions::new().regressions("tests/spec_regressions.json"))`.
 
 Below that, [`specify::evaluate`](crate::specify::evaluate) runs a
 specification with allowances of your choosing and hands every

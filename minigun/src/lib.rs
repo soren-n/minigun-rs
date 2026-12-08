@@ -273,7 +273,8 @@ pub use minigun_macros::Generate;
 /// package's root under `cargo test` and cargo-nextest;
 /// `concat!(env!("CARGO_MANIFEST_DIR"), "/tests/regressions")` gives an
 /// absolute one. Give each target its own directory: files are named by
-/// module, and two targets may have modules of one name.
+/// module, two targets may have modules of one name, and a file named
+/// after no module of the target fails its runs.
 ///
 /// # Panics
 ///

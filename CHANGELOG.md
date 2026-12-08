@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- A regressions directory holding the file of a module the run does not
+  define, such as a module renamed or removed, fails the run before any
+  property runs, as an entry of an undefined property already did: its
+  counterexamples would otherwise never be replayed again. Every module
+  of the target counts, run or not, so a directory shared by targets
+  with other modules now fails: give each target its own, as the docs
+  advised, and keep `check_with`'s files out of it (the docs' examples
+  put them in `tests/regressions/` until now; they use
+  `tests/spec_regressions.json`). `regressions::check_modules` is the
+  check. minigun-py makes the same change.
+
 - `Step::run` runs one step of a program and checks its postcondition,
   giving a `Rejected` with the result's text when it fails, so a loop of your own over `Program::steps` can check more between
   steps, such as an invariant of the system. `Program::models` no longer

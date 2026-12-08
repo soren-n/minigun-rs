@@ -41,8 +41,11 @@
 //!   reported. Each module run has its file read and checked against
 //!   all its properties, selected or not, before any runs; one that
 //!   cannot be read, or records a property its module does not define,
-//!   fails the run. A file that cannot be written is reported as an
-//!   `ERROR` before the verdict;
+//!   fails the run, as does a `.json` file in `DIR` named after no
+//!   module the target declares, whether `-m` runs it or not (a module
+//!   renamed or removed), so each test target needs its own directory
+//!   and `check_with`'s files belong elsewhere. A file that cannot be
+//!   written is reported as an `ERROR` before the verdict;
 //! - `-l`, `--list-modules`: list the modules and exit;
 //! - `-v`, `--version`: print minigun's version, `Minigun X.Y.Z`, as
 //!   minigun-py's, and exit.
@@ -1233,6 +1236,8 @@ fn run_to(
     let started = Instant::now();
     let seed = settings.seed.unwrap_or_else(fresh_seed);
     let output = settings.output;
+    // Every module defined, run or not, owns its regressions file.
+    let defined: Vec<&str> = modules.iter().map(|(name, _)| *name).collect();
     let modules = match select_modules(modules, &settings.modules) {
         Ok(modules) => modules,
         Err(refusal) => return refuse(refusal, out),
@@ -1266,6 +1271,7 @@ fn run_to(
     // Every module's file is read and checked against all its
     // properties, selected or not, before any property runs.
     let loaded = settings.regressions.as_deref().map(|directory: &Path| {
+        regressions::check_modules(directory, defined.iter().copied())?;
         let files = specs.iter().map(|(name, spec)| {
             (spec, regressions::module_file(directory, name))
         });
@@ -1564,7 +1570,9 @@ impl CheckOptions {
 
     /// Replay and record counterexamples in the regressions file `file`,
     /// one file per specification: a file recording another
-    /// specification's properties is refused.
+    /// specification's properties is refused. Keep it out of a test
+    /// target's regressions directory, where the target's runs refuse
+    /// it as the file of no module.
     ///
     /// # Panics
     ///
@@ -1589,7 +1597,7 @@ impl CheckOptions {
 /// let spec = minigun::prop("small", int_range(0, 99), |x: u8| x < 100);
 /// minigun::check_with(
 ///     spec,
-///     &CheckOptions::new().regressions("tests/regressions/small.json"),
+///     &CheckOptions::new().regressions("tests/small_regressions.json"),
 /// );
 /// ```
 ///
@@ -2575,6 +2583,56 @@ mod tests {
         let (holds, _) =
             rich_run(&modules, &["--seed", "1", "-t", "1", "-r", d, "-m", "a"]);
         assert!(holds);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regressions_of_undefined_modules_are_refused_before_running() {
+        use crate::regressions::{Regression, module_file, record};
+        let dir = scratch("modules");
+        let modules: [Module; 3] =
+            [("a", holding), ("b", broken), ("c", failing)];
+        let d = dir.to_str().unwrap();
+        // A module not run, or broken, still owns its file; other files and a
+        // missing directory are not files of modules.
+        let entry =
+            Regression::new("holds", 1, 0, Vec::new(), Vec::new(), None);
+        assert_eq!(record(&module_file(&dir, "a"), &entry), Ok(true));
+        assert_eq!(record(&module_file(&dir, "b"), &entry), Ok(true));
+        std::fs::write(dir.join("notes.txt"), "").unwrap();
+        std::fs::create_dir_all(dir.join("old.json")).unwrap();
+        let args = ["--seed", "1", "-t", "1", "-r", d, "-m", "c"];
+        let (_, text) = rich_run(&modules, &args);
+        assert!(text.contains("FAIL"), "{text}");
+        assert!(!text.contains("regressions directory"), "{text}");
+        let missing = dir.join("missing");
+        let m = missing.to_str().unwrap();
+        let (holds, _) =
+            rich_run(&modules, &["--seed", "1", "-t", "1", "-r", m, "-m", "a"]);
+        assert!(holds);
+        // A renamed module's file fails the run, whatever is selected,
+        // and a broken module is reported first.
+        let gone = Regression::new("fails", 1, 0, Vec::new(), Vec::new(), None);
+        assert_eq!(record(&module_file(&dir, "y"), &gone), Ok(true));
+        assert_eq!(record(&module_file(&dir, "z"), &gone), Ok(true));
+        let error = format!(
+            "ERROR The regressions directory {d} holds the files of test \
+             modules the run does not define: \"y.json\", \"z.json\"; \
+             rename or remove them\nTests: FAIL\n"
+        );
+        let base = ["--seed", "1", "-t", "1", "-r", d];
+        let (holds, text) = rich_run(&modules, &base);
+        assert!(!holds);
+        assert_eq!(
+            text,
+            format!("BROKEN [b] its spec() panicked: no spec\n{error}")
+        );
+        for select in ["a", "c"] {
+            let (holds, text) =
+                rich_run(&modules, &[&base[..], &["-m", select]].concat());
+            assert!(!holds);
+            assert_eq!(text, error);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

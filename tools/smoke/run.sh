@@ -64,6 +64,13 @@ if SMOKE_FAIL=1 cargo test --test replayed > main-replay.log 2>&1; then
 fi
 grep -q 'It replays a recorded failure' main-replay.log
 grep -q '(1 replayed, 0 attempts' main-replay.log
+# A file named after no module, as a renamed module leaves, fails the run.
+mv target/smoke-main-regressions/sets.json target/smoke-main-regressions/old.json
+if cargo test --test replayed > main-renamed.log 2>&1; then
+  echo "a file of no module passed the replayed target" >&2
+  exit 1
+fi
+grep -q 'test modules the run does not define: "old.json"' main-renamed.log
 
 # A filter naming a unit test runs with --lib, and fails the harness
 # target without it, saying how to run one target.
