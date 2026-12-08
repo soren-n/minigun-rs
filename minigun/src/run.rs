@@ -103,6 +103,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::budget::{PropertyPlan, TimeBudget, baseline_attempts, plan};
+use crate::fixture;
 use crate::parallel;
 use crate::regressions::{self, Regression, RegressionsError};
 use crate::report::{
@@ -994,28 +995,30 @@ fn list(ignored: bool, terse: bool) -> String {
 /// `--list-modules`: the modules by name, and those whose `spec()`
 /// panics; whether none does.
 fn list_modules(modules: &[Module]) -> bool {
-    let mut built = build(modules);
-    built.sort_by_key(|(name, _)| *name);
-    if built.is_empty() {
-        println!("No test modules.");
-    }
-    if built.iter().any(|(_, spec)| spec.is_ok()) {
-        println!("Test modules:");
-        for (name, _) in built.iter().filter(|(_, spec)| spec.is_ok()) {
-            println!("  - {name}");
+    fixture::scope(|| {
+        let mut built = build(modules);
+        built.sort_by_key(|(name, _)| *name);
+        if built.is_empty() {
+            println!("No test modules.");
         }
-    }
-    let broken: Vec<_> = built
-        .iter()
-        .filter_map(|(name, spec)| Some((name, spec.as_ref().err()?)))
-        .collect();
-    if !broken.is_empty() {
-        println!("Broken test modules:");
-        for (name, message) in &broken {
-            println!("  - {name}: its spec() panicked: {message}");
+        if built.iter().any(|(_, spec)| spec.is_ok()) {
+            println!("Test modules:");
+            for (name, _) in built.iter().filter(|(_, spec)| spec.is_ok()) {
+                println!("  - {name}");
+            }
         }
-    }
-    broken.is_empty()
+        let broken: Vec<_> = built
+            .iter()
+            .filter_map(|(name, spec)| Some((name, spec.as_ref().err()?)))
+            .collect();
+        if !broken.is_empty() {
+            println!("Broken test modules:");
+            for (name, message) in &broken {
+                println!("  - {name}: its spec() panicked: {message}");
+            }
+        }
+        broken.is_empty()
+    })
 }
 
 /// Errors that stop a run before it starts, and a note after them.
@@ -1161,6 +1164,15 @@ fn show_examples(
     count: usize,
     out: &mut Out,
 ) -> bool {
+    fixture::scope(|| show_examples_scoped(modules, settings, count, out))
+}
+
+fn show_examples_scoped(
+    modules: &[Module],
+    settings: &Settings,
+    count: usize,
+    out: &mut Out,
+) -> bool {
     let fail = |errors: Vec<String>, out: &mut Out| {
         for error in errors {
             out.line(&format!("ERROR {error}"));
@@ -1228,6 +1240,15 @@ fn run(modules: &[Module], settings: &Settings) -> bool {
 /// Run `modules` with `settings`, drawing the rich report with `painter`
 /// and writing stdout's report to `out`; whether every module holds.
 fn run_to(
+    modules: &[Module],
+    settings: &Settings,
+    painter: Painter,
+    out: &mut Out,
+) -> bool {
+    fixture::scope(|| run_to_scoped(modules, settings, painter, out))
+}
+
+fn run_to_scoped(
     modules: &[Module],
     settings: &Settings,
     painter: Painter,
@@ -1678,7 +1699,7 @@ fn check_to(
     // A law's panic is a failure, caught by the search; any other panic
     // (a generator's, say) ends the check, so name the seed first.
     let evaluated = panic::catch_unwind(AssertUnwindSafe(|| {
-        specify::evaluate(seed, spec, &mut checker)
+        fixture::scope(|| specify::evaluate(seed, spec, &mut checker))
     }));
     let evaluated = evaluated.unwrap_or_else(|payload| {
         eprintln!(
@@ -2899,5 +2920,169 @@ mod tests {
         let (shown, text) =
             examples_run(&modules, &["-e", "1", "-m", "a", "-k", "nope"]);
         assert!(!shown && text.contains("nope"), "{text}");
+    }
+
+    static RUN_FIXTURES: std::sync::Mutex<Vec<std::path::PathBuf>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn fixture_module() -> Spec {
+        let spec_dir = crate::fixture::temporary_path().expect("spec temp");
+        RUN_FIXTURES.lock().unwrap().push(spec_dir);
+        crate::prop(
+            "creates a temporary fixture",
+            crate::generate::int_range(0, 9),
+            |_: i32| {
+                let path = crate::fixture::temporary_path().expect("temp");
+                assert!(path.is_dir());
+                RUN_FIXTURES.lock().unwrap().push(path);
+                true
+            },
+        )
+        .attempts(4)
+        .into()
+    }
+
+    fn with_fixture_scratch(name: &str, f: impl FnOnce(&std::path::Path)) {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = crate::fixture::remove_tree(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir()
+            .join("minigun-unit-run-fixtures")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = crate::fixture::remove_tree(&dir);
+        let _cleanup = Cleanup(dir.clone());
+        crate::fixture::with_root(&dir, || f(&dir));
+    }
+
+    #[test]
+    fn run_examples_and_list_modules_clean_up_temporary_fixtures() {
+        with_fixture_scratch("run", |_| {
+            crate::fixture::scope(|| {
+                let outer = crate::fixture::temporary_path().expect("outer");
+                let modules: [Module; 1] = [("fixtures", fixture_module)];
+
+                RUN_FIXTURES.lock().unwrap().clear();
+                let (holds, _) =
+                    rich_run(&modules, &["-t", "5", "-s", "1", "-j", "2"]);
+                assert!(holds);
+                let paths = RUN_FIXTURES.lock().unwrap().clone();
+                assert!(paths.len() >= 5);
+                assert!(paths.iter().all(|p| !p.exists()));
+
+                // --examples and --list-modules also clean up paths built in
+                // spec().
+                RUN_FIXTURES.lock().unwrap().clear();
+                let (shown, _) =
+                    examples_run(&modules, &["-e", "1", "-s", "1"]);
+                assert!(shown);
+                let ex_paths = RUN_FIXTURES.lock().unwrap().clone();
+                assert_eq!(ex_paths.len(), 1);
+                assert!(ex_paths.iter().all(|p| !p.exists()));
+
+                RUN_FIXTURES.lock().unwrap().clear();
+                assert!(super::list_modules(&modules));
+                let list_paths = RUN_FIXTURES.lock().unwrap().clone();
+                assert_eq!(list_paths.len(), 1);
+                assert!(list_paths.iter().all(|p| !p.exists()));
+
+                assert!(outer.is_dir());
+            });
+        });
+    }
+
+    #[test]
+    fn check_cleans_up_temporary_fixtures_on_pass_fail_panic_and_regressions() {
+        with_fixture_scratch("check", |dir| {
+            crate::fixture::scope(|| {
+                let outer = crate::fixture::temporary_path().expect("outer");
+                let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<
+                    std::path::PathBuf,
+                >::new(
+                )));
+                let seen_pass = std::sync::Arc::clone(&seen);
+                let pass_spec: Spec = crate::prop(
+                    "pass",
+                    crate::generate::int_range(0, 5),
+                    move |_: i32| {
+                        let p = crate::fixture::temporary_path().expect("t");
+                        seen_pass.lock().unwrap().push(p);
+                        true
+                    },
+                )
+                .attempts(3)
+                .into();
+                let mut out = super::Out::Captured(String::new());
+                assert!(
+                    super::check_to(
+                        &pass_spec,
+                        &super::CheckOptions::new().seed(1),
+                        &mut out,
+                    )
+                    .is_ok()
+                );
+                assert_eq!(seen.lock().unwrap().len(), 3);
+                assert!(seen.lock().unwrap().iter().all(|p| !p.exists()));
+
+                // Failing check with regressions file: records, replays, and
+                // removes temporary paths on both checks.
+                let reg_file = dir.join("spec_regressions.json");
+                let seen_fail = std::sync::Arc::clone(&seen);
+                let fail_spec: Spec = crate::prop(
+                    "fail",
+                    crate::generate::int_range(0, 99),
+                    move |x: i32| {
+                        let p = crate::fixture::temporary_path().expect("t");
+                        seen_fail.lock().unwrap().push(p);
+                        x < 10
+                    },
+                )
+                .attempts(50)
+                .into();
+                for seed in [1, 2] {
+                    seen.lock().unwrap().clear();
+                    let opts = super::CheckOptions::new()
+                        .seed(seed)
+                        .regressions(&reg_file);
+                    assert!(
+                        super::check_to(&fail_spec, &opts, &mut out).is_err()
+                    );
+                    assert_ne!(seen.lock().unwrap().len(), 0);
+                    assert!(seen.lock().unwrap().iter().all(|p| !p.exists()));
+                }
+                assert!(reg_file.is_file());
+
+                // Generator panic cleans up before unwinding.
+                seen.lock().unwrap().clear();
+                let seen_panic = std::sync::Arc::clone(&seen);
+                let panic_spec: Spec = crate::prop(
+                    "gen panics",
+                    crate::generate::int_range(0, 9).map(move |x| {
+                        let p = crate::fixture::temporary_path().expect("t");
+                        seen_panic.lock().unwrap().push(p);
+                        assert!(x < 0, "generator exploded");
+                        x
+                    }),
+                    |_: i32| true,
+                )
+                .into();
+                let caught = std::panic::catch_unwind(
+                    std::panic::AssertUnwindSafe(|| {
+                        let _ = super::check_to(
+                            &panic_spec,
+                            &super::CheckOptions::new().seed(1),
+                            &mut out,
+                        );
+                    }),
+                );
+                assert!(caught.is_err());
+                assert_eq!(seen.lock().unwrap().len(), 1);
+                assert!(seen.lock().unwrap().iter().all(|p| !p.exists()));
+
+                assert!(outer.is_dir());
+            });
+        });
     }
 }

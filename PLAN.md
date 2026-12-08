@@ -876,10 +876,20 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   and a missing directory holds none. minigun-py's check compares with
   the candidate modules of its test directory, since a `--modules` run
   imports only the named ones.
-- Then filesystem fixtures, minigun-py's `fixture` module (temporary and
-  permanent directories under `.minigun`, temporary ones removed when
-  the run ends) and the tutorial's "Filesystem fixtures" section.
-- Next, as its own phase: a process mode (see Deferred).
+- Done in phase 8: filesystem fixtures (`fixture` module: `ROOT`, `root`,
+  `with_root`, `temporary_path`, `temporary_path_from`, `permanent_path`,
+  `permanent_path_from`, `scope`, `cleanup_temporary`), std-only random
+  directory names from `RandomState` + counter + PID (never touching the
+  draws' `Rng`), read-only cleanup (POSIX permissions and Windows
+  `set_readonly(false)`, skipping symlinks and Windows reparse points),
+  cycle and self-containment checks when copying a source directory,
+  scoped cleanup wired into `run` (with worker hand-off and unwind-safe
+  worker joins), `check`/`check_with` per thread, the tutorial's
+  "Filesystem fixtures" section and `examples/fixtures.rs` (`rust,no_run`
+  doctest, runtime-evaluated under an isolated root by `examples`), and
+  the self-test module `fixture`.
+- Next: phase 8 milestone review and 0.4.0 release prep, then a process
+  mode as its own phase (see Deferred).
 
 ## Deferred
 

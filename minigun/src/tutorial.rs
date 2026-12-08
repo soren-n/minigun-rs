@@ -87,6 +87,14 @@
     "```\n"
 )]
 #![doc = include_str!("tutorial/nondeterminism.md")]
+// Compile-checked here and evaluated under an isolated fixture root by the
+// self-tests, so running doctests leaves no permanent directory behind.
+#![doc = concat!(
+    "```rust,no_run\n",
+    include_str!("tutorial/examples/fixtures.rs"),
+    "```\n"
+)]
+#![doc = include_str!("tutorial/fixtures.md")]
 #![doc = concat!(
     "```rust\n",
     include_str!("tutorial/examples/programmatic.rs"),

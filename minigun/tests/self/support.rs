@@ -1,8 +1,24 @@
 //! Helpers shared by the self-test modules.
 
+use std::path::Path;
+
+use minigun::fixture;
 use minigun::generate::{Generator, constant, int_range};
 use minigun::search::{Search, Verdict, find_counter_example};
 use minigun::{Dissection, Failure, Rng};
+
+/// Point the current thread's fixtures at a fresh root of their own, removed
+/// with everything in it when `f` returns or unwinds.
+///
+/// A law that scans or clears its temporary fixtures then sees only its own,
+/// even while other properties run beside it on worker threads.
+pub fn isolated_fixtures<R>(f: impl FnOnce(&Path) -> R) -> R {
+    fixture::scope(|| {
+        let root = fixture::temporary_path()
+            .expect("isolated fixture root is writable");
+        fixture::with_root(&root, || f(&root))
+    })
+}
 
 /// Seeds: every `u64`.
 pub fn seeds() -> Generator<u64> {

@@ -27,6 +27,8 @@
 //!   commands run against a system and a model.
 //! - [`regressions`]: regressions files, the recorded failing draws a
 //!   run replays first.
+//! - [`fixture`]: filesystem fixtures, temporary and permanent directories
+//!   under [`.minigun`](fixture::ROOT).
 //! - [`run`]: the harness behind [`main!`], and [`check`] and
 //!   [`check_with`].
 //! - [`report`]: how a run writes its outcomes: the rich, quiet and JSON
@@ -80,6 +82,7 @@ extern crate self as minigun;
 
 pub mod budget;
 pub mod cardinality;
+pub mod fixture;
 pub mod float;
 pub mod generate;
 pub mod integer;

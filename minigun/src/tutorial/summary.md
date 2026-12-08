@@ -18,7 +18,7 @@ Let us end this tutorial with a brief summary of what we covered:
 - Modeling, and testing systems with mutable state.
 - Testing nondeterministic systems by generating random orders of
   operations.
-- Running specifications from your own tools.
+- Filesystem fixtures, and running specifications from your own tools.
 
 Moving on from this tutorial, please:
 

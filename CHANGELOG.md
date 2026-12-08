@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- The `fixture` module, minigun-py's filesystem fixtures: `ROOT`
+  (`.minigun`), `temporary_path` / `temporary_path_from`,
+  `permanent_path` / `permanent_path_from`, `scope`, `cleanup_temporary`,
+  and thread-local `root` / `with_root`. Temporary directories are
+  scoped per run (`main!`, including worker threads under `--jobs`, and
+  `check` / `check_with` per `#[test]` thread) and removed when the run
+  ends, read-only files and directories included; random directory names
+  are drawn with std alone and never touch the draws' `Rng`. The
+  tutorial gains its "Filesystem fixtures" section and example.
+
 - A regressions directory holding the file of a module the run does not
   define, such as a module renamed or removed, fails the run before any
   property runs, as an entry of an undefined property already did: its

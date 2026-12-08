@@ -16,10 +16,12 @@
 
 use std::collections::BTreeMap;
 use std::panic::{self, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use crate::fixture;
 use crate::search::CounterExample;
 use crate::specify::{self, Allowance, Outcome, Recorded, Spec};
 
@@ -53,11 +55,11 @@ struct Task {
     allowance: Allowance,
 }
 
-/// What a worker sends back: a counterexample found, or an outcome and
-/// the worker, now idle.
+/// What a worker sends back: a counterexample found, or an outcome, the
+/// worker (now idle) and any temporary fixture paths the task created.
 enum Event {
     Found(usize, CounterExample),
-    Done(usize, usize, Outcome),
+    Done(usize, usize, Outcome, Vec<PathBuf>),
 }
 
 /// The outcome of a property whose worker failed outside its law: its
@@ -135,27 +137,48 @@ fn run_task(
 }
 
 /// A worker: evaluate the tasks it is sent, building each module's
-/// specification once, until its tasks end.
+/// specification once, until its tasks end. Temporary fixture paths created
+/// while building a module or evaluating a task are detached after each task
+/// and handed back to the run's scope.
 fn work(
     seed: u64,
     worker: usize,
+    root: &Path,
     tasks: &mpsc::Receiver<Task>,
     events: &mpsc::Sender<Event>,
 ) {
-    let mut built: BTreeMap<usize, Result<Spec, String>> = BTreeMap::new();
-    while let Ok(task) = tasks.recv() {
-        let spec = built.entry(task.entry.module).or_insert_with(|| {
-            panic::catch_unwind(task.entry.build)
-                .map_err(|payload| panic_text(&*payload))
+    fixture::with_root(root, || {
+        fixture::scope(|| {
+            let mut built: BTreeMap<usize, Result<Spec, String>> =
+                BTreeMap::new();
+            while let Ok(task) = tasks.recv() {
+                let spec =
+                    built.entry(task.entry.module).or_insert_with(|| {
+                        panic::catch_unwind(task.entry.build)
+                            .map_err(|payload| panic_text(&*payload))
+                    });
+                let outcome = run_task(seed, &task, spec, events);
+                let paths = fixture::detach();
+                if let Err(mpsc::SendError(Event::Done(_, _, _, paths))) =
+                    events.send(Event::Done(task.index, worker, outcome, paths))
+                {
+                    // The main thread dropped its receiver (e.g. unwinding);
+                    // hand the paths back to this worker's own scope.
+                    fixture::adopt(paths);
+                    break;
+                }
+            }
         });
-        let outcome = run_task(seed, &task, spec, events);
-        let _ = events.send(Event::Done(task.index, worker, outcome));
-    }
+    });
 }
 
 /// Evaluate `entries` on `jobs` worker threads, each with the allowance
 /// `allowance` gives as it starts; `finished` is told when a property's
 /// worker is done with it. `sink` sees every entry in order.
+///
+/// Workers inherit the caller's [`fixture::root()`] and hand their temporary
+/// fixture paths back to the caller's innermost [`fixture::scope`] (callers
+/// that expect automatic cleanup must hold one).
 ///
 /// # Panics
 ///
@@ -168,21 +191,57 @@ pub(crate) fn evaluate(
     finished: &mut dyn FnMut(&str),
     sink: &mut dyn Sink,
 ) {
+    /// Joins every worker thread and adopts any unread temporary fixture paths
+    /// from the event channel on exit or unwind, so no worker outlives
+    /// `evaluate` and no temporary path is leaked or removed while a worker
+    /// still runs.
+    struct Pool {
+        workers: Vec<(mpsc::Sender<Task>, thread::JoinHandle<()>)>,
+        events: mpsc::Receiver<Event>,
+    }
+    impl Drop for Pool {
+        fn drop(&mut self) {
+            // Drop all task senders first so idle workers leave their loop,
+            // then join every thread before draining any remaining Done
+            // events (all Sender clones are gone once every worker exits).
+            let handles: Vec<_> = self
+                .workers
+                .drain(..)
+                .map(|(_tasks, thread)| thread)
+                .collect();
+            for thread in handles {
+                // A worker panics only outside every catch, with its message
+                // already printed; its properties were all reported.
+                let _ = thread.join();
+            }
+            for event in self.events.try_iter() {
+                if let Event::Done(_, _, _, paths) = event {
+                    fixture::adopt(paths);
+                }
+            }
+        }
+    }
+
     assert!(jobs >= 1, "parallel evaluation needs a job, got jobs = 0");
     let count = entries.len();
+    let root = fixture::root();
     let (sender, events) = mpsc::channel();
-    let mut workers = Vec::new();
+    let mut pool = Pool {
+        workers: Vec::new(),
+        events,
+    };
     let mut idle = Vec::new();
     for worker in 0..jobs.min(count) {
         let (tasks, receiver) = mpsc::channel();
         let sender = sender.clone();
+        let root = root.clone();
         let thread = thread::Builder::new()
             .name(format!("minigun worker {}", worker + 1))
-            .spawn(move || work(seed, worker, &receiver, &sender))
+            .spawn(move || work(seed, worker, &root, &receiver, &sender))
             .unwrap_or_else(|error| {
                 panic!("cannot spawn a minigun worker: {error}")
             });
-        workers.push((tasks, thread));
+        pool.workers.push((tasks, thread));
         idle.push(worker);
     }
     // The workers are taken in order, the first first. Only workers send
@@ -211,7 +270,7 @@ pub(crate) fn evaluate(
                 allowance: allowance(&entry.desc),
                 entry,
             };
-            workers[worker]
+            pool.workers[worker]
                 .0
                 .send(task)
                 .expect("a worker takes tasks until they end");
@@ -236,21 +295,17 @@ pub(crate) fn evaluate(
         if head == count {
             break;
         }
-        match events.recv().expect("a worker sends each outcome") {
+        match pool.events.recv().expect("a worker sends each outcome") {
             Event::Found(index, example) => found[index] = Some(example),
-            Event::Done(index, worker, outcome) => {
+            Event::Done(index, worker, outcome, paths) => {
+                fixture::adopt(paths);
                 finished(&entries[index].desc);
                 outcomes[index] = Some(outcome);
                 idle.push(worker);
             }
         }
     }
-    for (tasks, thread) in workers {
-        drop(tasks);
-        // A worker panics only outside every catch, with its message
-        // already printed; its properties were all reported.
-        let _ = thread.join();
-    }
+    drop(pool);
 }
 
 #[cfg(test)]
@@ -446,5 +501,196 @@ mod tests {
             )
         );
         assert!(log.1[1].counter_example.is_some());
+    }
+
+    static WORKER_PATHS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn fixture_spec() -> Spec {
+        crate::conj![
+            crate::prop("worker a", int_range(0, 9), |_: i32| {
+                let path = crate::fixture::temporary_path().expect("temp a");
+                assert!(path.is_dir());
+                WORKER_PATHS.lock().unwrap().push(path);
+                true
+            })
+            .attempts(3),
+            crate::prop("worker b", int_range(0, 9), |_: i32| {
+                let path = crate::fixture::temporary_path().expect("temp b");
+                assert!(path.is_dir());
+                WORKER_PATHS.lock().unwrap().push(path);
+                true
+            })
+            .attempts(3),
+        ]
+    }
+
+    #[test]
+    fn worker_temporary_paths_are_adopted_and_removed_at_scope_end() {
+        let dir = std::env::temp_dir()
+            .join("minigun-unit-parallel-fixtures")
+            .join(format!("p-{}", std::process::id()));
+        let _ = crate::fixture::remove_tree(&dir);
+        WORKER_PATHS.lock().unwrap().clear();
+        let entries: Vec<Entry> = ["worker a", "worker b"]
+            .into_iter()
+            .map(|desc| Entry {
+                recorded: Vec::new(),
+                module: 0,
+                build: fixture_spec,
+                desc: desc.into(),
+                negated: false,
+            })
+            .collect();
+        let created = crate::fixture::with_root(&dir, || {
+            crate::fixture::scope(|| {
+                let mut log = Log::default();
+                evaluate(
+                    7,
+                    &entries,
+                    2,
+                    &mut |_| Allowance {
+                        max_attempts: 3,
+                        deadline: None,
+                        shrink_deadline: None,
+                    },
+                    &mut |_| {},
+                    &mut log,
+                );
+                assert!(log.1.iter().all(|outcome| outcome.holds));
+                let paths = WORKER_PATHS.lock().unwrap().clone();
+                assert_eq!(paths.len(), 6);
+                // Every path lives under the inherited root until the
+                // enclosing scope ends.
+                assert!(
+                    paths.iter().all(|p| p.starts_with(&dir) && p.is_dir())
+                );
+                paths
+            })
+        });
+        assert!(created.iter().all(|p| !p.exists()));
+        let _ = crate::fixture::remove_tree(&dir);
+    }
+
+    static SHARED_SPEC_PATHS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// A module whose `spec()` creates a shared temporary directory used by
+    /// both of its properties on the same worker.
+    fn shared_fixture_spec() -> Spec {
+        let shared = crate::fixture::temporary_path().expect("shared temp");
+        SHARED_SPEC_PATHS.lock().unwrap().push(shared.clone());
+        let first = shared.clone();
+        crate::conj![
+            crate::prop("uses shared 1", int_range(0, 9), move |_: i32| {
+                first.is_dir()
+            })
+            .attempts(2),
+            crate::prop("uses shared 2", int_range(0, 9), move |_: i32| {
+                shared.is_dir()
+            })
+            .attempts(2),
+        ]
+    }
+
+    /// A module whose `spec()` creates a temporary directory and then panics.
+    fn panicking_fixture_spec() -> Spec {
+        let path = crate::fixture::temporary_path().expect("panicking temp");
+        SHARED_SPEC_PATHS.lock().unwrap().push(path);
+        panic!("spec failed after creating fixture")
+    }
+
+    #[test]
+    fn spec_fixtures_survive_across_tasks_and_clean_up_on_panic_or_unwind() {
+        struct PanickingSink;
+        impl Sink for PanickingSink {
+            fn start(&mut self, _: usize) {}
+            fn found(&mut self, _: usize, _: &CounterExample) {}
+            fn outcome(&mut self, _: usize, _: Outcome) {
+                panic!("sink boom");
+            }
+        }
+
+        let dir = std::env::temp_dir()
+            .join("minigun-unit-parallel-spec-fixtures")
+            .join(format!("s-{}", std::process::id()));
+        let _ = crate::fixture::remove_tree(&dir);
+        SHARED_SPEC_PATHS.lock().unwrap().clear();
+
+        // 1. Both properties on one worker see the `spec()` fixture, and a
+        // panicking `spec()`'s fixture is also cleaned up at scope end.
+        let entries = vec![
+            Entry {
+                recorded: Vec::new(),
+                module: 0,
+                build: shared_fixture_spec,
+                desc: "uses shared 1".into(),
+                negated: false,
+            },
+            Entry {
+                recorded: Vec::new(),
+                module: 0,
+                build: shared_fixture_spec,
+                desc: "uses shared 2".into(),
+                negated: false,
+            },
+            Entry {
+                recorded: Vec::new(),
+                module: 1,
+                build: panicking_fixture_spec,
+                desc: "broken".into(),
+                negated: false,
+            },
+        ];
+        crate::fixture::with_root(&dir, || {
+            crate::fixture::scope(|| {
+                let mut log = Log::default();
+                evaluate(
+                    7,
+                    &entries,
+                    1,
+                    &mut |_| Allowance {
+                        max_attempts: 2,
+                        deadline: None,
+                        shrink_deadline: None,
+                    },
+                    &mut |_| {},
+                    &mut log,
+                );
+                assert!(log.1[0].holds && log.1[1].holds);
+                assert!(log.1[2].error.is_some());
+            });
+        });
+        let paths = SHARED_SPEC_PATHS.lock().unwrap().clone();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.iter().all(|p| !p.exists()));
+
+        // 2. If `sink.outcome` panics mid-run, workers are joined and no
+        // temporary directory is leaked.
+        SHARED_SPEC_PATHS.lock().unwrap().clear();
+        let caught = std::panic::catch_unwind(|| {
+            crate::fixture::with_root(&dir, || {
+                crate::fixture::scope(|| {
+                    let mut sink = PanickingSink;
+                    evaluate(
+                        7,
+                        &entries[..2],
+                        2,
+                        &mut |_| Allowance {
+                            max_attempts: 2,
+                            deadline: None,
+                            shrink_deadline: None,
+                        },
+                        &mut |_| {},
+                        &mut sink,
+                    );
+                });
+            });
+        });
+        assert!(caught.is_err());
+        let after_unwind = SHARED_SPEC_PATHS.lock().unwrap().clone();
+        assert_ne!(after_unwind.len(), 0);
+        assert!(after_unwind.iter().all(|p| !p.exists()));
+        let _ = crate::fixture::remove_tree(&dir);
     }
 }

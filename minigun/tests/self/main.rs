@@ -17,6 +17,7 @@ mod collections;
 mod combinators;
 mod derive;
 mod examples;
+mod fixture;
 mod generate;
 mod macros;
 mod model;
@@ -46,6 +47,7 @@ minigun::main!(
         specify,
         budget,
         regressions,
+        fixture,
         stateful,
         report,
         algebra,

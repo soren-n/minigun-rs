@@ -5,13 +5,14 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 use minigun::generate::{btree_maps, ints, tuples};
 use minigun::search::find_counter_example;
 use minigun::specify::{self, Allowance, Observer};
 use minigun::{Prop, Rng, Spec, cover, prop};
 
-use crate::support::seeds;
+use crate::support::{isolated_fixtures, seeds};
 
 // The examples' own `main` functions run in the tutorial's doctests
 // only.
@@ -30,6 +31,9 @@ mod distribution;
 #[allow(dead_code)]
 #[path = "../../src/tutorial/examples/domains.rs"]
 mod domains;
+#[allow(dead_code)]
+#[path = "../../src/tutorial/examples/fixtures.rs"]
+mod fixtures;
 #[allow(dead_code)]
 #[path = "../../src/tutorial/examples/lists.rs"]
 mod lists;
@@ -61,24 +65,28 @@ mod stateful;
 #[path = "../../src/tutorial/examples/templates.rs"]
 mod templates;
 
-/// The specification of each example, by name.
-fn specs() -> Vec<(&'static str, Spec)> {
+/// A specification builder for a tutorial example.
+type ExampleSpec = (&'static str, fn() -> Spec);
+
+/// The specification builder of each example, by name.
+fn specs() -> Vec<ExampleSpec> {
     vec![
-        ("basic", basic::spec()),
-        ("lists", lists::spec()),
-        ("composition", composition::spec()),
-        ("templates", templates::spec()),
-        ("refine_map", refine_map::spec()),
-        ("refine_bind", refine_bind::spec()),
-        ("refine_choice", refine_choice::spec()),
-        ("custom_generator", custom_generator::spec()),
-        ("domains", domains::spec()),
-        ("preconditions", preconditions::spec()),
-        ("distribution", distribution::spec()),
-        ("modeling", modeling::spec()),
-        ("stateful", stateful::spec()),
-        ("nondeterminism", nondeterminism::spec()),
-        ("programmatic", programmatic::spec()),
+        ("basic", basic::spec),
+        ("lists", lists::spec),
+        ("composition", composition::spec),
+        ("templates", templates::spec),
+        ("refine_map", refine_map::spec),
+        ("refine_bind", refine_bind::spec),
+        ("refine_choice", refine_choice::spec),
+        ("custom_generator", custom_generator::spec),
+        ("domains", domains::spec),
+        ("preconditions", preconditions::spec),
+        ("distribution", distribution::spec),
+        ("modeling", modeling::spec),
+        ("stateful", stateful::spec),
+        ("nondeterminism", nondeterminism::spec),
+        ("fixtures", fixtures::spec),
+        ("programmatic", programmatic::spec),
     ]
 }
 
@@ -92,13 +100,36 @@ impl Observer for Attempts {
     }
 }
 
+/// Build and evaluate an example under an isolated fixture root, removed
+/// with every fixture the example created. Building happens under that root
+/// because an example may create a permanent artifact directory in `spec()`.
+fn holds_example(
+    build: fn() -> Spec,
+    seed: u64,
+    attempts: usize,
+    roots: Option<&mut Vec<PathBuf>>,
+) -> bool {
+    isolated_fixtures(|root| {
+        if let Some(roots) = roots {
+            roots.push(root.to_path_buf());
+        }
+        specify::evaluate(seed, &build(), &mut Attempts(attempts)) == Ok(true)
+    })
+}
+
 /// The property that the example `name` holds, evaluated with 30
 /// attempts a property from a drawn seed.
-fn example(name: &'static str, spec: Spec) -> Prop {
-    let spec = std::rc::Rc::new(spec);
+fn example(name: &'static str, build: fn() -> Spec) -> Prop {
     prop(format!("example {name} holds"), seeds(), move |seed| {
-        specify::evaluate(seed, &spec, &mut Attempts(30)) == Ok(true)
+        holds_example(build, seed, 30, None)
     })
+}
+
+#[prop("examples leave no fixtures behind once reclaimed", seed = seeds())]
+fn no_litter(seed: u64) -> bool {
+    let mut roots = Vec::new();
+    let holds = holds_example(fixtures::spec, seed, 5, Some(&mut roots));
+    holds && roots.len() == 1 && !roots[0].exists()
 }
 
 #[prop("every example file is covered by a property and shown")]
@@ -272,6 +303,7 @@ fn leaky_store(seed: u64) -> bool {
 pub fn spec() -> Spec {
     let mut terms: Vec<Spec> = vec![
         all_covered(),
+        no_litter(),
         leaky_store(),
         racy_replicas(),
         labels_absent(),
@@ -280,7 +312,7 @@ pub fn spec() -> Spec {
     terms.extend(
         specs()
             .into_iter()
-            .map(|(name, spec)| example(name, spec).into()),
+            .map(|(name, build)| example(name, build).into()),
     );
     specify::conj(terms)
 }

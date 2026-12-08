@@ -9,3 +9,6 @@
 /tools/smoke/target
 /tools/smoke/tests
 /tools/smoke/*.log
+
+# Minigun test fixtures
+.minigun/
