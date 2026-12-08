@@ -450,7 +450,7 @@ mod tests {
                 .sample(&mut Rng::seed(6))
                 .unwrap()
                 .head,
-            []
+            [0u8; 0]
         );
     }
 

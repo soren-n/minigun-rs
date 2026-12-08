@@ -51,7 +51,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Debug};
+use std::future::Future;
+use std::pin::pin;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::cardinality::Cardinality;
@@ -417,6 +423,132 @@ where
             render: None,
         }),
     }
+}
+
+/// Waker that sets a per-call flag and unparks the thread running [`block_on`].
+///
+/// The `notified` flag isolates each [`block_on`] call from stale wakers of
+/// previous calls and from nested [`block_on`] calls sharing the same thread's
+/// park token.
+struct ThreadWaker {
+    thread: thread::Thread,
+    notified: AtomicBool,
+}
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.notified.store(true, Ordering::Release);
+        self.thread.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.notified.store(true, Ordering::Release);
+        self.thread.unpark();
+    }
+}
+
+/// Drive `future` to completion on the current thread by parking it
+/// between polls.
+///
+/// This is a minimal, runtime-agnostic executor backed only by
+/// [`std::thread::park`]: it polls any future whose waker is signalled
+/// from another thread or immediately ready, without requiring Tokio or
+/// another async runtime. Futures that rely on a runtime's I/O reactor
+/// or timer driver should instead be driven with [`async_prop_with`]
+/// using that runtime's `block_on`.
+///
+/// ```
+/// use minigun::block_on;
+///
+/// assert_eq!(block_on(async { 2 + 2 }), 4);
+/// ```
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    let signal = Arc::new(ThreadWaker {
+        thread: thread::current(),
+        notified: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&signal));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(output) => return output,
+            Poll::Pending => {
+                while !signal.notified.swap(false, Ordering::Acquire) {
+                    thread::park();
+                }
+            }
+        }
+    }
+}
+
+/// A property described by `desc` whose `law` is async, driven by
+/// [`block_on`].
+///
+/// Each attempt invokes `law` on the drawn argument and polls the
+/// resulting future to completion on the current thread. Shrinking,
+/// panics, [`assume`](crate::assume), [`cover`](crate::cover), and
+/// replays behave identically to [`prop()`].
+///
+/// For laws that need an async runtime's reactor or timers (such as
+/// Tokio or `smol`), use [`async_prop_with`] and pass the runtime's
+/// `block_on`.
+///
+/// ```
+/// use minigun::generate::int_range;
+/// use minigun::{async_prop, check};
+///
+/// check(async_prop("non-negative square", int_range(-10, 10), |x: i32| async move {
+///     x * x >= 0
+/// }));
+/// ```
+pub fn async_prop<A, Fut, V>(
+    desc: impl Into<String>,
+    generator: Generator<A>,
+    law: impl Fn(A) -> Fut + 'static,
+) -> Prop
+where
+    A: Clone + Debug + 'static,
+    Fut: Future<Output = V>,
+    V: Verdict + 'static,
+{
+    prop(desc, generator, move |arg| block_on(law(arg)))
+}
+
+/// A property described by `desc` whose `law` is async, driven by a
+/// caller-supplied `runner` (for example `move |fut| handle.block_on(fut)`).
+///
+/// Separating the executor keeps minigun independent of any async
+/// runtime while letting laws use Tokio, `smol`, `async-std`, or a
+/// custom executor. Note that [`assume`](crate::assume),
+/// [`discard`](crate::discard), [`label`](crate::label), and
+/// [`cover`](crate::cover) record on the thread running the law (the
+/// root future polled by `runner`, not tasks spawned onto other
+/// threads).
+///
+/// ```
+/// use minigun::generate::int_range;
+/// use minigun::{async_prop_with, block_on, check};
+///
+/// check(async_prop_with(
+///     "double is even",
+///     int_range(-100, 100),
+///     block_on,
+///     |x: i32| async move { (x * 2) % 2 == 0 },
+/// ));
+/// ```
+pub fn async_prop_with<A, Fut, V>(
+    desc: impl Into<String>,
+    generator: Generator<A>,
+    runner: impl Fn(Fut) -> V + 'static,
+    law: impl Fn(A) -> Fut + 'static,
+) -> Prop
+where
+    A: Clone + Debug + 'static,
+    Fut: Future<Output = V>,
+    V: Verdict + 'static,
+{
+    prop(desc, generator, move |arg| runner(law(arg)))
 }
 
 /// [`prop()`] with a renderer of the arguments by parameter name, for
@@ -1602,5 +1734,228 @@ mod tests {
             &recorded,
         );
         assert!(!recorded_saw_found);
+    }
+
+    #[test]
+    fn block_on_drives_ready_and_threaded_futures() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll};
+
+        struct ThreadedValue {
+            value: Arc<Mutex<Option<i32>>>,
+            spawned: bool,
+        }
+
+        impl Future for ThreadedValue {
+            type Output = i32;
+
+            fn poll(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Self::Output> {
+                if let Some(v) = self.value.lock().unwrap().take() {
+                    return Poll::Ready(v);
+                }
+                if !self.spawned {
+                    self.spawned = true;
+                    let slot = Arc::clone(&self.value);
+                    let waker = cx.waker().clone();
+                    std::thread::spawn(move || {
+                        *slot.lock().unwrap() = Some(99);
+                        waker.wake();
+                    });
+                }
+                Poll::Pending
+            }
+        }
+
+        assert_eq!(super::block_on(async { 6 * 7 }), 42);
+
+        let got = super::block_on(ThreadedValue {
+            value: Arc::new(Mutex::new(None)),
+            spawned: false,
+        });
+        assert_eq!(got, 99);
+    }
+
+    #[test]
+    fn async_prop_passes_fails_shrinks_and_catches_panics() {
+        let passing = super::async_prop(
+            "async square non-negative",
+            int_range(-50, 50),
+            |x: i32| async move { x * x >= 0 },
+        );
+        let outcome = super::evaluate_property(
+            1,
+            &passing,
+            false,
+            &Allowance::new(50),
+            None,
+        );
+        assert!(outcome.holds);
+
+        let failing = super::async_prop(
+            "async below ten",
+            int_range(0, 100),
+            |x: i32| async move { x < 10 },
+        );
+        let outcome = super::evaluate_property(
+            1,
+            &failing,
+            false,
+            &Allowance::new(100),
+            None,
+        );
+        assert!(!outcome.holds);
+        let ce = outcome.counter_example.expect("counterexample");
+        assert_eq!(ce.args, "10");
+
+        let panicking = super::async_prop(
+            "async panic",
+            int_range(0, 100),
+            |x: i32| async move {
+                assert!(x < 5, "boom");
+            },
+        );
+        let outcome = super::evaluate_property(
+            1,
+            &panicking,
+            false,
+            &Allowance::new(100),
+            None,
+        );
+        assert!(!outcome.holds);
+        let ce = outcome.counter_example.expect("counterexample");
+        assert_eq!(ce.args, "5");
+    }
+
+    #[test]
+    fn async_prop_with_invokes_custom_runner() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let p = super::async_prop_with(
+            "custom runner",
+            int_range(0, 20),
+            move |fut| {
+                calls_ref.fetch_add(1, Ordering::Relaxed);
+                super::block_on(fut)
+            },
+            |x: i32| async move { x >= 0 },
+        );
+        let outcome =
+            super::evaluate_property(7, &p, false, &Allowance::new(15), None);
+        assert!(outcome.holds);
+        assert_eq!(calls.load(Ordering::Relaxed), 15);
+    }
+
+    #[test]
+    fn nested_block_on_does_not_lose_outer_wakeup() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::{Arc, Mutex};
+        use std::task::{Context, Poll};
+
+        struct Outer {
+            ready: Arc<Mutex<bool>>,
+            inner_ran: bool,
+        }
+
+        impl Future for Outer {
+            type Output = i32;
+
+            fn poll(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Self::Output> {
+                if *self.ready.lock().unwrap() {
+                    return Poll::Ready(7);
+                }
+                if !self.inner_ran {
+                    self.inner_ran = true;
+                    let ready = Arc::clone(&self.ready);
+                    let outer_waker = cx.waker().clone();
+                    // Inner block_on parks while a thread wakes the outer waker
+                    // first (consuming the thread's park token) and then wakes
+                    // the inner waker.
+                    let inner_val = super::block_on(Inner {
+                        ready_outer: ready,
+                        outer_waker: Some(outer_waker),
+                        done: Arc::new(Mutex::new(false)),
+                        spawned: false,
+                    });
+                    assert_eq!(inner_val, 3);
+                }
+                Poll::Pending
+            }
+        }
+
+        struct Inner {
+            ready_outer: Arc<Mutex<bool>>,
+            outer_waker: Option<std::task::Waker>,
+            done: Arc<Mutex<bool>>,
+            spawned: bool,
+        }
+
+        impl Future for Inner {
+            type Output = i32;
+
+            fn poll(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Self::Output> {
+                if *self.done.lock().unwrap() {
+                    return Poll::Ready(3);
+                }
+                if !self.spawned {
+                    self.spawned = true;
+                    let outer_waker = self.outer_waker.take().unwrap();
+                    let ready_outer = Arc::clone(&self.ready_outer);
+                    let done = Arc::clone(&self.done);
+                    let inner_waker = cx.waker().clone();
+                    std::thread::spawn(move || {
+                        *ready_outer.lock().unwrap() = true;
+                        outer_waker.wake();
+                        std::thread::yield_now();
+                        *done.lock().unwrap() = true;
+                        inner_waker.wake();
+                    });
+                }
+                Poll::Pending
+            }
+        }
+
+        let got = super::block_on(Outer {
+            ready: Arc::new(Mutex::new(false)),
+            inner_ran: false,
+        });
+        assert_eq!(got, 7);
+    }
+
+    #[test]
+    fn async_prop_supports_assume_label_cover_and_result() {
+        let p = super::async_prop(
+            "async assume cover result",
+            int_range(-10, 10),
+            |x: i32| async move {
+                crate::search::assume(x != 0);
+                crate::search::label(if x > 0 { "pos" } else { "neg" });
+                crate::search::cover(0.1, x > 0, "positive");
+                if x * x > 0 {
+                    Ok(())
+                } else {
+                    Err("non-positive square")
+                }
+            },
+        );
+        let outcome =
+            super::evaluate_property(3, &p, false, &Allowance::new(100), None);
+        assert!(outcome.holds);
+        assert!(outcome.labels.contains_key("pos"));
+        assert!(outcome.labels.contains_key("neg"));
     }
 }

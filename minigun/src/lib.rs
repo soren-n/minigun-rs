@@ -18,8 +18,9 @@
 //!   combinators.
 //! - [`search`]: the counterexample search, laws' [`Verdict`]s and
 //!   [`Failure`]s, [`assume`] and [`discard`], [`label`] and [`cover`].
-//! - [`specify`]: specifications, [`Spec`], [`prop()`], [`conj!`] and
-//!   [`neg`], and their evaluation into [`Outcome`]s.
+//! - [`specify`]: specifications, [`Spec`], [`prop()`], [`async_prop`],
+//!   [`async_prop_with`], [`block_on`], [`conj!`] and [`neg`], and their
+//!   evaluation into [`Outcome`]s.
 //! - The [`#[prop]`](macro@prop) attribute: a property written as a
 //!   function of its arguments.
 //! - [`budget`]: the attempt policy and the time budget.
@@ -115,7 +116,9 @@ pub use rng::Rng;
 pub use run::{CheckOptions, check, check_with, check_with_seed};
 pub use search::{Failure, Verdict, assume, cover, discard, label};
 pub use shrink::Dissection;
-pub use specify::{Outcome, Prop, Spec, neg, prop};
+pub use specify::{
+    Outcome, Prop, Spec, async_prop, async_prop_with, block_on, neg, prop,
+};
 
 /// A property written as a function of its arguments: `#[prop("desc")]`
 /// turns `fn name(args) -> V` into `fn name() -> Spec`.

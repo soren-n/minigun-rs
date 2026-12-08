@@ -987,8 +987,6 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
 
 ## Deferred
 
-- Async laws; dates behind a `jiff` or `chrono` feature; a `rand_core`
-  feature for the `Rng` given to laws; interop with the `arbitrary` crate.
 - Benchmarks. Mutation testing with cargo-mutants: as with minigun-py's
   `scripts/mutate.py`, the exit code is computed by the code under test,
   so a mutant survives only when the JSON report also says every property

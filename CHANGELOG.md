@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Runtime-agnostic async laws and optional ecosystem Cargo features
+  (`default = []`, keeping the core crate std-only with zero extra
+  runtime dependencies):
+  - `async_prop`, `async_prop_with`, and `block_on` (std-only,
+    `#![forbid(unsafe_code)]`, thread-park executor) in `minigun::specify`
+    and re-exported at the crate root, so async laws work out of the box
+    or with any runtime's `block_on` (`Tokio`, `smol`, etc.).
+  - `feature = "rand_core"`: implements `rand_core::TryRng` (and
+    therefore `rand_core::Rng`) and `rand_core::SeedableRng` for
+    `minigun::Rng` (mapping an all-zero 256-bit seed through `Rng::seed(0)`
+    so xoshiro256** never starts at its zero fixed point).
+  - `feature = "arbitrary"`: `generate::from_arbitrary`,
+    `generate::from_arbitrary_bytes`, and `generate::DEFAULT_MAX_BYTES`,
+    turning any `arbitrary::Arbitrary` type into a reproducible,
+    shrinking `Generator<T>`.
+  - `feature = "jiff"`: `generate::jiff::{dates, datetimes, timestamps}`
+    at full nanosecond resolution and `Generate` impls for
+    `jiff::civil::Date`, `jiff::civil::DateTime`, and `jiff::Timestamp`.
+  - `feature = "chrono"`: `generate::chrono::{dates, datetimes, utc_datetimes}`
+    at full nanosecond resolution and `Generate` impls for
+    `chrono::NaiveDate`, `chrono::NaiveDateTime`, and `chrono::DateTime<Utc>`.
 - Change-based selection (`--footprints FILE` / `-f FILE`, `--since REF`,
   `--changed PATH`), backed by `minigun::footprint` and `minigun::changes`:
   - Records per-property covered project files via process mode and

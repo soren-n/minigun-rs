@@ -817,7 +817,7 @@ mod tests {
     fn examples_skip_discards_and_refuse_a_hopeless_generator() {
         let even = vecs(bools()).filter(|xs| xs.len() % 2 == 0);
         assert!(examples(&even, 20, 15).iter().all(|xs| xs.len() % 2 == 0));
-        assert_eq!(examples(&bools(), 0, 16), []);
+        assert_eq!(examples(&bools(), 0, 16), [false; 0]);
     }
 
     #[test]

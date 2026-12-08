@@ -49,18 +49,28 @@ jobs:
 
     - name: Run clippy
       if: matrix.lint
-      run: cargo clippy --workspace --all-targets -- -D warnings
+      run: |
+        cargo clippy --workspace --all-targets -- -D warnings
+        cargo clippy --workspace --all-targets --all-features -- -D warnings
+        cargo check -p minigun --features rand_core
+        cargo check -p minigun --features arbitrary
+        cargo check -p minigun --features jiff
+        cargo check -p minigun --features chrono
 
     # Clippy type-checks every target on stable; the other jobs have none.
     - name: Type checking
       if: ${{ !matrix.lint }}
-      run: cargo check --workspace --all-targets
+      run: |
+        cargo check --workspace --all-targets
+        cargo check --workspace --all-targets --all-features
 
     - name: Check docs
       if: matrix.lint
       env:
         RUSTDOCFLAGS: -D warnings
-      run: cargo doc --workspace --no-deps
+      run: |
+        cargo doc --workspace --no-deps
+        cargo doc --workspace --no-deps --all-features
 
     # Both crates, minigun-macros first: minigun pins it, and --workspace
     # packages it into a local registry when crates.io has no such version.
@@ -71,10 +81,12 @@ jobs:
     # The unit tests and doctests; the self-test harness is run on its own
     # below, with a budget and the verdict line checked.
     - name: Run unit tests
-      run: cargo test --workspace --lib
+      run: |
+        cargo test --workspace --lib
+        cargo test --workspace --lib --all-features
 
     - name: Run doctests
-      run: cargo test --workspace --doc
+      run: cargo test --workspace --doc --all-features
 
     # The macros' compile errors, compared with the compiler's output,
     # which may change between Rust releases: stable only.
@@ -140,7 +152,7 @@ jobs:
     - name: Measure coverage
       run: |
         cargo llvm-cov clean --workspace
-        cargo llvm-cov --no-report --workspace --lib
+        cargo llvm-cov --no-report --workspace --lib --all-features
         cargo llvm-cov --no-report -p minigun --test self -- --time-budget 30 \
           | tee self.log
         grep -qx 'Tests: PASS' self.log

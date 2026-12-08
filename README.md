@@ -91,7 +91,12 @@ worker process to catch and shrink aborts, stack overflows, FFI crashes,
 and (with `--attempt-timeout`) hangs while capturing law output.
 A property left out of its module's `conj![...]` is reported as unused
 code. The `prop()` function builds the same property from a generator and
-a closure, for properties built from data. Inside an ordinary `#[test]`,
+a closure, for properties built from data; `async_prop` and
+`async_prop_with` run async laws via a built-in `block_on` or any
+async runtime's executor. Optional Cargo features (`rand_core`,
+`arbitrary`, `jiff`, `chrono`; all off by default) add `rand_core`
+traits on `Rng`, `arbitrary::Arbitrary` interop, and date/time
+generators. Inside an ordinary `#[test]`,
 `minigun::check(spec)` runs a spec, and `minigun::check_with` takes a
 seed, shrink paths and a regressions file.
 

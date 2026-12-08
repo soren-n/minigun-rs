@@ -43,11 +43,24 @@ use crate::integer::Integer;
 use crate::rng::Rng;
 use crate::shrink::{self, Dissection, Product};
 
+#[cfg(feature = "arbitrary")]
+mod arbitrary_gen;
+#[cfg(feature = "chrono")]
+#[path = "chrono_gen.rs"]
+pub mod chrono;
 mod collections;
 mod combinators;
 mod inferred;
+#[cfg(feature = "jiff")]
+#[path = "jiff_gen.rs"]
+pub mod jiff;
 mod numbers;
 mod strings;
+
+#[cfg(feature = "arbitrary")]
+pub use arbitrary_gen::{
+    DEFAULT_MAX_BYTES, from_arbitrary, from_arbitrary_bytes,
+};
 
 pub use collections::{
     arrays, bounded_btree_maps, bounded_btree_sets, bounded_hash_maps,

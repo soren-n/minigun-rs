@@ -305,6 +305,68 @@ impl Rng {
     }
 }
 
+#[cfg(feature = "rand_core")]
+impl rand_core::TryRng for Rng {
+    type Error = core::convert::Infallible;
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok((self.next_u64() >> 32) as u32)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(self.next_u64())
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        let (chunks, remainder) = dst.as_chunks_mut::<8>();
+        for chunk in chunks {
+            *chunk = self.next_u64().to_le_bytes();
+        }
+        if !remainder.is_empty() {
+            let word = self.next_u64().to_le_bytes();
+            remainder.copy_from_slice(&word[..remainder.len()]);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "rand_core")]
+impl rand_core::SeedableRng for Rng {
+    type Seed = [u8; 32];
+
+    fn from_seed(seed: Self::Seed) -> Self {
+        let state = [
+            u64::from_le_bytes([
+                seed[0], seed[1], seed[2], seed[3], seed[4], seed[5], seed[6],
+                seed[7],
+            ]),
+            u64::from_le_bytes([
+                seed[8], seed[9], seed[10], seed[11], seed[12], seed[13],
+                seed[14], seed[15],
+            ]),
+            u64::from_le_bytes([
+                seed[16], seed[17], seed[18], seed[19], seed[20], seed[21],
+                seed[22], seed[23],
+            ]),
+            u64::from_le_bytes([
+                seed[24], seed[25], seed[26], seed[27], seed[28], seed[29],
+                seed[30], seed[31],
+            ]),
+        ];
+        // xoshiro256** is stuck at zero if the entire 256-bit state is zero.
+        if state == [0; 4] {
+            Rng::seed(0)
+        } else {
+            Rng { state }
+        }
+    }
+
+    fn seed_from_u64(state: u64) -> Self {
+        Rng::seed(state)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Rng, SplitMix64, fnv1a64};
@@ -622,5 +684,66 @@ mod golden {
         for _ in 0..50 {
             assert_eq!(rng.next_u64(), restored.next_u64());
         }
+    }
+
+    #[cfg(feature = "rand_core")]
+    #[test]
+    fn rand_core_traits_match_rng_and_handle_zero_seed() {
+        use rand_core::{Rng as RandRng, SeedableRng};
+
+        let mut a = Rng::seed(42);
+        let mut b = <Rng as SeedableRng>::seed_from_u64(42);
+        assert_eq!(a, b);
+        assert_eq!(a.next_u64(), RandRng::next_u64(&mut b));
+        assert_eq!((a.next_u64() >> 32) as u32, RandRng::next_u32(&mut b));
+
+        let mut bytes_a = [0u8; 19];
+        let mut bytes_b = [0u8; 19];
+        RandRng::fill_bytes(&mut a, &mut bytes_a);
+        RandRng::fill_bytes(&mut b, &mut bytes_b);
+        assert_eq!(bytes_a, bytes_b);
+        assert_ne!(bytes_a, [0u8; 19]);
+
+        // Empty slice must not advance the RNG.
+        let before = a.clone();
+        RandRng::fill_bytes(&mut a, &mut []);
+        assert_eq!(a, before);
+
+        // Exact word multiples (8, 16) consume 1 and 2 words respectively.
+        let mut expected = a.clone();
+        let w1 = expected.next_u64().to_le_bytes();
+        let mut buf8 = [0u8; 8];
+        RandRng::fill_bytes(&mut a, &mut buf8);
+        assert_eq!(buf8, w1);
+        assert_eq!(a, expected);
+
+        let mut buf16 = [0u8; 16];
+        RandRng::fill_bytes(&mut a, &mut buf16);
+        assert_eq!(&buf16[..8], &expected.next_u64().to_le_bytes());
+        assert_eq!(&buf16[8..], &expected.next_u64().to_le_bytes());
+        assert_eq!(a, expected);
+
+        // Short sub-word slices (1..=7) consume 1 word each.
+        for len in 1..=7 {
+            let mut buf = vec![0u8; len];
+            let word = expected.next_u64().to_le_bytes();
+            RandRng::fill_bytes(&mut a, &mut buf);
+            assert_eq!(buf, word[..len]);
+            assert_eq!(a, expected);
+        }
+
+        // All-zero seed must produce a valid non-zero xoshiro256** state.
+        let mut from_zeros = <Rng as SeedableRng>::from_seed([0u8; 32]);
+        assert_eq!(from_zeros, Rng::seed(0));
+        assert_ne!(RandRng::next_u64(&mut from_zeros), 0);
+
+        // Non-zero 32-byte seed loads the four little-endian state words.
+        let mut raw = [0u8; 32];
+        raw[0] = 1;
+        raw[8] = 2;
+        raw[16] = 3;
+        raw[24] = 4;
+        let mut from_raw = <Rng as SeedableRng>::from_seed(raw);
+        assert_eq!(RandRng::next_u64(&mut from_raw), 11_520);
     }
 }

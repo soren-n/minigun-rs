@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn construction_agrees_with_the_list_model() {
-        assert_eq!(Stream::<u8>::empty().to_vec(9), []);
+        assert_eq!(Stream::<u8>::empty().to_vec(9), [0u8; 0]);
         assert_eq!(Stream::singleton(3).to_vec(9), [3]);
         assert_eq!(Stream::constant('x').to_vec(4), ['x'; 4]);
         assert_eq!(Stream::from_vec(vec![1, 2, 3]).to_vec(9), [1, 2, 3]);
