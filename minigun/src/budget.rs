@@ -17,14 +17,15 @@
 //! size of a statistical test. It still counts as one of the properties
 //! sharing the time, so the others leave it one share of room, but it has
 //! no deadline, and a run whose declared properties take longer than
-//! their share overruns its budget. The budget is held strictly for every
-//! other property.
+//! their share overruns its budget. Every other property stops at its
+//! share once it has reached [`MINIMUM_BASELINE`] evaluations.
 //!
 //! Shrinking a counterexample may use what is left of the whole budget,
 //! not only the failing property's share. No shrunk candidate is
-//! evaluated once the budget is spent, so a run that finds a failure ends
-//! within its budget plus one evaluation, or after its declared attempts
-//! when those overran.
+//! evaluated once the budget is spent, and properties started after the
+//! budget runs out still make at least [`MINIMUM_BASELINE`] evaluations
+//! each (bounded by their attempt limit) so late properties are never
+//! starved.
 //!
 //! The policy and its constants are minigun-py's.
 
@@ -40,7 +41,8 @@ pub const UNBOUNDED_LIMIT: usize = 10_000;
 /// Baseline attempts for an unbounded domain when no time budget applies.
 pub const UNBOUNDED_BASELINE: usize = 1000;
 
-/// Baseline attempts for a domain of at most one value.
+/// Baseline attempts for a domain of at most one value, and the minimum
+/// non-discarded evaluations a budgeted search runs past its deadline.
 pub const MINIMUM_BASELINE: usize = 10;
 
 /// Chance, at most, that the coverage count of a finite domain leaves

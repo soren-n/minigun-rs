@@ -708,9 +708,10 @@ impl Search {
 /// - `rng`: the property's random source, advanced by every attempt.
 /// - `max_attempts`: the most attempts to make.
 /// - `deadline`: an instant after which no further attempt starts once
-///   the law has been evaluated. Attempts continue past it until one is
-///   not discarded, so a search cut short by the budget has still tested
-///   the law; `max_attempts` bounds them.
+///   the law has been evaluated [`MINIMUM_BASELINE`](crate::budget::MINIMUM_BASELINE)
+///   times. Attempts continue past it until that many evaluations have
+///   run (not counting discards), so a property started late in a run is
+///   never starved; `max_attempts` bounds them.
 /// - `shrink_deadline`: an instant after which no shrunk candidate is
 ///   evaluated.
 /// - `on_found`: called with the counterexample as found, before it is
@@ -863,7 +864,7 @@ where
     let mut attempts = limit;
     let mut discards = 0;
     for attempt in 0..limit {
-        if attempt > discards
+        if attempt - discards >= crate::budget::MINIMUM_BASELINE
             && deadline.is_some_and(|deadline| Instant::now() >= deadline)
         {
             attempts = attempt;
@@ -1369,8 +1370,8 @@ mod tests {
     }
 
     #[test]
-    fn attempts_continue_past_the_deadline_until_the_law_is_evaluated() {
-        let past = Instant::now().checked_sub(Duration::from_secs(1));
+    fn attempts_continue_past_the_deadline_until_minimum_baseline() {
+        let past = Some(Instant::now());
         let mut rng = Rng::seed(3);
         let half = int_range(0, 9).filter(|x| x % 2 == 0);
         let result = find_counter_example(
@@ -1382,8 +1383,45 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(result.evaluations(), 1);
+        assert_eq!(result.evaluations(), crate::budget::MINIMUM_BASELINE);
         assert!(result.attempts < 100);
+
+        // max_attempts below MINIMUM_BASELINE (including 0) bounds the floor.
+        for limit in [0, 4] {
+            let small = find_counter_example(
+                &mut Rng::seed(3),
+                |_| true,
+                &int_range(0, 9),
+                limit,
+                past,
+                None,
+                None,
+            );
+            assert_eq!(small.attempts, limit);
+            assert_eq!(small.evaluations(), limit);
+        }
+
+        // Discards cannot push past max_attempts.
+        let calls = std::cell::Cell::new(0usize);
+        let mostly_discarded = find_counter_example(
+            &mut Rng::seed(3),
+            |_| {
+                let n = calls.get() + 1;
+                calls.set(n);
+                if n <= 95 {
+                    discard();
+                }
+                true
+            },
+            &int_range(0, 9),
+            100,
+            past,
+            None,
+            None,
+        );
+        assert_eq!(mostly_discarded.attempts, 100);
+        assert_eq!(mostly_discarded.discards, 95);
+        assert_eq!(mostly_discarded.evaluations(), 5);
     }
 
     #[test]

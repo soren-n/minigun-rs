@@ -824,15 +824,14 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   and the precondition counts the arguments' nodes, not their text,
   since it runs on every step of every shrink candidate and formatting
   floats there made some attempts take over a second.
-- Open, both versions (found 2026-12-08): the budget gives a property
-  a share of the time remaining and no floor, so attempts that overrun
-  their share (slow laws, or a loaded machine) can leave the run's last
-  properties almost no time, and one that needs a counterexample (a
-  negated algebra law) then fails. Seen once here under load from
-  concurrent builds (`-t 10`, algebra's module took 0.002s), and in
-  minigun-py's `-j auto` run at seed 12 on 2026-12-07. A floor of
-  attempts, or a reserve kept for the remaining properties, would
-  change the shared budget policy: the maintainer's decision.
+- Decided, both versions (the maintainer, 2026-12-08): to prevent late
+  properties from starving when earlier properties overrun their share
+  under slow laws or machine load (seen once here under concurrent
+  builds and once in minigun-py's `-j auto` run at seed 12), a search
+  past its deadline now continues until `MINIMUM_BASELINE` (10)
+  non-discarded evaluations have run (bounded by `max_attempts`),
+  instead of stopping after 1. Done in both `minigun-rs` and
+  `minigun-py`.
 - Done in phase 7: a golden of minigun-py's texts
   (`tools/golden/stateful.py`, `golden/stateful.txt`): a counter
   machine over integers, so both languages write the same text, with

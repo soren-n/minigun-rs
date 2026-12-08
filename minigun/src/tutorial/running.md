@@ -34,10 +34,11 @@ the properties after it. A property whose attempts are expensive
 therefore gets as much time as one whose attempts are cheap, and a small
 finite domain is covered whenever its attempts fit in one share. A
 property that held without reaching its attempt limit shows its attempts
-against the limit, for example `3/2029 attempts`, and the summary counts
+against the limit, for example `42/2029 attempts`, and the summary counts
 such properties. A property whose share has run out still makes attempts
-until its law has been evaluated once, so a property squeezed by the
-budget is never reported as untested just because its only attempt was
+until its law has been evaluated at least `MINIMUM_BASELINE` (10) times
+(bounded by its attempt limit), so a property squeezed by the budget is
+never starved or reported as untested just because its early attempts were
 discarded. A property that declares its attempts is the exception: it
 always makes all of them (see below).
 

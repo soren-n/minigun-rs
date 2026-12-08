@@ -618,8 +618,9 @@ pub struct Allowance {
     /// The most attempts to make.
     pub max_attempts: usize,
     /// An instant after which no further attempt starts once the law has
-    /// been evaluated, or `None`. Attempts continue past it until one is
-    /// not discarded.
+    /// been evaluated [`MINIMUM_BASELINE`](crate::budget::MINIMUM_BASELINE)
+    /// times, or `None`. Attempts continue past it until that many
+    /// non-discarded evaluations have run, bounded by `max_attempts`.
     pub deadline: Option<Instant>,
     /// An instant after which no shrunk candidate of a counterexample is
     /// evaluated, or `None`.

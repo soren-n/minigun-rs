@@ -484,9 +484,10 @@ fn labels_deadline(seed: u64, discarded: usize) -> bool {
         None,
         None,
     );
-    let mut expected = counted("drawn", 1);
-    expected.insert("tested".to_string(), 1);
-    result.attempts == discarded + 1
+    let floor = minigun::budget::MINIMUM_BASELINE;
+    let mut expected = counted("drawn", floor);
+    expected.insert("tested".to_string(), floor);
+    result.attempts == discarded + floor
         && result.labels == expected
         && result.coverage == [Coverage::new("tested", 0.5)]
 }

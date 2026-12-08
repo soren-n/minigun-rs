@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- A search cut short by its deadline now runs at least
+  `budget::MINIMUM_BASELINE` (10) non-discarded evaluations (bounded by
+  `max_attempts`), instead of stopping after 1, so properties started
+  late after a slow property or machine load are not starved.
+  `minigun-py` makes the same change.
+
 ## 0.5.0 (2026-12-08)
 
 Opt-in process mode for `minigun::main!` targets (`--worker-mode
