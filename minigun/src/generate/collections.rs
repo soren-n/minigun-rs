@@ -161,6 +161,8 @@ fn draw_entries<K: Clone + 'static, V: Clone + 'static>(
     Some(shrink::sequence(entries, lower_bound))
 }
 
+type MapCollector<K, V, M> = std::rc::Rc<dyn Fn(Vec<(K, V)>) -> M>;
+
 /// A generator of maps of up to 100 entries drawn, biased small, built
 /// by `collect`.
 fn unsized_map<K, V, M>(
@@ -174,9 +176,13 @@ where
     M: Clone + 'static,
 {
     let item = keys.cardinality() * values.cardinality();
+    let collect: MapCollector<K, V, M> = std::rc::Rc::new(collect);
     Generator::new(sized_cardinality(0, COLLECTION_BOUND, item), move |rng| {
         let bound = draw_small_nat(rng);
-        Some(draw_entries(rng, 0, bound, &keys, &values)?.map(collect))
+        Some(shrink::map_rc(
+            draw_entries(rng, 0, bound, &keys, &values)?,
+            &collect,
+        ))
     })
 }
 
@@ -195,12 +201,13 @@ where
     M: Clone + 'static,
 {
     let item = keys.cardinality() * values.cardinality();
+    let collect: MapCollector<K, V, M> = std::rc::Rc::new(collect);
     Generator::new(
         sized_cardinality(lower_bound, upper_bound, item),
         move |rng| {
             let entries =
                 draw_entries(rng, lower_bound, upper_bound, &keys, &values)?;
-            Some(entries.map(collect))
+            Some(shrink::map_rc(entries, &collect))
         },
     )
 }
@@ -217,9 +224,13 @@ where
 {
     let cardinality =
         sized_cardinality(0, COLLECTION_BOUND, generator.cardinality());
+    let collect: std::rc::Rc<dyn Fn(Vec<T>) -> S> = std::rc::Rc::new(collect);
     Generator::new(cardinality, move |rng| {
         let bound = draw_small_nat(rng);
-        Some(draw_vec(rng, 0, bound, &generator)?.map(collect))
+        Some(shrink::map_rc(
+            draw_vec(rng, 0, bound, &generator)?,
+            &collect,
+        ))
     })
 }
 
@@ -237,8 +248,12 @@ where
 {
     let cardinality =
         sized_cardinality(lower_bound, upper_bound, generator.cardinality());
+    let collect: std::rc::Rc<dyn Fn(Vec<T>) -> S> = std::rc::Rc::new(collect);
     Generator::new(cardinality, move |rng| {
-        Some(draw_vec(rng, lower_bound, upper_bound, &generator)?.map(collect))
+        Some(shrink::map_rc(
+            draw_vec(rng, lower_bound, upper_bound, &generator)?,
+            &collect,
+        ))
     })
 }
 

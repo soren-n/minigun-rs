@@ -25,18 +25,20 @@
 use std::fmt;
 use std::rc::Rc;
 
+type Iterate<T> = Rc<dyn Fn() -> Box<dyn Iterator<Item = T>>>;
+
 /// A lazy, re-traversable sequence of values of type `T`.
 ///
 /// Cloning a stream is cheap: clones share the function that makes
 /// iterators.
 pub struct Stream<T> {
-    iterate: Rc<dyn Fn() -> Box<dyn Iterator<Item = T>>>,
+    iterate: Option<Iterate<T>>,
 }
 
 impl<T> Clone for Stream<T> {
     fn clone(&self) -> Self {
         Stream {
-            iterate: Rc::clone(&self.iterate),
+            iterate: self.iterate.as_ref().map(Rc::clone),
         }
     }
 }
@@ -54,14 +56,19 @@ impl<T: 'static> Stream<T> {
         I: Iterator<Item = T> + 'static,
     {
         Stream {
-            iterate: Rc::new(move || Box::new(iterate())),
+            iterate: Some(Rc::new(move || Box::new(iterate()))),
         }
     }
 
     /// A stream with no values.
     #[must_use]
     pub fn empty() -> Stream<T> {
-        Stream::new(std::iter::empty)
+        Stream { iterate: None }
+    }
+
+    /// Whether this stream is known to be empty (constructed via [`Stream::empty`]).
+    pub(crate) fn is_known_empty(&self) -> bool {
+        self.iterate.is_none()
     }
 
     /// A stream of exactly one value.
@@ -86,6 +93,9 @@ impl<T: 'static> Stream<T> {
     where
         T: Clone,
     {
+        if items.is_empty() {
+            return Stream::empty();
+        }
         let items: Rc<[T]> = items.into();
         Stream::new(move || {
             let items = Rc::clone(&items);
@@ -113,7 +123,10 @@ impl<T: 'static> Stream<T> {
 
     /// A fresh iterator over the stream's values.
     pub fn iter(&self) -> Box<dyn Iterator<Item = T>> {
-        (self.iterate)()
+        match &self.iterate {
+            Some(iterate) => iterate(),
+            None => Box::new(std::iter::empty()),
+        }
     }
 
     /// At most `max_items` values from the front of the stream.
@@ -128,6 +141,9 @@ impl<T: 'static> Stream<T> {
         &self,
         func: impl Fn(T) -> R + 'static,
     ) -> Stream<R> {
+        if self.is_known_empty() {
+            return Stream::empty();
+        }
         let source = self.clone();
         let func = Rc::new(func);
         Stream::new(move || {
@@ -142,6 +158,9 @@ impl<T: 'static> Stream<T> {
         &self,
         predicate: impl Fn(&T) -> bool + 'static,
     ) -> Stream<T> {
+        if self.is_known_empty() {
+            return Stream::empty();
+        }
         let source = self.clone();
         let predicate = Rc::new(predicate);
         Stream::new(move || {
@@ -156,6 +175,9 @@ impl<T: 'static> Stream<T> {
     where
         T: Clone,
     {
+        if self.is_known_empty() {
+            return Stream::singleton(value);
+        }
         let source = self.clone();
         Stream::new(move || std::iter::once(value.clone()).chain(source.iter()))
     }
@@ -166,13 +188,25 @@ impl<T: 'static> Stream<T> {
     where
         T: Clone,
     {
+        if self.is_known_empty() {
+            return Stream::singleton(value);
+        }
         let source = self.clone();
         Stream::new(move || source.iter().chain(std::iter::once(value.clone())))
     }
 
     /// The values of each stream in turn.
     #[must_use]
-    pub fn concat(streams: Vec<Stream<T>>) -> Stream<T> {
+    pub fn concat(mut streams: Vec<Stream<T>>) -> Stream<T> {
+        streams.retain(|s| !s.is_known_empty());
+        if streams.is_empty() {
+            return Stream::empty();
+        }
+        if streams.len() == 1
+            && let Some(only) = streams.pop()
+        {
+            return only;
+        }
         let streams: Rc<[Stream<T>]> = streams.into();
         Stream::new(move || {
             let streams = Rc::clone(&streams);
@@ -184,7 +218,16 @@ impl<T: 'static> Stream<T> {
     /// value of each stream in order, then the second of each, and so on.
     /// Exhausted streams drop out; the result ends when all have ended.
     #[must_use]
-    pub fn braid(streams: Vec<Stream<T>>) -> Stream<T> {
+    pub fn braid(mut streams: Vec<Stream<T>>) -> Stream<T> {
+        streams.retain(|s| !s.is_known_empty());
+        if streams.is_empty() {
+            return Stream::empty();
+        }
+        if streams.len() == 1
+            && let Some(only) = streams.pop()
+        {
+            return only;
+        }
         let streams: Rc<[Stream<T>]> = streams.into();
         Stream::new(move || Braid {
             streams: Some(Rc::clone(&streams)),

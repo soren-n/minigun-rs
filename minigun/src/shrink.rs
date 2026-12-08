@@ -66,13 +66,17 @@ impl<T: 'static> Dissection<T> {
     }
 }
 
-fn map_rc<T: 'static, R: 'static>(
+pub(crate) fn map_rc<T: 'static, R: 'static>(
     dissection: Dissection<T>,
     func: &Rc<dyn Fn(T) -> R>,
 ) -> Dissection<R> {
+    let head = func(dissection.head);
+    if dissection.shrinks.is_known_empty() {
+        return Dissection::new(head, Stream::empty());
+    }
     let child_func = Rc::clone(func);
     Dissection {
-        head: func(dissection.head),
+        head,
         shrinks: dissection
             .shrinks
             .map(move |child| map_rc(child, &child_func)),
@@ -113,13 +117,32 @@ pub fn filter<T: 'static>(
     if !predicate(&dissection.head) {
         return None;
     }
+    if dissection.shrinks.is_known_empty() {
+        return Some(dissection);
+    }
     Some(restrict(dissection, Rc::new(predicate)))
+}
+
+pub(crate) fn filter_rc<T: 'static>(
+    dissection: Dissection<T>,
+    predicate: &Rc<dyn Fn(&T) -> bool>,
+) -> Option<Dissection<T>> {
+    if !predicate(&dissection.head) {
+        return None;
+    }
+    if dissection.shrinks.is_known_empty() {
+        return Some(dissection);
+    }
+    Some(restrict(dissection, Rc::clone(predicate)))
 }
 
 fn restrict<T: 'static>(
     node: Dissection<T>,
     predicate: Rc<dyn Fn(&T) -> bool>,
 ) -> Dissection<T> {
+    if node.shrinks.is_known_empty() {
+        return node;
+    }
     let keep = Rc::clone(&predicate);
     Dissection {
         head: node.head,
@@ -245,8 +268,12 @@ fn integer_node<T: Integer>(
     value: u128,
     from_target: bool,
 ) -> Dissection<T> {
+    let target_pending = from_target && value != target;
+    if !target_pending && halfway(bound, value) == bound {
+        return singleton(T::from_offset(value));
+    }
     let shrinks = Stream::new(move || {
-        let mut target_pending = from_target && value != target;
+        let mut target_pending = target_pending;
         let mut previous = bound;
         std::iter::from_fn(move || {
             if target_pending {
@@ -380,17 +407,20 @@ fn float_node<F: Float>(
 /// ```
 #[must_use]
 pub fn string(value: String, min_length: usize) -> Dissection<String> {
-    let trim: Trimmer<String> = Rc::new(move |value: &String| {
-        let chars: Rc<[char]> = value.chars().collect();
+    if value.len() <= min_length {
+        return singleton(value);
+    }
+    let parent: Rc<str> = Rc::from(value.as_str());
+    let shrinks = Stream::new(move || {
+        let chars: Rc<[char]> = parent.chars().collect();
         let removable = chars.len().saturating_sub(min_length);
-        Stream::new(move || {
-            let chars = Rc::clone(&chars);
-            chunk_removals(chars.len(), removable).map(move |(start, end)| {
-                chars[..start].iter().chain(&chars[end..]).collect()
-            })
+        chunk_removals(chars.len(), removable).map(move |(start, end)| {
+            let shrunk: String =
+                chars[..start].iter().chain(&chars[end..]).collect();
+            string(shrunk, min_length)
         })
     });
-    unfold(value, &[trim])
+    Dissection::new(value, shrinks)
 }
 
 /// The dissection of a vector from the dissections of its elements.
@@ -414,6 +444,12 @@ pub fn sequence<T: Clone + 'static>(
     elements: Vec<Dissection<T>>,
     min_length: usize,
 ) -> Dissection<Vec<T>> {
+    if elements.len() <= min_length
+        && elements.iter().all(|e| e.shrinks.is_known_empty())
+    {
+        let head = elements.into_iter().map(|e| e.head).collect();
+        return Dissection::new(head, Stream::empty());
+    }
     sequence_node(Rc::new(elements), min_length)
 }
 
@@ -425,14 +461,20 @@ fn sequence_node<T: Clone + 'static>(
         .iter()
         .map(|element| element.head.clone())
         .collect();
+    if elements.len() <= min_length
+        && elements.iter().all(|e| e.shrinks.is_known_empty())
+    {
+        return Dissection::new(head, Stream::empty());
+    }
     let shrinks = Stream::new(move || {
         let length = elements.len();
         let removable = length.saturating_sub(min_length);
         let removing = Rc::clone(&elements);
         let removals =
             chunk_removals(length, removable).map(move |(start, end)| {
-                let mut shorter = (*removing).clone();
-                shorter.drain(start..end);
+                let mut shorter = Vec::with_capacity(length - (end - start));
+                shorter.extend_from_slice(&removing[..start]);
+                shorter.extend_from_slice(&removing[end..]);
                 sequence_node(Rc::new(shorter), min_length)
             });
         let replacing = Rc::clone(&elements);
@@ -595,16 +637,20 @@ macro_rules! product_impls {
             ) -> Dissection<Self::Output> {
                 let head = ($(current.$index.head.clone(),)+);
                 let dimensions = vec![$({
-                    let current = Rc::clone(&current);
-                    Stream::new(move || {
-                        let children = current.$index.shrinks.iter();
+                    if current.$index.shrinks.is_known_empty() {
+                        Stream::empty()
+                    } else {
                         let current = Rc::clone(&current);
-                        children.map(move |child| {
-                            let mut replaced = (*current).clone();
-                            replaced.$index = child;
-                            combine_tuple(Rc::new(replaced), weave)
+                        Stream::new(move || {
+                            let children = current.$index.shrinks.iter();
+                            let current = Rc::clone(&current);
+                            children.map(move |child| {
+                                let mut replaced = (*current).clone();
+                                replaced.$index = child;
+                                combine_tuple(Rc::new(replaced), weave)
+                            })
                         })
-                    })
+                    }
                 }),+];
                 Dissection::new(head, weave.apply(dimensions))
             }

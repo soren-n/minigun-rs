@@ -109,9 +109,10 @@ pub fn char_range(lower_bound: char, upper_bound: char) -> Generator<char> {
          {lower_bound:?} > {upper_bound:?}"
     );
     let (low, high) = (char_index(lower_bound), char_index(upper_bound));
+    let to_char: std::rc::Rc<dyn Fn(u32) -> char> = std::rc::Rc::new(char_at);
     Generator::new(count(Some(u128::from(high - low) + 1)), move |rng| {
         let index = rng.draw_int(low, high);
-        Some(shrink::integer(low, index).map(char_at))
+        Some(shrink::map_rc(shrink::integer(low, index), &to_char))
     })
 }
 
@@ -124,7 +125,10 @@ fn draw_string(
     alphabet: &[char],
 ) -> shrink::Dissection<String> {
     let length = rng.draw_int(lower_bound, upper_bound);
-    let value = (0..length).map(|_| *rng.choice(alphabet)).collect();
+    let mut value = String::with_capacity(length);
+    for _ in 0..length {
+        value.push(*rng.choice(alphabet));
+    }
     shrink::string(value, lower_bound)
 }
 

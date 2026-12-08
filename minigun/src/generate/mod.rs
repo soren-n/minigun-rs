@@ -161,10 +161,9 @@ impl<T: Clone + 'static> Generator<T> {
         func: impl Fn(T) -> R + 'static,
     ) -> Generator<R> {
         let source = self.clone();
-        let func = Rc::new(func);
+        let func: Rc<dyn Fn(T) -> R> = Rc::new(func);
         Generator::new(self.cardinality, move |rng| {
-            let func = Rc::clone(&func);
-            Some(source.sample(rng)?.map(move |value| func(value)))
+            Some(shrink::map_rc(source.sample(rng)?, &func))
         })
     }
 
@@ -185,10 +184,9 @@ impl<T: Clone + 'static> Generator<T> {
         predicate: impl Fn(&T) -> bool + 'static,
     ) -> Generator<T> {
         let source = self.clone();
-        let predicate = Rc::new(predicate);
+        let predicate: Rc<dyn Fn(&T) -> bool> = Rc::new(predicate);
         Generator::new(self.cardinality, move |rng| {
-            let predicate = Rc::clone(&predicate);
-            shrink::filter(source.sample(rng)?, move |value| predicate(value))
+            shrink::filter_rc(source.sample(rng)?, &predicate)
         })
     }
 
@@ -299,9 +297,10 @@ fn draw_vec<T: Clone + 'static>(
     generator: &Generator<T>,
 ) -> Option<Dissection<Vec<T>>> {
     let length = rng.draw_int(lower_bound, upper_bound);
-    let elements = (0..length)
-        .map(|_| generator.sample(rng))
-        .collect::<Option<Vec<_>>>()?;
+    let mut elements = Vec::with_capacity(length);
+    for _ in 0..length {
+        elements.push(generator.sample(rng)?);
+    }
     Some(shrink::sequence(elements, lower_bound))
 }
 

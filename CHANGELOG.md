@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Generator and shrink-tree allocation optimizations (preserving all pinned
+  draw transcripts and shrink orders): zero-allocation `Stream::empty()`
+  with short-circuiting combinators, shared `Rc` mappers/predicates in
+  `Generator::map`/`filter`/collection builders, direct `shrink::string`
+  without `unfold` indirection, leaf fast-paths in `shrink::integer`/
+  `sequence`/tuple products, and pre-allocated vector/string buffers.
 - Documentation and consumer smoke coverage for `0.6.0`+ features:
   - Added async laws (`#[prop] async fn`, `runner = expr`, `async_prop`,
     `async_prop_with`, `block_on`) and optional ecosystem features
