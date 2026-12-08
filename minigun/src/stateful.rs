@@ -599,6 +599,22 @@ impl std::error::Error for Rejected {}
 /// A sequence of steps of a machine, shown as the list of its steps.
 /// Drawn by [`programs`], every step meeting its precondition, or made
 /// by hand with [`Program::new`].
+///
+/// A program has no `PartialEq`: minigun-py compares programs by their
+/// commands' names and their arguments' equality, which would need every
+/// command's arguments to implement `PartialEq`. Compare their texts,
+/// which show both, instead:
+///
+/// ```
+/// use minigun::generate::{constant, int_range};
+/// use minigun::stateful::{Program, command, machine};
+///
+/// let push = command("push", int_range(0u8, 9), |_: &mut Vec<u8>, _| ());
+/// let pop = command("pop", constant(()), |_: &mut Vec<u8>, ()| ());
+/// let stack = machine(()).command(push.clone()).command(pop.clone());
+/// let program = Program::new(&stack, vec![push.step(1), pop.step(())]);
+/// assert_eq!(format!("{program:?}"), "[push(1), pop()]");
+/// ```
 pub struct Program<M, S> {
     machine: Rc<Machine<M, S>>,
     steps: Vec<Step<M, S>>,

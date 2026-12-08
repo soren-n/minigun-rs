@@ -17,6 +17,7 @@ as work lands, and record a decision here when it changes.
 | 5     | Docs, CI                 | 0.1.0   | Done (2026-12-07) |
 | 6     | Debugging aids           | 0.2.0   | Done (2026-12-07) |
 | 7     | Stateful testing         | 0.3.0   | Done (2026-12-08) |
+| 8     | Module files, fixtures   | 0.4.0   | In progress       |
 
 ## Goals
 
@@ -218,7 +219,7 @@ model:
 | `regressions.py`            | `regressions.rs`            | `drawn` from `Debug` text (see open questions) |
 | `canonical.py`              | none                        | `Debug` is deterministic apart from hash collections and user impls that print addresses |
 | `stateful.py`               | `stateful.rs`               | API shape decided in phase 7 |
-| `fixture.py`                | `fixture.rs`                | Later; small |
+| `fixture.py`                | `fixture.rs`                | Phase 8 |
 | `footprint.py`, `changes.py`| none                        | Deferred |
 
 ## API sketch
@@ -686,11 +687,13 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   budget and the modules, through `run::main_with`, so plain
   `cargo test` and runners that pass no flags replay; `-r` overrides it,
   and `--examples` refuses only a command line's `-r`.
-- Open (milestone review): tools can replay through `evaluate_recorded` but not
-  record: `Prop::drawn_at` stays crate-private, unlike minigun-py's
-  exported `redraw` and `from_outcome`. Both versions: a module's file
-  is not read once the module is renamed or removed, so its entries are
-  lost silently. The consumer smoke test does not run `-r`.
+- Closed (the maintainer, 2026-12-08): tools can replay through
+  `evaluate_recorded` but not record: `Prop::drawn_at` stays
+  crate-private, unlike minigun-py's exported `redraw` and
+  `from_outcome`, until a tool needs it (`main!` and `check_with`
+  record). A module's file not read once the module is renamed or
+  removed moved to phase 8. The consumer smoke test records and
+  replays through `check_with` and `main!`'s `regressions` setting.
 - Order (decided under devloop auto, 2026-12-07): the file module; the
   replay of recorded attempts in the search, stale entries failing;
   the runner's `-r`, recording new failures and the report fields
@@ -756,9 +759,12 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   `_Regressions.record` drew the attempt again before filtering the
   outcome, so a replayed counterexample could raise "not deterministic"
   when its attempt index was discarded under the run's seed.
-- Open, both versions: a recorded attempt index is drawn up to with no
-  bound, so a hand-edited huge index runs for as long. A cap at load, or
-  the deadline checked while redrawing, would bound it.
+- Closed (the maintainer, 2026-12-08), both versions: a recorded
+  attempt index is drawn up to with no bound, so a hand-edited huge
+  index runs for as long; documented. Only hand edits reach it, and a
+  bound would have to be the largest attempt limit the property could
+  have in any run (a run without a budget allows fewer), since a
+  deadline would make a replay's verdict depend on the machine.
 
 ### Phase 7: stateful testing (0.3.0)
 
@@ -841,15 +847,33 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   program draws pinned by a unit test; a command that cannot run giving
   way to another tested by the length of programs; `command_in`; the
   docs say how a panic outside the law is reported and what shrinking
-  long programs costs; the release text came with 0.3.0. Can wait:
-  equality of programs. Done after 0.3.0: `Step::run`, and `models`
-  without `M: Debug`.
+  long programs costs; the release text came with 0.3.0. Done after
+  0.3.0: `Step::run`, and `models` without `M: Debug`. Closed (the
+  maintainer, 2026-12-08): equality of programs. minigun-py's compares
+  arguments with `==`, which would need a `PartialEq` bound on every
+  command (breaking), and equality by text would disagree with the
+  arguments' own on floats (`0.0` and `-0.0`, `NaN`); `Program`'s docs
+  show comparing texts.
 - Done in phase 7: the tutorial's state machines section, as
   minigun-py's: the key-value store example (`examples/stateful.rs`,
   one file shown whole where minigun-py shows three parts), its text
   split around it (`modeling.md`, `stateful.md`), the leaky store's
   shrunk counterexample as `check` prints it, and the examples law that
   it shrinks to a put of 0, its delete and a size.
+
+### Phase 8: module files and fixtures (0.4.0)
+
+- Decided (the maintainer, 2026-12-08): a regressions directory holding
+  the file of a module the runner does not define (renamed or removed)
+  fails the run, in both versions, as `check_properties` fails one
+  recording an undefined property: its entries would otherwise never be
+  replayed again. Every module the runner defines counts, not only
+  those `-m` selects; each test target needs its own directory. This
+  changes shipped behaviour: minigun-rs 0.4.0 and a minigun-py release.
+- Then filesystem fixtures, minigun-py's `fixture` module (temporary and
+  permanent directories under `.minigun`, temporary ones removed when
+  the run ends) and the tutorial's "Filesystem fixtures" section.
+- Next, as its own phase: a process mode (see Deferred).
 
 ## Deferred
 
@@ -858,7 +882,6 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   from `-C instrument-coverage` builds. Needs a spike.
 - A process mode: survive aborts, stack overflows and hangs, and shrink
   crashes by evaluating candidates in fresh processes.
-- Filesystem fixtures.
 - Async laws; dates behind a `jiff` or `chrono` feature; a `rand_core`
   feature for the `Rng` given to laws; interop with the `arbitrary` crate.
 - Benchmarks. Mutation testing with cargo-mutants: as with minigun-py's
