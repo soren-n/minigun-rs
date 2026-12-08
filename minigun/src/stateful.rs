@@ -462,6 +462,56 @@ impl<M, S> Step<M, S> {
         self.step.precondition(model)
     }
 
+    /// Run it on `system` with its arguments, and check its result with
+    /// its postcondition in `model`, the model before it runs; its
+    /// precondition is not checked. [`Program::run`] runs every step
+    /// this way: a loop of your own over [`Program::steps`] can check
+    /// more between them, such as an invariant of the system. A panic of
+    /// the system propagates as it is.
+    ///
+    /// minigun-py's `step.command.run` returns the result and leaves the
+    /// postcondition to the caller; here the result's type is erased in a
+    /// step, so the check is part of the run.
+    ///
+    /// # Errors
+    ///
+    /// [`Rejected`], with the result's `Debug` text, when its
+    /// postcondition rejects it.
+    ///
+    /// # Examples
+    ///
+    /// A run checking, after every step, that a counter agrees with its
+    /// model:
+    ///
+    /// ```
+    /// use minigun::generate::int_range;
+    /// use minigun::stateful::{Program, command, machine};
+    ///
+    /// let add = command("add", int_range(-9i64, 9), |total: &mut i64, x| {
+    ///     *total += x;
+    ///     *total
+    /// })
+    /// .next_state(|model: &i64, x| model + x)
+    /// .postcondition(|model: &i64, x, result| *result == model + x);
+    /// let counter = machine(0i64).command(add.clone());
+    /// let program = Program::new(&counter, vec![add.step(3), add.step(-4)]);
+    ///
+    /// let mut system = 0;
+    /// let mut model = *program.machine().initial();
+    /// for step in program.steps() {
+    ///     assert!(step.meets_precondition(&model));
+    ///     step.run(&mut system, &model).unwrap();
+    ///     model = step.next_state(&model);
+    ///     assert_eq!(system, model);
+    /// }
+    /// assert_eq!(system, -1);
+    /// ```
+    pub fn run(&self, system: &mut S, model: &M) -> Result<(), Rejected> {
+        self.step
+            .run(model, system)
+            .map_err(|result| Rejected { result })
+    }
+
     /// The model after it ran with its arguments, from `model`.
     pub fn next_state(&self, model: &M) -> M {
         self.step.next_state(model)
@@ -516,6 +566,35 @@ impl fmt::Display for ModelMismatch {
 }
 
 impl std::error::Error for ModelMismatch {}
+
+/// A step's result its postcondition rejected; given by [`Step::run`].
+/// Its `Debug` and `Display` texts are the result's `Debug` text.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Rejected {
+    result: String,
+}
+
+impl Rejected {
+    /// The `Debug` text of the result.
+    #[must_use]
+    pub fn result(&self) -> &str {
+        &self.result
+    }
+}
+
+impl Debug for Rejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.result)
+    }
+}
+
+impl fmt::Display for Rejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.result)
+    }
+}
+
+impl std::error::Error for Rejected {}
 
 /// A sequence of steps of a machine, shown as the list of its steps.
 /// Drawn by [`programs`], every step meeting its precondition, or made
@@ -580,7 +659,7 @@ impl<M, S> Program<M, S> {
     }
 }
 
-impl<M: Clone + Debug, S> Program<M, S> {
+impl<M: Clone, S> Program<M, S> {
     /// The model before the first step and after each step.
     #[must_use]
     pub fn models(&self) -> Vec<M> {
@@ -592,7 +671,9 @@ impl<M: Clone + Debug, S> Program<M, S> {
         }
         models
     }
+}
 
+impl<M: Clone + Debug, S> Program<M, S> {
     /// Run the program on `system`, checking every step against the
     /// model: its precondition before it runs, then its result with its
     /// postcondition. A panic of the system propagates as it is.
@@ -614,7 +695,7 @@ impl<M: Clone + Debug, S> Program<M, S> {
                     ),
                 });
             }
-            if let Err(result) = step.step.run(&model, system) {
+            if let Err(Rejected { result }) = step.run(system, &model) {
                 return Err(ModelMismatch {
                     message: format!(
                         "Step {number}, {step:?}, returned {result}, which \
@@ -918,6 +999,51 @@ mod tests {
                 assert_eq!(model, &expected);
             }
         }
+    }
+
+    #[test]
+    fn a_step_run_alone_checks_its_result() {
+        // A capacity of 2 drops a third push, so a later pop returns
+        // another item than the model's last; without one, every step
+        // is accepted.
+        let mut failed = 0;
+        for seed in 0..200 {
+            let program = sample(seed, 8).head;
+            for capacity in [None, Some(2)] {
+                let mut system = Stack {
+                    items: Vec::new(),
+                    capacity,
+                };
+                let mut model = program.machine().initial().clone();
+                for (index, step) in program.steps().iter().enumerate() {
+                    assert!(step.meets_precondition(&model));
+                    let top = system.items.last().copied();
+                    match step.run(&mut system, &model) {
+                        Ok(()) => {}
+                        Err(rejected) => {
+                            assert_eq!(capacity, Some(2), "{program:?}");
+                            assert_eq!(step.name(), "pop");
+                            assert_eq!(rejected.result(), format!("{top:?}"));
+                            assert_ne!(top, model.last().copied());
+                            assert_eq!(rejected.to_string(), rejected.result());
+                            let whole = program.run(&mut Stack {
+                                items: Vec::new(),
+                                capacity,
+                            });
+                            let message = whole.unwrap_err().to_string();
+                            assert!(message.starts_with(&format!(
+                                "Step {}, pop(), returned {top:?}, ",
+                                index + 1
+                            )));
+                            failed += 1;
+                            break;
+                        }
+                    }
+                    model = step.next_state(&model);
+                }
+            }
+        }
+        assert!(failed > 10, "{failed} failing programs");
     }
 
     #[test]

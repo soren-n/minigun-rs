@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `Step::run` runs one step of a program and checks its postcondition,
+  giving a `Rejected` with the result's text when it fails, so a loop of your own over `Program::steps` can check more between
+  steps, such as an invariant of the system. `Program::models` no longer
+  needs the model to implement `Debug`.
+
 ## 0.3.0 (2026-12-08)
 
 Stateful testing, as minigun-py's: a machine of commands over a model,

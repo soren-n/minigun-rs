@@ -784,10 +784,11 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   command without arguments draws `()` where minigun-py passes `None`,
   `run` returns `Result<(), ModelMismatch>` where minigun-py returns
   `True` or raises, and arguments from the model take `command_in` (or
-  `arguments_in`) where minigun-py's `arguments` takes either form. A
-  step cannot be run alone (`Step::run`, minigun-py's
-  `step.command.run`), so a user's own loop over steps, checking an
-  invariant between them, is not possible yet; it would be additive.
+  `arguments_in`) where minigun-py's `arguments` takes either form.
+  `Step::run` runs a step and checks its postcondition in one call,
+  giving a `Rejected` with the result's `Debug` text, where minigun-py's
+  `step.command.run` returns the result and leaves the postcondition to
+  the caller: the result's type is erased in a step.
 - Order (decided under devloop auto, 2026-12-07): the module with
   `programs`, generation and shrinking (one item: a program exists only
   as drawn); the self-test module porting tests/stateful.py; the
@@ -840,9 +841,9 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   program draws pinned by a unit test; a command that cannot run giving
   way to another tested by the length of programs; `command_in`; the
   docs say how a panic outside the law is reported and what shrinking
-  long programs costs. Can wait: `Step::run`, equality of programs,
-  `models` without `M: Debug`. Release text (README status, CHANGELOG
-  heading, the status table) comes with 0.3.0.
+  long programs costs; the release text came with 0.3.0. Can wait:
+  equality of programs. Done after 0.3.0: `Step::run`, and `models`
+  without `M: Debug`.
 - Done in phase 7: the tutorial's state machines section, as
   minigun-py's: the key-value store example (`examples/stateful.rs`,
   one file shown whole where minigun-py shows three parts), its text
