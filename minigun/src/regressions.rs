@@ -72,7 +72,7 @@ impl RegressionsError {
         RegressionsError { message }
     }
 
-    /// What is wrong, naming the file.
+    /// What is wrong, naming the file or directory.
     #[must_use]
     pub fn message(&self) -> &str {
         &self.message
@@ -721,5 +721,45 @@ mod tests {
             let value = parse(text).expect("JSON");
             assert_eq!(repr(&value), expected, "{text}");
         }
+    }
+
+    #[test]
+    fn check_modules_handles_file_as_directory_and_symlinks() {
+        let base = std::env::temp_dir()
+            .join("minigun-unit")
+            .join(format!("check-modules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+
+        // A regular file passed as the regressions directory is unreadable.
+        let file = base.join("not-a-dir");
+        std::fs::write(&file, "").expect("file");
+        let err = super::check_modules(&file, []).expect_err("not a dir");
+        assert!(err.message().contains("cannot be read"), "{err}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = base.join("regs");
+            std::fs::create_dir_all(&dir).expect("regs");
+            let target = base.join("target.json");
+            std::fs::write(&target, "").expect("target");
+            symlink(&target, dir.join("linked.json")).expect("symlink");
+
+            // Symlink to a regular .json file counts as that module's file.
+            assert!(super::check_modules(&dir, ["linked"]).is_ok());
+            let err =
+                super::check_modules(&dir, []).expect_err("unknown symlink");
+            assert!(err.message().contains("\"linked.json\""), "{err}");
+
+            // A broken .json symlink is reported as unreadable, not skipped.
+            symlink(base.join("missing.json"), dir.join("broken.json"))
+                .expect("broken symlink");
+            let err = super::check_modules(&dir, ["linked", "broken"])
+                .expect_err("broken symlink");
+            assert!(err.message().contains("cannot be read"), "{err}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

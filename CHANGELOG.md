@@ -6,11 +6,12 @@
   (`.minigun`), `temporary_path` / `temporary_path_from`,
   `permanent_path` / `permanent_path_from`, `scope`, `cleanup_temporary`,
   and thread-local `root` / `with_root`. Temporary directories are
-  scoped per run (`main!`, including worker threads under `--jobs`, and
-  `check` / `check_with` per `#[test]` thread) and removed when the run
-  ends, read-only files and directories included; random directory names
-  are drawn with std alone and never touch the draws' `Rng`. The
-  tutorial gains its "Filesystem fixtures" section and example.
+  scoped per run (`main!`, including worker threads under `--jobs`,
+  `--examples`, `--list-modules`, and `check` / `check_with` per
+  `#[test]` thread) and removed when the run ends, read-only files and
+  directories included; random directory names are drawn with std alone
+  and never touch the draws' `Rng`. The tutorial gains its "Filesystem
+  fixtures" section and example.
 
 - A regressions directory holding the file of a module the run does not
   define, such as a module renamed or removed, fails the run before any
@@ -24,9 +25,10 @@
   check. minigun-py makes the same change.
 
 - `Step::run` runs one step of a program and checks its postcondition,
-  giving a `Rejected` with the result's text when it fails, so a loop of your own over `Program::steps` can check more between
-  steps, such as an invariant of the system. `Program::models` no longer
-  needs the model to implement `Debug`.
+  giving a `Rejected` with the result's text when it fails, so a loop of
+  your own over `Program::steps` can check more between steps, such as
+  an invariant of the system. `Program::models` no longer needs the
+  model to implement `Debug`.
 
 ## 0.3.0 (2026-12-08)
 

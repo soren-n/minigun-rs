@@ -27,9 +27,10 @@ cargo test --test props | tee props.log
 grep -qx 'Tests: PASS' props.log
 
 # Every target, with a flag libtest's help spells this way.
+rm -rf target/smoke-main-regressions
 cargo test -- --no-capture | tee all.log
 grep -qx 'Tests: PASS' all.log
-grep -q 'test result: ok. 4 passed' all.log
+grep -q 'test result: ok. 5 passed' all.log
 
 # A failing check points at the test that called it: the last check( in
 # src/lib.rs, in sorted_set_keeps_its_length.

@@ -31,6 +31,27 @@ mod tests {
         ));
     }
 
+    // Temporary fixture directories are removed when check returns.
+    #[test]
+    fn temporary_fixture_is_cleaned_up() {
+        let created = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&created);
+        minigun::check(
+            prop("writes to a temporary fixture", int_range(0u8, 9), move |n| {
+                let dir = minigun::fixture::temporary_path()?;
+                let file = dir.join("n.txt");
+                std::fs::write(&file, n.to_string())?;
+                assert_eq!(std::fs::read_to_string(&file)?, n.to_string());
+                seen.lock().unwrap().push(dir);
+                Ok::<(), std::io::Error>(())
+            })
+            .attempts(5),
+        );
+        let dirs = created.lock().unwrap();
+        assert_eq!(dirs.len(), 5);
+        assert!(dirs.iter().all(|dir| !dir.exists()));
+    }
+
     #[test]
     #[should_panic(expected = "reproduce with minigun::check_with_seed")]
     fn sorted_set_keeps_its_length() {

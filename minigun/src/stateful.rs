@@ -1060,6 +1060,23 @@ mod tests {
             }
         }
         assert!(failed > 10, "{failed} failing programs");
+
+        // Step::run does not check the step's precondition: running a step
+        // whose precondition is false still executes the command.
+        let pop =
+            command("pop", constant(()), |s: &mut Stack, ()| s.items.pop())
+                .precondition(|model: &Vec<u8>, ()| !model.is_empty())
+                .postcondition(|model: &Vec<u8>, (), result: &Option<u8>| {
+                    *result == model.last().copied()
+                });
+        let step = pop.step(());
+        let empty: Vec<u8> = Vec::new();
+        assert!(!step.meets_precondition(&empty));
+        let mut system = Stack {
+            items: Vec::new(),
+            capacity: None,
+        };
+        assert_eq!(step.run(&mut system, &empty), Ok(()));
     }
 
     #[test]

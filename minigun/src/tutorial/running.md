@@ -102,7 +102,11 @@ sequential one. The report lists the outcomes in the same order as a
 sequential run. The time budget becomes worker time: with four workers,
 each property's share comes out of four times the remaining time, less
 what the properties already running hold, and no property runs past the
-end of the run, except one that declares its attempts (see below).
+end of the run, except one that declares its attempts (see below). A law
+that clears the fixture directories as a whole, such as one calling
+[`fixture::cleanup_temporary`](crate::fixture::cleanup_temporary), sees
+the fixtures of the properties running beside it unless isolated with
+[`fixture::with_root`](crate::fixture::with_root).
 
 A seed replays a failure on demand. To have every run replay it, before
 the fix and long after, give the run a regressions directory with

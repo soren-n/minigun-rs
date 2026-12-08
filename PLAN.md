@@ -214,7 +214,7 @@ model:
 | `specify.py`                | `specify.rs`                | `enum Spec { Prop, Neg, Conj }`, `prop()`, `conj!`, `neg`, `evaluate`, `Outcome` |
 | `budget.py`                 | `budget.rs`                 | Same policy and constants |
 | `reporter.py`               | `report/`                   | Plain, quiet, rich (ANSI), JSON with minigun-py's schema |
-| `orchestrator.py`, `cli.py` | `run.rs`, `cli.rs`, `main!` | An explicit module list instead of file discovery |
+| `orchestrator.py`, `cli.py` | `run.rs`, `main!`           | An explicit module list instead of file discovery |
 | `parallel.py`               | `parallel.rs`               | Threads |
 | `regressions.py`            | `regressions.rs`            | `drawn` from `Debug` text (see open questions) |
 | `canonical.py`              | none                        | `Debug` is deterministic apart from hash collections and user impls that print addresses |
@@ -888,8 +888,17 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
   "Filesystem fixtures" section and `examples/fixtures.rs` (`rust,no_run`
   doctest, runtime-evaluated under an isolated root by `examples`), and
   the self-test module `fixture`.
-- Next: phase 8 milestone review and 0.4.0 release prep, then a process
-  mode as its own phase (see Deferred).
+- Done in phase 8 (milestone review on a second model, 2026-12-08, no
+  high or medium findings): README tutorial line names filesystem
+  fixtures; `RegressionsError::message` doc names file or directory;
+  tutorial and `CLAUDE.md` clarify `fixtures.rs` is `no_run` in doctests
+  and document `cleanup_temporary` / `isolated_fixtures` concurrency;
+  `PLAN.md` module map drops `cli.rs`; `CHANGELOG.md` wrapped cleanly;
+  added tests for `Step::run` skipping preconditions, `check_modules`
+  symlinks and file-as-directory, and `fixture::temporary_path` cleanup
+  in the consumer smoke test.
+- Next: 0.4.0 release (maintainer's go-ahead), then a process mode as
+  its own phase (see Deferred).
 
 ## Deferred
 

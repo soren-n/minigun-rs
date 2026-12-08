@@ -95,8 +95,8 @@ The [tutorial](https://docs.rs/minigun/latest/minigun/tutorial/index.html)
 (the `minigun::tutorial` module) introduces property-based testing and
 walks through the runner, composing and templating specifications,
 refining generators, writing generators and shrinkers of your own,
-looking at the test data, and modeling, state machines among them,
-with complete examples.
+looking at the test data, modeling (state machines among them), and
+filesystem fixtures, with complete examples.
 
 ## License
 

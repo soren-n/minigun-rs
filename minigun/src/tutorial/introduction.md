@@ -164,9 +164,10 @@ text.
 Every example in this tutorial is a file under
 `minigun/src/tutorial/examples` in the repository: a complete program,
 except the test module of Running tests. Each is compiled here as a
-doctest, the programs run, and each specification is evaluated by
-minigun's own test suite, so the tutorial cannot drift from the
-library.
+doctest (the programs run, except the filesystem fixtures example, which
+is compile-checked here so running doctests leaves no permanent
+directory behind), and each specification is evaluated by minigun's own
+test suite, so the tutorial cannot drift from the library.
 
 # Basic usage
 

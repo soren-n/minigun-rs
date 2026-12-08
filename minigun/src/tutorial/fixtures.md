@@ -4,7 +4,11 @@ itself calls [`check`](crate::check) or runs another harness does not disturb
 the outer run's fixtures, and parallel `#[test]` threads calling `check`
 isolate their own temporary paths. In a run with worker threads (`--jobs`),
 the temporary paths a worker creates also belong to the run and are removed
-when it ends. Because [`main!`](crate::main!) calls each module's `spec()` on
+when it ends. Note that [`cleanup_temporary`](crate::fixture::cleanup_temporary)
+removes every temporary directory under the active [`root()`](crate::fixture::root)
+as a whole: isolate with [`with_root`](crate::fixture::with_root) when calling
+it alongside other `--jobs` properties or parallel `#[test]` threads. Because
+[`main!`](crate::main!) calls each module's `spec()` on
 the main thread and once per worker, put [`permanent_path`](crate::fixture::permanent_path)
 in a `std::sync::OnceLock` initialized on first use if you want a single
 artifact directory per `main!` run rather than one per worker.

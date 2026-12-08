@@ -139,9 +139,11 @@ diff.
 - The tutorial is `minigun::tutorial`: a markdown file per section in
   `minigun/src/tutorial/`, stitched together by `tutorial.rs` with the
   example files of `minigun/src/tutorial/examples/`, each a complete
-  program run as a doctest and by the `examples` module. A new example
-  file joins `tutorial.rs` and the `examples` module's `specs()`: the
-  module fails on a file missing from either.
+  program compiled as a doctest (and run there, except `fixtures.rs`,
+  which is `no_run` so doctests leave no permanent directory behind) and
+  evaluated by the `examples` module. A new example file joins
+  `tutorial.rs` and the `examples` module's `specs()`: the module fails
+  on a file missing from either.
 - Laws are `#[prop]` functions listed in their module's `conj![...]`,
   each naming every generator (`x = gen`) rather than relying on a
   type's `Generate` default; properties built from data inside a law or
@@ -152,6 +154,11 @@ diff.
   them on every attempt instead of drawing one.
 - A test of what `label` and `cover` do outside a search runs them on a
   fresh thread, since the recorder is thread-local.
+- A self-test that creates permanent fixtures or calls
+  `fixture::cleanup_temporary` runs inside `support::isolated_fixtures`
+  (`fixture::scope` + `fixture::with_root`), so properties running in
+  parallel under `-j auto` do not disturb each other and leave no
+  fixtures behind.
 - Every new generator joins the generator-program model of the self-tests
   (from phase 2), or a shrink leaving its domain goes unnoticed.
 
