@@ -422,6 +422,16 @@ impl Painter {
         self.paint(&format!("  Recorded in {file}"), sgr::DIM)
     }
 
+    /// A panel showing tail-capped `stdout`/`stderr` captured from a failing
+    /// process-mode worker.
+    pub(crate) fn captured(&self, output: &str) -> String {
+        let trimmed = output.trim_end_matches(['\r', '\n']);
+        let lines: Vec<Span> = split_lines(trimmed)
+            .map(|line| (line, sgr::PLAIN))
+            .collect();
+        self.panel(Some("Captured output"), &lines, sgr::RED, false)
+    }
+
     /// The end of a property's progress line: its verdict, attempts
     /// (out of `limit` when it stopped short of its attempt limit),
     /// discards and duration; then its label distribution and, when it

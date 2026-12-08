@@ -105,6 +105,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::budget::{PropertyPlan, TimeBudget, baseline_attempts, plan};
 use crate::fixture;
 use crate::parallel;
+use crate::process;
 use crate::regressions::{self, Regression, RegressionsError};
 use crate::report::{
     Color, ModuleReport, Output, Painter, Report, arguments_text,
@@ -123,6 +124,15 @@ pub type Module = (&'static str, fn() -> Spec);
 
 /// The name under which `--list` lists the whole run, as one test.
 const RUN_NAME: &str = "minigun";
+
+/// How properties are evaluated: in-process worker threads (default) or
+/// isolated worker processes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WorkerMode {
+    #[default]
+    Threads,
+    Processes,
+}
 
 /// The settings a command line gives.
 #[derive(Debug, Default, PartialEq)]
@@ -157,6 +167,10 @@ struct Settings {
     examples: Option<usize>,
     /// `--regressions`: the directory of the modules' regressions files.
     regressions: Option<PathBuf>,
+    /// Worker execution mode: worker threads or worker processes.
+    worker_mode: WorkerMode,
+    /// Per-attempt timeout when running in process mode.
+    attempt_timeout: Option<Duration>,
 }
 
 /// The harness's usage, printed for `--help` and after an argument
@@ -583,8 +597,12 @@ impl Reporter<'_> {
         eprintln!("{}", indent(&describe_found(desc, found)));
     }
 
-    /// A property's outcome.
-    fn outcome(&mut self, outcome: &Outcome) {
+    /// A property's outcome, with optional captured worker output on failure.
+    fn outcome_with_output(
+        &mut self,
+        outcome: &Outcome,
+        captured: Option<&str>,
+    ) {
         self.outcomes.push(outcome.clone());
         if self.output == Output::Rich {
             let limit = short_of_limit(self.plans, outcome);
@@ -596,6 +614,9 @@ impl Reporter<'_> {
                 self.verbose,
             );
             self.out.line(&ended);
+            if let Some(captured) = captured.filter(|_| !outcome.holds) {
+                self.out.line(&self.painter.captured(captured));
+            }
             return;
         }
         if self.output != Output::Plain {
@@ -619,6 +640,11 @@ impl Reporter<'_> {
                 self.out.line(&indent(&path));
             }
         }
+    }
+
+    /// A property's outcome.
+    fn outcome(&mut self, outcome: &Outcome) {
+        self.outcome_with_output(outcome, None);
     }
 }
 
@@ -792,6 +818,10 @@ struct RunSink<'a> {
     props: BTreeMap<&'a str, &'a Prop>,
     /// The run's regressions, when it keeps them.
     regressions: Option<Regressions>,
+    /// Captured output delivered just before the next `outcome` call.
+    pending_captured: Option<String>,
+    /// Captured output of failing properties, by description, for Quiet report.
+    captured: BTreeMap<String, String>,
 }
 
 impl RunSink<'_> {
@@ -842,8 +872,17 @@ impl parallel::Sink for RunSink<'_> {
         self.reporter.found(&desc, example);
     }
 
+    fn captured_output(&mut self, _: usize, output: String) {
+        self.pending_captured = Some(output);
+    }
+
     fn outcome(&mut self, _: usize, outcome: Outcome) {
-        self.reporter.outcome(&outcome);
+        let captured = self.pending_captured.take();
+        self.reporter
+            .outcome_with_output(&outcome, captured.as_deref());
+        if let Some(text) = captured.filter(|_| !outcome.holds) {
+            self.captured.insert(outcome.desc.clone(), text);
+        }
         // Recorded here, on the main thread, as each outcome is reported:
         // a file is loaded and saved whole, so workers must not race.
         if let Some(regressions) = &mut self.regressions {
@@ -895,6 +934,60 @@ pub fn main(modules: &[Module], default_budget: f64) -> ExitCode {
     main_with(modules, default_budget, None)
 }
 
+/// Options for [`main_with_options`], the harness behind [`main!`](crate::main!).
+///
+/// Fields may be added in any 0.x release: build one with
+/// [`MainOptions::new`] and its setters.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct MainOptions {
+    /// Default regressions directory (`--regressions` overrides it).
+    pub regressions: Option<PathBuf>,
+    /// Run each property in an isolated worker process by default.
+    pub processes: bool,
+    /// Per-attempt timeout in seconds when running in process mode.
+    pub attempt_timeout: Option<f64>,
+}
+
+impl MainOptions {
+    /// Default options: no regressions directory, thread workers, no per-attempt
+    /// timeout.
+    #[must_use]
+    pub fn new() -> MainOptions {
+        MainOptions::default()
+    }
+
+    /// Default regressions directory for runs (`--regressions` overrides it).
+    ///
+    /// # Panics
+    ///
+    /// When `directory` is empty.
+    #[must_use]
+    pub fn regressions(mut self, directory: impl AsRef<Path>) -> MainOptions {
+        let directory = directory.as_ref();
+        assert!(
+            !directory.as_os_str().is_empty(),
+            "main!'s regressions expects a directory, got an empty one"
+        );
+        self.regressions = Some(directory.to_path_buf());
+        self
+    }
+
+    /// Whether properties run in isolated worker processes by default.
+    #[must_use]
+    pub fn processes(mut self, processes: bool) -> MainOptions {
+        self.processes = processes;
+        self
+    }
+
+    /// Per-attempt timeout in seconds when running in process mode.
+    #[must_use]
+    pub fn attempt_timeout(mut self, seconds: f64) -> MainOptions {
+        self.attempt_timeout = Some(seconds);
+        self
+    }
+}
+
 /// [`main`], with the regressions directory `regressions` unless
 /// `--regressions` gives another; the `main` of [`main!`](crate::main!).
 /// A relative directory is relative to the current directory, the
@@ -912,8 +1005,55 @@ pub fn main_with(
         regressions != Some(""),
         "main!'s regressions expects a directory, got an empty one"
     );
+    let mut options = MainOptions::new();
+    if let Some(dir) = regressions {
+        options = options.regressions(dir);
+    }
+    main_with_options(modules, default_budget, &options)
+}
+
+/// [`main`], with default [`MainOptions`] (regressions directory, process
+/// isolation, and per-attempt timeout).
+///
+/// # Panics
+///
+/// When `options.regressions` is empty, `options.attempt_timeout` is set
+/// without `options.processes`, or `options.attempt_timeout` is not a positive
+/// finite number of seconds.
+pub fn main_with_options(
+    modules: &[Module],
+    default_budget: f64,
+    options: &MainOptions,
+) -> ExitCode {
+    if let Some(addr) = process::worker_addr_from_args() {
+        return process::run_worker(modules, &addr);
+    }
+    if let Some(dir) = &options.regressions {
+        assert!(
+            !dir.as_os_str().is_empty(),
+            "main!'s regressions expects a directory, got an empty one"
+        );
+    }
+    let default_timeout = options.attempt_timeout.map(|seconds| {
+        assert!(
+            options.processes,
+            "main!'s attempt_timeout requires processes = true"
+        );
+        assert!(
+            seconds.is_finite() && seconds > 0.0,
+            "main!'s attempt_timeout must be a positive number of seconds, got {seconds}"
+        );
+        let duration = Duration::try_from_secs_f64(seconds).unwrap_or_else(|_| {
+            panic!("main!'s attempt_timeout is too long, got {seconds}")
+        });
+        assert!(
+            !duration.is_zero(),
+            "main!'s attempt_timeout must be a positive number of seconds, got {seconds}"
+        );
+        duration
+    });
     let parsed = parse(std::env::args().skip(1), default_budget);
-    match with_regressions(parsed, regressions) {
+    match apply_defaults(parsed, options, default_timeout) {
         Ok(Parsed::Help) => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -941,21 +1081,30 @@ pub fn main_with(
     }
 }
 
-/// `parsed` with the regressions directory `regressions` when a run's
-/// command line gives none. Only a run takes it: `--examples` refuses
-/// `--regressions` given on the command line, not this default.
-fn with_regressions(
+/// Apply `MainOptions` defaults to a parsed run (not `--examples`).
+fn apply_defaults(
     parsed: Result<Parsed, String>,
-    regressions: Option<&str>,
+    options: &MainOptions,
+    default_timeout: Option<Duration>,
 ) -> Result<Parsed, String> {
-    match (parsed, regressions) {
-        (Ok(Parsed::Run(mut settings)), Some(directory)) => {
-            settings
-                .regressions
-                .get_or_insert_with(|| PathBuf::from(directory));
+    match parsed {
+        Ok(Parsed::Run(mut settings)) => {
+            if let Some(directory) = &options.regressions {
+                settings
+                    .regressions
+                    .get_or_insert_with(|| directory.clone());
+            }
+            if options.processes {
+                settings.worker_mode = WorkerMode::Processes;
+            }
+            if settings.worker_mode == WorkerMode::Processes
+                && settings.attempt_timeout.is_none()
+            {
+                settings.attempt_timeout = default_timeout;
+            }
             Ok(Parsed::Run(settings))
         }
-        (parsed, _) => parsed,
+        other => other,
     }
 }
 
@@ -1312,12 +1461,13 @@ fn run_to_scoped(
             return refuse((errors, None), out);
         }
     };
-    let report = |modules, plans, regressions| Report {
+    let report = |modules, plans, regressions, captured| Report {
         seed,
         time_budget: settings.time_budget,
         plans,
         verbose: settings.verbose,
         started,
+        captured,
         ..assemble(&built, modules, regressions)
     };
     if settings.ignored {
@@ -1327,7 +1477,7 @@ fn run_to_scoped(
             out.line("minigun: no property is ignored, so --ignored runs none");
         }
         return finish(
-            &report(Vec::new(), Vec::new(), None),
+            &report(Vec::new(), Vec::new(), None, BTreeMap::new()),
             output,
             painter,
             out,
@@ -1343,7 +1493,7 @@ fn run_to_scoped(
         out.line(&painter.header(seed, settings.time_budget, &plans));
     }
     report_broken(out);
-    let (modules, regressions) = evaluate_modules(
+    let (modules, regressions, captured) = evaluate_modules(
         &modules,
         (&specs, &props),
         seed,
@@ -1353,7 +1503,8 @@ fn run_to_scoped(
         out,
         regressions,
     );
-    finish(&report(modules, plans, regressions), output, painter, out)
+    let final_report = report(modules, plans, regressions, captured);
+    finish(&final_report, output, painter, out)
 }
 
 /// The report of a run's `modules` and `regressions`, broken modules
@@ -1388,6 +1539,7 @@ fn assemble(
         started: Instant::now(),
         recorded,
         errors,
+        captured: BTreeMap::new(),
     }
 }
 
@@ -1431,14 +1583,18 @@ fn finish(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_modules(
     modules: &[Module],
-    (specs, props): (&[(&str, Spec)], &[Prop]),
+    (specs, props): (&[(&'static str, Spec)], &[Prop]),
     seed: u64,
     settings: &Settings,
     plans: &[PropertyPlan],
     painter: Painter,
     out: &mut Out,
     regressions: Option<Regressions>,
-) -> (Vec<ModuleReport>, Option<Regressions>) {
+) -> (
+    Vec<ModuleReport>,
+    Option<Regressions>,
+    BTreeMap<String, String>,
+) {
     let jobs = settings.jobs.unwrap_or(1);
     let mut entries = Vec::new();
     let mut owners = Vec::new();
@@ -1464,6 +1620,8 @@ fn evaluate_modules(
             owners.push((index, prop.desc().to_string()));
         }
     }
+    let module_names: Vec<&'static str> =
+        specs.iter().map(|(name, _)| *name).collect();
     let budget =
         RefCell::new(TimeBudget::new(settings.time_budget, plans, jobs));
     let mut sink = RunSink {
@@ -1477,26 +1635,40 @@ fn evaluate_modules(
             out,
             outcomes: Vec::new(),
         },
-        names: specs.iter().map(|(name, _)| *name).collect(),
+        names: module_names.clone(),
         entries: owners,
         opened: 0,
         modules: Vec::new(),
         props: props.iter().map(|prop| (prop.desc(), prop)).collect(),
         regressions,
+        pending_captured: None,
+        captured: BTreeMap::new(),
     };
-    parallel::evaluate(
-        seed,
-        &entries,
-        jobs,
-        &mut |desc| budget.borrow_mut().allowance(desc),
-        &mut |desc| budget.borrow_mut().finished(desc),
-        &mut sink,
-    );
+    match settings.worker_mode {
+        WorkerMode::Threads => parallel::evaluate(
+            seed,
+            &entries,
+            jobs,
+            &mut |desc| budget.borrow_mut().allowance(desc),
+            &mut |desc| budget.borrow_mut().finished(desc),
+            &mut sink,
+        ),
+        WorkerMode::Processes => process::evaluate(
+            seed,
+            &module_names,
+            &entries,
+            jobs,
+            settings.attempt_timeout,
+            &mut |desc| budget.borrow_mut().allowance(desc),
+            &mut |desc| budget.borrow_mut().finished(desc),
+            &mut sink,
+        ),
+    }
     if !specs.is_empty() {
         sink.enter(specs.len() - 1);
     }
     sink.close();
-    (sink.modules, sink.regressions)
+    (sink.modules, sink.regressions, sink.captured)
 }
 
 /// Check a specification inside an ordinary `#[test]`, with a fresh seed.
@@ -1911,9 +2083,12 @@ mod tests {
 
     #[test]
     fn main_gives_a_default_regressions_directory() {
-        let directory = |args: &[&str]| match super::with_regressions(
+        let with_dir =
+            super::MainOptions::new().regressions("tests/regressions");
+        let directory = |args: &[&str]| match super::apply_defaults(
             parsed(args),
-            Some("tests/regressions"),
+            &with_dir,
+            None,
         ) {
             Ok(Parsed::Run(settings)) => settings.regressions,
             other => panic!("{args:?} gave {other:?}"),
@@ -1923,10 +2098,21 @@ mod tests {
         // --examples refuses only a command line's --regressions, and
         // gets no directory.
         assert!(matches!(
-            super::with_regressions(parsed(&["-e", "1"]), Some("dir")),
+            super::apply_defaults(
+                parsed(&["-e", "1"]),
+                &super::MainOptions::new().regressions("dir"),
+                None,
+            ),
             Ok(Parsed::Examples { settings, .. }) if settings.regressions.is_none()
         ));
-        assert_eq!(super::with_regressions(parsed(&[]), None), parsed(&[]));
+        assert_eq!(
+            super::apply_defaults(
+                parsed(&[]),
+                &super::MainOptions::new(),
+                None,
+            ),
+            parsed(&[])
+        );
     }
 
     #[test]

@@ -569,6 +569,9 @@ pub(crate) struct Report {
     pub(crate) recorded: BTreeMap<String, String>,
     /// Regressions files that could not be written; they fail the run.
     pub(crate) errors: Vec<String>,
+    /// Tail-capped worker `stdout`/`stderr` captured from failing properties
+    /// in process mode, by description (omitted from JSON reports).
+    pub(crate) captured: BTreeMap<String, String>,
 }
 
 impl Report {
@@ -612,6 +615,17 @@ impl Report {
                 );
                 if let Some(path) = self.shrink_path(outcome) {
                     let _ = write!(text, "\n{}", indent(&path));
+                }
+                if let Some(output) = self.captured.get(&outcome.desc) {
+                    let normalized = output
+                        .replace("\r\n", "\n")
+                        .trim_end_matches(['\r', '\n'])
+                        .to_string();
+                    let _ = write!(
+                        text,
+                        "\n  Captured output:\n{}",
+                        indent(&indent(&normalized))
+                    );
                 }
                 if let Some(file) = self.recorded.get(&outcome.desc) {
                     let _ = write!(text, "\n  Recorded in {file}");
@@ -1095,6 +1109,7 @@ mod tests {
                 "regressions/m.json".to_string(),
             )]),
             errors: Vec::new(),
+            captured: BTreeMap::new(),
         }
     }
 

@@ -105,7 +105,7 @@ trait Law {
 
     /// Resume shrinking from `accepted_path` in the dissection drawn by
     /// `rng_state`, skipping the first `start_index` immediate children.
-    #[allow(clippy::too_many_arguments, dead_code)]
+    #[allow(clippy::too_many_arguments)]
     fn shrink_from(
         &self,
         rng_state: [u64; 4],
@@ -116,15 +116,6 @@ trait Law {
         on_node: &mut dyn FnMut(&str, &[Argument]),
         progress: Option<Progress<'_>>,
     ) -> ShrinkOutcome;
-
-    /// Render the node at `accepted_path` in the dissection drawn by
-    /// `rng_state` without evaluating the law.
-    #[allow(dead_code)]
-    fn render_node(
-        &self,
-        rng_state: [u64; 4],
-        accepted_path: &[usize],
-    ) -> Option<(String, Vec<Argument>)>;
 
     /// The arguments of one draw from `rng`, or `None` when the
     /// generator discards it.
@@ -223,19 +214,6 @@ where
             deadline,
             on_node,
             progress,
-        )
-    }
-
-    fn render_node(
-        &self,
-        rng_state: [u64; 4],
-        accepted_path: &[usize],
-    ) -> Option<(String, Vec<Argument>)> {
-        search::render_node(
-            &self.generator,
-            self.render.as_deref(),
-            rng_state,
-            accepted_path,
         )
     }
 
@@ -388,7 +366,7 @@ impl Prop {
 
     /// Resume shrinking from `accepted_path` in the dissection drawn by
     /// `rng_state`, skipping the first `start_index` immediate children.
-    #[allow(clippy::too_many_arguments, dead_code)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn shrink_from(
         &self,
         rng_state: [u64; 4],
@@ -408,17 +386,6 @@ impl Prop {
             on_node,
             progress,
         )
-    }
-
-    /// Render the node at `accepted_path` in the dissection drawn by
-    /// `rng_state` without evaluating the law.
-    #[allow(dead_code)]
-    pub(crate) fn render_node(
-        &self,
-        rng_state: [u64; 4],
-        accepted_path: &[usize],
-    ) -> Option<(String, Vec<Argument>)> {
-        self.law.render_node(rng_state, accepted_path)
     }
 }
 
@@ -1140,7 +1107,7 @@ pub fn evaluate_recorded(
 
 /// The error of a property with stale recorded draws, as minigun-py
 /// words it.
-fn stale_error(desc: &str, stale: &[Recorded]) -> String {
+pub(crate) fn stale_error(desc: &str, stale: &[Recorded]) -> String {
     let entries: Vec<String> = stale
         .iter()
         .map(|entry| {
@@ -1553,14 +1520,18 @@ mod tests {
             &mut |args, _| root = Some(args.to_string()),
             None,
         );
-        let crate::search::ShrinkOutcome::Finished { minimal, steps, .. } =
-            shrunk
+        let crate::search::ShrinkOutcome::Finished {
+            node_args,
+            minimal,
+            steps,
+            ..
+        } = shrunk
         else {
             panic!("expected Finished");
         };
         assert!(minimal);
         assert_eq!(steps.last().map(|(_, a, _, _)| a.as_str()), Some("180"));
-        assert_eq!(p.render_node(fail_state, &[]).map(|(a, _)| a), root);
+        assert_eq!(Some(node_args), root);
     }
 
     #[test]

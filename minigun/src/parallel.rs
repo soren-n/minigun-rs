@@ -44,6 +44,9 @@ pub(crate) trait Sink {
     fn start(&mut self, entry: usize);
     /// The entry found a counterexample, about to be shrunk.
     fn found(&mut self, entry: usize, example: &CounterExample);
+    /// Tail-capped `stdout`/`stderr` captured from a failing worker process,
+    /// delivered immediately before [`outcome`](Sink::outcome).
+    fn captured_output(&mut self, _entry: usize, _output: String) {}
     /// The entry's outcome.
     fn outcome(&mut self, entry: usize, outcome: Outcome);
 }

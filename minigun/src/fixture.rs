@@ -19,6 +19,7 @@ use std::fs;
 use std::hash::BuildHasher as _;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The default root of all fixture directories.
@@ -31,6 +32,40 @@ const MAX_COPY_DEPTH: usize = 200;
 /// Monotonic counter mixed into directory names so rapid calls on one thread
 /// never collide even if the underlying hasher state repeats.
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Process-wide hook notified whenever a temporary fixture directory is
+/// created on disk (after `create_dir`, before any source tree copy).
+type CreatedHook = Box<dyn Fn(&Path) + Send + Sync>;
+static ON_TEMPORARY_CREATED: Mutex<Option<CreatedHook>> = Mutex::new(None);
+
+/// Run `f` with `hook` installed as the process-wide temporary fixture
+/// creation hook, restoring any previous hook when `f` returns or unwinds.
+///
+/// Used by process-mode workers so every temporary directory is reported to
+/// the supervisor immediately after `fs::create_dir` succeeds and before
+/// `copy_dir_contents` runs (even if called from a background thread).
+pub(crate) fn with_temporary_hook<R>(
+    hook: impl Fn(&Path) + Send + Sync + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<CreatedHook>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let mut slot = ON_TEMPORARY_CREATED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = self.0.take();
+        }
+    }
+    let previous = {
+        let mut slot = ON_TEMPORARY_CREATED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.replace(Box::new(hook))
+    };
+    let _restore = Restore(previous);
+    f()
+}
 
 thread_local! {
     /// The active fixture root on this thread; `None` means [`ROOT`].
@@ -173,6 +208,14 @@ fn fresh(kind: &str, source: Option<&Path>) -> io::Result<PathBuf> {
             Err(error) => return Err(error),
         }
     };
+    if kind == "temporary" {
+        let slot = ON_TEMPORARY_CREATED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hook) = slot.as_ref() {
+            hook(&path);
+        }
+    }
     if let Some(source) = source {
         let copied = (|| -> io::Result<()> {
             let canonical_src = fs::canonicalize(source)?;
@@ -707,6 +750,52 @@ mod tests {
                 fs::metadata(&external_file).unwrap().permissions().mode()
                     & 0o777;
             assert_eq!(mode, 0o400);
+        });
+    }
+
+    #[test]
+    fn temporary_hook_reports_temporary_paths_before_copy_and_ignores_permanent()
+     {
+        use std::sync::{Arc, Mutex};
+        isolated("temp-hook", |dir| {
+            let seen: Arc<Mutex<Vec<PathBuf>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let seen_hook = Arc::clone(&seen);
+            let dir_check = dir.to_path_buf();
+            let perm = super::with_temporary_hook(
+                move |path| {
+                    if path.starts_with(&dir_check) {
+                        // Directory already exists when the hook runs.
+                        assert!(path.is_dir());
+                        seen_hook.lock().unwrap().push(path.to_path_buf());
+                    }
+                },
+                || {
+                    let temp = temporary_path().expect("temp");
+                    // Also fires from another thread in the process.
+                    let dir_bg = dir.to_path_buf();
+                    let bg = std::thread::spawn(move || {
+                        with_root(&dir_bg, || {
+                            temporary_path().expect("bg temp")
+                        })
+                    })
+                    .join()
+                    .expect("bg joined");
+                    // Fires before copy_dir_contents even when copy fails.
+                    let _ = temporary_path_from(dir);
+                    let perm = permanent_path().expect("perm");
+                    let _ = remove_tree(&temp);
+                    let _ = remove_tree(&bg);
+                    perm
+                },
+            );
+            let recorded = seen.lock().unwrap().clone();
+            assert_eq!(recorded.len(), 3);
+            assert!(!recorded.contains(&perm));
+            // Hook is restored after with_temporary_hook returns.
+            let after = temporary_path().expect("after");
+            assert_eq!(seen.lock().unwrap().len(), 3);
+            let _ = remove_tree(&after);
         });
     }
 }

@@ -5,9 +5,6 @@
 //! compact single-line JSON through [`crate::json`], with no extra
 //! dependencies.
 
-// Wired into the process evaluator in phase 9 step 3.
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -25,14 +22,14 @@ pub(crate) fn decode(line: &str) -> Result<Json, String> {
     json::parse(line)
 }
 
-fn as_object(value: &Json) -> Result<&[(String, Json)], String> {
+pub(crate) fn as_object(value: &Json) -> Result<&[(String, Json)], String> {
     match value {
         Json::Object(entries) => Ok(entries),
         _ => Err("expected JSON object".to_string()),
     }
 }
 
-fn field<'a>(
+pub(crate) fn field<'a>(
     entries: &'a [(String, Json)],
     key: &str,
 ) -> Result<&'a Json, String> {
@@ -43,7 +40,7 @@ fn field<'a>(
         .ok_or_else(|| format!("missing field \"{key}\""))
 }
 
-fn as_str(value: &Json) -> Result<&str, String> {
+pub(crate) fn as_str(value: &Json) -> Result<&str, String> {
     match value {
         Json::Str(text) => Ok(text),
         _ => Err("expected JSON string".to_string()),
@@ -58,14 +55,14 @@ fn as_opt_str(value: &Json) -> Result<Option<String>, String> {
     }
 }
 
-fn as_bool(value: &Json) -> Result<bool, String> {
+pub(crate) fn as_bool(value: &Json) -> Result<bool, String> {
     match value {
         Json::Bool(flag) => Ok(*flag),
         _ => Err("expected JSON bool".to_string()),
     }
 }
 
-fn as_u64(value: &Json) -> Result<u64, String> {
+pub(crate) fn as_u64(value: &Json) -> Result<u64, String> {
     match value {
         Json::Int(n) => Ok(*n),
         _ => Err("expected JSON non-negative integer".to_string()),
@@ -80,7 +77,7 @@ fn as_opt_u64(value: &Json) -> Result<Option<u64>, String> {
     }
 }
 
-fn as_usize(value: &Json) -> Result<usize, String> {
+pub(crate) fn as_usize(value: &Json) -> Result<usize, String> {
     usize::try_from(as_u64(value)?)
         .map_err(|_| "integer out of usize range".to_string())
 }
@@ -118,21 +115,21 @@ fn as_f64(value: &Json) -> Result<f64, String> {
     }
 }
 
-fn as_array(value: &Json) -> Result<&[Json], String> {
+pub(crate) fn as_array(value: &Json) -> Result<&[Json], String> {
     match value {
         Json::Array(items) => Ok(items),
         _ => Err("expected JSON array".to_string()),
     }
 }
 
-fn duration_to_json(duration: Duration) -> Json {
+pub(crate) fn duration_to_json(duration: Duration) -> Json {
     Json::Array(vec![
         Json::Int(duration.as_secs()),
         Json::Int(u64::from(duration.subsec_nanos())),
     ])
 }
 
-fn duration_from_json(value: &Json) -> Result<Duration, String> {
+pub(crate) fn duration_from_json(value: &Json) -> Result<Duration, String> {
     let items = as_array(value)?;
     if items.len() != 2 {
         return Err("duration must be [secs, nanos]".to_string());

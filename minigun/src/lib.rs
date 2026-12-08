@@ -89,6 +89,7 @@ pub mod integer;
 mod json;
 mod layout;
 mod parallel;
+mod process;
 pub mod regressions;
 pub mod report;
 pub mod rng;

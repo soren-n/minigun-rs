@@ -639,7 +639,6 @@ pub(crate) struct Replay<A> {
 /// Passed explicitly rather than stored in a thread-local, so a law that runs
 /// a nested search (such as `minigun::check`) never emits events into an outer
 /// process-mode worker's IPC channel.
-#[allow(dead_code)] // Consumed by process mode in phase 9 step 3.
 pub(crate) enum SearchEvent<'a> {
     /// About to evaluate recorded replay `index` (after `replayed` replays
     /// have already been evaluated), with the `Rng` state that draws it.
@@ -680,7 +679,6 @@ pub(crate) enum SearchEvent<'a> {
 /// Result of resuming shrinking from an already-accepted path in a dissection
 /// (used by process mode's respawned shrink workers).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Consumed by process mode in phase 9 step 3.
 pub(crate) enum ShrinkOutcome {
     /// The root draw was discarded or `accepted_path` did not exist
     /// (non-deterministic generator).
@@ -964,21 +962,6 @@ fn walk_dissection<A: Clone + 'static>(
     Some(node)
 }
 
-/// Format the node at `accepted_path` in the dissection drawn by `rng_state`
-/// without evaluating any law.
-#[allow(dead_code)] // Consumed by process mode in phase 9 step 3.
-pub(crate) fn render_node<A: Clone + Debug + 'static>(
-    generator: &Generator<A>,
-    render: Option<&Render<A>>,
-    rng_state: [u64; 4],
-    accepted_path: &[usize],
-) -> Option<(String, Vec<Argument>)> {
-    let node = walk_dissection(generator, rng_state, accepted_path)?;
-    let args = format!("{:?}", node.head);
-    let arguments = render.map_or_else(Vec::new, |render| render(&node.head));
-    Some((args, arguments))
-}
-
 /// Resume shrinking from `accepted_path` in the dissection drawn by
 /// `rng_state`, skipping the first `start_index` immediate children of that
 /// node.
@@ -990,7 +973,7 @@ pub(crate) fn render_node<A: Clone + Debug + 'static>(
 /// [`SearchEvent::RunningShrink`] before calling `law`, and
 /// [`SearchEvent::AcceptedShrink`] whenever an in-process candidate fails
 /// with a failure matching `expected_failure` (for resuming non-crash shrinks).
-#[allow(clippy::too_many_arguments, dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn shrink_from<A, V>(
     law: &impl Fn(A) -> V,
     generator: &Generator<A>,
@@ -1605,11 +1588,26 @@ mod tests {
             assert_eq!(first_run, Some(idx));
             path.push(idx);
         }
-        let (final_args, final_named) =
-            super::render_node(&generator, Some(&render), rng_state, &path)
-                .expect("final node");
-        assert_eq!(final_args, expected.args);
-        assert_eq!(final_named, expected.arguments);
+        let mut final_node = None;
+        let final_outcome = super::shrink_from(
+            &law,
+            &generator,
+            Some(&render),
+            rng_state,
+            &path,
+            0,
+            &crash,
+            None,
+            &mut |args, arguments| {
+                final_node = Some((args.to_string(), arguments.to_vec()));
+            },
+            None,
+        );
+        assert!(matches!(
+            final_outcome,
+            super::ShrinkOutcome::Finished { minimal: true, .. }
+        ));
+        assert_eq!(final_node, Some((expected.args, expected.arguments)));
     }
 
     #[test]
@@ -1618,10 +1616,6 @@ mod tests {
         let rng_state = Rng::seed(5).state();
         let law = |x: i32| x < 10;
 
-        assert_eq!(
-            super::render_node(&generator, None, rng_state, &[999_999]),
-            None
-        );
         assert_eq!(
             super::shrink_from(
                 &law,
