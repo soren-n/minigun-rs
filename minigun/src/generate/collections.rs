@@ -153,7 +153,8 @@ pub fn arrays<T: Clone + 'static, const N: usize>(
     )
 }
 
-/// A generator of `VecDeque`s, drawn and shrunk as [`vecs`]' vectors.
+/// A generator of `VecDeque`s, drawn and shrunk as [`vecs`](super::vecs)'
+/// vectors.
 #[must_use]
 pub fn vec_deques<T: Clone + 'static>(
     generator: Generator<T>,
@@ -181,8 +182,8 @@ pub fn vec_deques<T: Clone + 'static>(
     )
 }
 
-/// A generator of `VecDeque`s, drawn and shrunk as [`bounded_vecs`]'
-/// vectors.
+/// A generator of `VecDeque`s, drawn and shrunk as
+/// [`bounded_vecs`](super::bounded_vecs)' vectors.
 ///
 /// # Panics
 ///
