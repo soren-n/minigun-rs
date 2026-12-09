@@ -390,6 +390,28 @@ mod tests {
     }
 
     #[test]
+    fn concat_does_not_open_next_stream_before_previous_finishes() {
+        let opened = Rc::new(Cell::new(0));
+        let make = |val: i32| {
+            let counter = Rc::clone(&opened);
+            Stream::new(move || {
+                counter.set(counter.get() + 1);
+                std::iter::once(val)
+            })
+        };
+        let combined = Stream::concat(vec![make(10), make(20), make(30)]);
+        let mut iter = combined.iter();
+        assert_eq!(opened.get(), 0);
+        assert_eq!(iter.next(), Some(10));
+        assert_eq!(opened.get(), 1);
+        assert_eq!(iter.next(), Some(20));
+        assert_eq!(opened.get(), 2);
+        assert_eq!(iter.next(), Some(30));
+        assert_eq!(opened.get(), 3);
+        assert_eq!(iter.next(), None);
+    }
+
+    #[test]
     fn default_and_owned_into_iterator() {
         let empty = Stream::<u8>::default();
         assert_eq!(format!("{empty:?}"), "Stream(..)");

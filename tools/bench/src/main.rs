@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use minigun::generate::{
     DEFAULT_ALPHABET, Generator, btree_maps, constant, floats, int_range, lazy,
-    strings, tuples, vecs, weighted_choice,
+    options, results, strings, tuples, vecs, weighted_choice,
 };
 use minigun::specify::{Allowance, evaluate_property, prop};
 use minigun::stateful::{Machine, command, machine, programs};
@@ -375,6 +375,7 @@ fn bench_rng(cfg: &Config) -> Vec<BenchResult> {
     out
 }
 
+#[allow(clippy::too_many_lines)]
 fn bench_draw(cfg: &Config) -> Vec<BenchResult> {
     let mut out = Vec::new();
 
@@ -470,6 +471,25 @@ fn bench_draw(cfg: &Config) -> Vec<BenchResult> {
             let mut rng = Rng::seed(16);
             for _ in 0..n {
                 black_box(ast_gen.sample(&mut rng));
+            }
+        },
+    ));
+
+    let opt_res_gen = results(
+        options(tuples((int_range(0u8, 99), int_range(-1_000i32, 1_000)))),
+        strings(DEFAULT_ALPHABET),
+    );
+    out.push(measure(
+        "draw",
+        "options_results",
+        "draws/s",
+        scale(5_000, cfg.quick),
+        cfg.repeat,
+        None,
+        |n| {
+            let mut rng = Rng::seed(17);
+            for _ in 0..n {
+                black_box(opt_res_gen.sample(&mut rng));
             }
         },
     ));
@@ -589,6 +609,27 @@ fn bench_shrink(cfg: &Config) -> Vec<BenchResult> {
             for _ in 0..n {
                 let d = shrink::string(fixed_str.to_string(), 0);
                 black_box(trim_dissection(d, |s| !s.contains('z')));
+            }
+        },
+    ));
+
+    // 3b. Multi-byte UTF-8 string containing 'é' shrunk down to "é".
+    let fixed_unicode = "αβγδεζηθικλμνξοπρστυφχψωéαβγδεζηθικλμνξοπρστυφχψω";
+    let (_, ustr_shrinks, ustr_evals) =
+        trim_dissection(shrink::string(fixed_unicode.to_string(), 0), |s| {
+            !s.contains('é')
+        });
+    out.push(measure(
+        "shrink",
+        "strings_unicode",
+        "runs/s",
+        scale(500, cfg.quick),
+        cfg.repeat,
+        Some(format!("steps={ustr_shrinks} evals={ustr_evals}")),
+        |n| {
+            for _ in 0..n {
+                let d = shrink::string(fixed_unicode.to_string(), 0);
+                black_box(trim_dissection(d, |s| !s.contains('é')));
             }
         },
     ));

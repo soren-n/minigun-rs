@@ -1816,4 +1816,396 @@ mod tests {
             check_with_seed(spec, 0x1111_0003);
         }
     }
+
+    mod combinator_equivalence {
+        use super::super::*;
+        use crate::check_with_seed;
+        use crate::generate::{self, DEFAULT_ALPHABET};
+        use crate::specify::{conj, prop};
+        use crate::testing::first_failing;
+        use std::cell::Cell;
+
+        fn ref_sequence<T: Clone + 'static>(
+            elements: Vec<Dissection<T>>,
+            min_length: usize,
+        ) -> Dissection<Vec<T>> {
+            fn node<T: Clone + 'static>(
+                elements: Rc<Vec<Dissection<T>>>,
+                min_length: usize,
+            ) -> Dissection<Vec<T>> {
+                let head = elements.iter().map(|e| e.head.clone()).collect();
+                if elements.len() <= min_length
+                    && elements.iter().all(|e| e.shrinks.is_known_empty())
+                {
+                    return Dissection::new(head, Stream::empty());
+                }
+                let shrinks = Stream::new(move || {
+                    let length = elements.len();
+                    let removable = length.saturating_sub(min_length);
+                    let removing = Rc::clone(&elements);
+                    let removals = chunk_removals(length, removable).map(
+                        move |(start, end)| {
+                            let mut shorter =
+                                Vec::with_capacity(length - (end - start));
+                            shorter.extend_from_slice(&removing[..start]);
+                            shorter.extend_from_slice(&removing[end..]);
+                            node(Rc::new(shorter), min_length)
+                        },
+                    );
+                    let replacing = Rc::clone(&elements);
+                    let replacements = (0..length).flat_map(move |index| {
+                        let children = replacing[index].shrinks.iter();
+                        let current = Rc::clone(&replacing);
+                        children.map(move |child| {
+                            let mut replaced = (*current).clone();
+                            replaced[index] = child;
+                            node(Rc::new(replaced), min_length)
+                        })
+                    });
+                    removals.chain(replacements)
+                });
+                Dissection::new(head, shrinks)
+            }
+            node(Rc::new(elements), min_length)
+        }
+
+        fn ref_braid<T: Clone + 'static>(
+            elements: Vec<Dissection<T>>,
+        ) -> Dissection<Vec<T>> {
+            fn node<T: Clone + 'static>(
+                elements: &Rc<Vec<Dissection<T>>>,
+            ) -> Dissection<Vec<T>> {
+                let head = elements.iter().map(|e| e.head.clone()).collect();
+                let dimensions = (0..elements.len())
+                    .map(|index| {
+                        let current = Rc::clone(elements);
+                        Stream::new(move || {
+                            let children = current[index].shrinks.iter();
+                            let current = Rc::clone(&current);
+                            children.map(move |child| {
+                                let mut replaced = (*current).clone();
+                                replaced[index] = child;
+                                node(&Rc::new(replaced))
+                            })
+                        })
+                    })
+                    .collect();
+                Dissection::new(head, Stream::braid(dimensions))
+            }
+            node(&Rc::new(elements))
+        }
+
+        fn ref_pair<A: Clone + 'static, B: Clone + 'static>(
+            a: Dissection<A>,
+            b: Dissection<B>,
+            braid: bool,
+        ) -> Dissection<(A, B)> {
+            fn node<A: Clone + 'static, B: Clone + 'static>(
+                pair: &Rc<(Dissection<A>, Dissection<B>)>,
+                braid: bool,
+            ) -> Dissection<(A, B)> {
+                let head = (pair.0.head.clone(), pair.1.head.clone());
+                let d0 = {
+                    let pair = Rc::clone(pair);
+                    Stream::new(move || {
+                        let children = pair.0.shrinks.iter();
+                        let pair = Rc::clone(&pair);
+                        children.map(move |c| {
+                            node(&Rc::new((c, pair.1.clone())), braid)
+                        })
+                    })
+                };
+                let d1 = {
+                    let pair = Rc::clone(pair);
+                    Stream::new(move || {
+                        let children = pair.1.shrinks.iter();
+                        let pair = Rc::clone(&pair);
+                        children.map(move |c| {
+                            node(&Rc::new((pair.0.clone(), c)), braid)
+                        })
+                    })
+                };
+                let shrinks = if braid {
+                    Stream::braid(vec![d0, d1])
+                } else {
+                    Stream::concat(vec![d0, d1])
+                };
+                Dissection::new(head, shrinks)
+            }
+            node(&Rc::new((a, b)), braid)
+        }
+
+        fn ref_long_string(
+            value: String,
+            min_length: usize,
+        ) -> Dissection<String> {
+            if value.len() <= min_length {
+                return singleton(value);
+            }
+            let parent: Rc<str> = Rc::from(value.as_str());
+            let shrinks = Stream::new(move || {
+                let chars: Rc<[char]> = parent.chars().collect();
+                let removable = chars.len().saturating_sub(min_length);
+                chunk_removals(chars.len(), removable).map(
+                    move |(start, end)| {
+                        let shrunk: String = chars[..start]
+                            .iter()
+                            .chain(&chars[end..])
+                            .collect();
+                        ref_long_string(shrunk, min_length)
+                    },
+                )
+            });
+            Dissection::new(value, shrinks)
+        }
+
+        fn same_tree<T: PartialEq + 'static>(
+            a: &Dissection<T>,
+            b: &Dissection<T>,
+            depth: usize,
+            max_children: usize,
+        ) -> bool {
+            if a.head != b.head {
+                return false;
+            }
+            if depth == 0 {
+                return true;
+            }
+            let ac: Vec<_> = a.shrinks.iter().take(max_children).collect();
+            let bc: Vec<_> = b.shrinks.iter().take(max_children).collect();
+            if ac.len() != bc.len() {
+                return false;
+            }
+            ac.iter()
+                .zip(&bc)
+                .all(|(x, y)| same_tree(x, y, depth - 1, max_children))
+        }
+
+        #[test]
+        fn sequence_and_braid_match_reference() {
+            let spec = conj([
+                prop(
+                    "sequence shrink tree and convergence equal reference",
+                    generate::tuples((
+                        generate::bounded_vecs(
+                            0,
+                            12,
+                            generate::int_range(0u8, 20),
+                        ),
+                        generate::int_range(0usize, 5),
+                    )),
+                    |(xs, min_len)| {
+                        let ds1: Vec<_> =
+                            xs.iter().map(|&v| integer(0u8, v)).collect();
+                        let ds2 = ds1.clone();
+                        let got = sequence(ds1, min_len);
+                        let expected = ref_sequence(ds2, min_len);
+                        let needle = xs.get(xs.len() / 2).copied().unwrap_or(0);
+                        same_tree(&got, &expected, 2, 16)
+                            && first_failing(got, |v| v.contains(&needle))
+                                == first_failing(expected, |v| {
+                                    v.contains(&needle)
+                                })
+                    },
+                )
+                .attempts(60)
+                .into(),
+                prop(
+                    "braid shrink tree equals reference",
+                    generate::bounded_vecs(0, 6, generate::int_range(0u8, 12)),
+                    |xs| {
+                        let ds1: Vec<_> =
+                            xs.iter().map(|&v| integer(0u8, v)).collect();
+                        let ds2 = ds1.clone();
+                        same_tree(&braid(ds1), &ref_braid(ds2), 2, 16)
+                    },
+                )
+                .attempts(60)
+                .into(),
+            ]);
+            check_with_seed(spec, 0x2222_0001);
+        }
+
+        #[test]
+        fn tuple_product_laziness_mixed_empty_and_arity_twelve() {
+            // Mixed known-empty components & random pairs.
+            let spec = prop(
+                "tuple and product match reference on pairs",
+                generate::tuples((
+                    generate::int_range(0u8, 16),
+                    generate::int_range(0u8, 16),
+                )),
+                |(x, y)| {
+                    let t_got = tuple((integer(0u8, x), integer(0u8, y)));
+                    let t_ref =
+                        ref_pair(integer(0u8, x), integer(0u8, y), false);
+                    let p_got = product((integer(0u8, x), integer(0u8, y)));
+                    let p_ref =
+                        ref_pair(integer(0u8, x), integer(0u8, y), true);
+                    same_tree(&t_got, &t_ref, 3, 16)
+                        && same_tree(&p_got, &p_ref, 3, 16)
+                },
+            )
+            .attempts(60);
+            check_with_seed(spec, 0x2222_0002);
+
+            // Laziness: tuple must not open component 1 before component 0 finishes,
+            // and product (braid) must not open any component before first next().
+            let opened0 = Rc::new(Cell::new(0));
+            let opened1 = Rc::new(Cell::new(0));
+            let make_d = |h: i32, c: &Rc<Cell<usize>>| {
+                let c = Rc::clone(c);
+                Dissection::new(
+                    h,
+                    Stream::new(move || {
+                        c.set(c.get() + 1);
+                        std::iter::once(singleton(0))
+                    }),
+                )
+            };
+            let t = tuple((make_d(1, &opened0), make_d(2, &opened1)));
+            let mut it = t.shrinks.iter();
+            assert_eq!(opened0.get(), 0);
+            assert_eq!(opened1.get(), 0);
+            assert_eq!(it.next().unwrap().head, (0, 2));
+            assert_eq!(opened0.get(), 1);
+            assert_eq!(opened1.get(), 0);
+            assert_eq!(it.next().unwrap().head, (1, 0));
+            assert_eq!(opened1.get(), 1);
+
+            opened0.set(0);
+            opened1.set(0);
+            let p = product((make_d(1, &opened0), make_d(2, &opened1)));
+            let mut pit = p.shrinks.iter();
+            assert_eq!(opened0.get(), 0);
+            assert_eq!(opened1.get(), 0);
+            assert_eq!(pit.next().unwrap().head, (0, 2));
+            assert_eq!(opened0.get(), 1);
+            assert_eq!(opened1.get(), 1);
+
+            // All-empty tuple has empty shrinks.
+            let empty_t = tuple((singleton(1u8), singleton(2u8)));
+            assert!(empty_t.shrinks.iter().next().is_none());
+
+            // Arity 12 tuple and product produce exact first-level alternatives.
+            let t12 = tuple((
+                integer(0u8, 1),
+                singleton(0u8),
+                integer(0u8, 1),
+                singleton(0u8),
+                singleton(0u8),
+                singleton(0u8),
+                singleton(0u8),
+                singleton(0u8),
+                singleton(0u8),
+                singleton(0u8),
+                singleton(0u8),
+                integer(0u8, 2),
+            ));
+            let t12_heads: Vec<_> =
+                t12.shrinks.iter().map(|d| d.head).collect();
+            assert_eq!(t12_heads.len(), 4);
+            assert_eq!(t12_heads[0].0, 0);
+            assert_eq!(t12_heads[1].2, 0);
+            assert_eq!(t12_heads[2].11, 0);
+            assert_eq!(t12_heads[3].11, 1);
+
+            let p12 = product((
+                integer(0u8, 2),
+                singleton(0u8),
+                integer(0u8, 1),
+                singleton(0u8),
+                singleton(0u8),
+                singleton(0u8),
+                singleton(0u8),
+                singleton(0u8),
+                singleton(0u8),
+                singleton(0u8),
+                singleton(0u8),
+                integer(0u8, 2),
+            ));
+            let p12_heads: Vec<_> =
+                p12.shrinks.iter().map(|d| d.head).collect();
+            assert_eq!(p12_heads.len(), 5);
+            // Round-robin: first from dim 0 (0), dim 2 (0), dim 11 (0), then second from dim 0 (1), dim 11 (1).
+            assert_eq!(p12_heads[0].0, 0);
+            assert_eq!(p12_heads[1].2, 0);
+            assert_eq!(p12_heads[2].11, 0);
+            assert_eq!(p12_heads[3].0, 1);
+            assert_eq!(p12_heads[4].11, 1);
+        }
+
+        #[test]
+        fn long_ascii_and_unicode_strings_match_reference() {
+            let unicode = "αβγδεζηθικλμνξοπρστυφχψωé😀🎉🔥🚀🦀".to_string();
+            for min_len in [0, 1, 5, 29, 30, 31] {
+                let got = string(unicode.clone(), min_len);
+                let expected = ref_long_string(unicode.clone(), min_len);
+                assert!(same_tree(&got, &expected, 2, 24));
+                assert_eq!(
+                    first_failing(got, |s| s.contains('é')),
+                    first_failing(expected, |s| s.contains('é'))
+                );
+            }
+
+            let spec = prop(
+                "long string shrink matches reference",
+                generate::tuples((
+                    generate::bounded_strings(20, 64, DEFAULT_ALPHABET),
+                    generate::int_range(0usize, 8),
+                )),
+                |(s, min_len)| {
+                    same_tree(
+                        &string(s.clone(), min_len),
+                        &ref_long_string(s, min_len),
+                        2,
+                        16,
+                    )
+                },
+            )
+            .attempts(40);
+            check_with_seed(spec, 0x2222_0003);
+        }
+
+        #[test]
+        fn map_filter_unfold_and_options_match_reference() {
+            let calls = Rc::new(Cell::new(0));
+            let c = Rc::clone(&calls);
+            let trim: Trimmer<i32> = Rc::new(move |&n| {
+                c.set(c.get() + 1);
+                if n > 0 {
+                    Stream::singleton(n - 1)
+                } else {
+                    Stream::empty()
+                }
+            });
+            let u = unfold(3, &[trim]);
+            let mut it = u.shrinks.iter();
+            assert_eq!(calls.get(), 0);
+            assert_eq!(it.next().unwrap().head, 2);
+            assert_eq!(calls.get(), 1);
+
+            let spec = prop(
+                "map and filter preserve shrink trees",
+                generate::int_range(0i32, 100),
+                |n| {
+                    let mapped = integer(0, n).map(|x| x.wrapping_mul(3));
+                    let expected_heads: Vec<_> = integer(0, n)
+                        .shrinks
+                        .iter()
+                        .map(|c| c.head.wrapping_mul(3))
+                        .collect();
+                    let got_heads: Vec<_> =
+                        mapped.shrinks.iter().map(|c| c.head).collect();
+                    let filtered_ok = filter(integer(0, n * 2), |x| x % 2 == 0)
+                        .is_some_and(|d| {
+                            d.shrinks.iter().all(|c| c.head % 2 == 0)
+                        });
+                    got_heads == expected_heads && filtered_ok
+                },
+            )
+            .attempts(60);
+            check_with_seed(spec, 0x2222_0004);
+        }
+    }
 }
