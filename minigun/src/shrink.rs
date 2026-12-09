@@ -220,12 +220,18 @@ pub fn chunk_removals(
     })
 }
 
+fn boolean_true_iter(
+    _data: [u64; 3],
+) -> Box<dyn Iterator<Item = Dissection<bool>>> {
+    Box::new(std::iter::once(singleton(false)))
+}
+
 /// The dissection of a boolean: `true` shrinks to `false`, and `false`
 /// does not shrink.
 #[must_use]
 pub fn boolean(value: bool) -> Dissection<bool> {
     if value {
-        prepend(true, singleton(false))
+        Dissection::new(true, Stream::inline([0; 3], boolean_true_iter))
     } else {
         singleton(false)
     }
@@ -245,12 +251,20 @@ pub fn boolean(value: bool) -> Dissection<bool> {
 /// target and value of any width, `MIN` and `MAX` included, shrink
 /// without overflow.
 pub fn integer<T: Integer>(target: T, value: T) -> Dissection<T> {
+    if const { std::mem::size_of::<T>() <= 8 } {
+        return integer_node_u64(
+            target.to_u64_offset(),
+            value.to_u64_offset(),
+            true,
+        );
+    }
     let target = target.to_offset();
     integer_node(target, target, value.to_offset(), true)
 }
 
 /// The midpoint from `previous` toward `value`, truncated toward
 /// `previous`.
+#[inline]
 fn halfway(previous: u128, value: u128) -> u128 {
     if value >= previous {
         previous + (value - previous) / 2
@@ -259,7 +273,90 @@ fn halfway(previous: u128, value: u128) -> u128 {
     }
 }
 
-/// A node of an integer shrink tree, in offsets. `bound` is the
+/// 64-bit midpoint from `previous` toward `value`, truncated toward
+/// `previous`.
+#[inline]
+fn halfway_u64(previous: u64, value: u64) -> u64 {
+    if value >= previous {
+        previous + (value - previous) / 2
+    } else {
+        previous - (previous - value) / 2
+    }
+}
+
+struct IntIter64<T: Integer> {
+    previous: u64,
+    value: u64,
+    target_pending: bool,
+    _marker: std::marker::PhantomData<T>,
+}
+
+impl<T: Integer> Iterator for IntIter64<T> {
+    type Item = Dissection<T>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.target_pending {
+            self.target_pending = false;
+            return Some(singleton(T::from_u64_offset(self.previous)));
+        }
+        let candidate = halfway_u64(self.previous, self.value);
+        if candidate == self.previous {
+            return None;
+        }
+        let child = integer_node_u64(self.previous, candidate, false);
+        self.previous = candidate;
+        Some(child)
+    }
+}
+
+fn integer_root_iter<T: Integer>(
+    data: [u64; 3],
+) -> Box<dyn Iterator<Item = Dissection<T>>> {
+    Box::new(IntIter64 {
+        previous: data[0],
+        value: data[1],
+        target_pending: true,
+        _marker: std::marker::PhantomData,
+    })
+}
+
+fn integer_child_iter<T: Integer>(
+    data: [u64; 3],
+) -> Box<dyn Iterator<Item = Dissection<T>>> {
+    Box::new(IntIter64 {
+        previous: data[0],
+        value: data[1],
+        target_pending: false,
+        _marker: std::marker::PhantomData,
+    })
+}
+
+/// Zero-allocation inline integer shrink node for types at most 64 bits wide.
+///
+/// When `from_target` is `true`, `bound == target`; when `false`, `target` is
+/// never read, so `[bound, value]` suffices for every node in the tree.
+#[inline]
+fn integer_node_u64<T: Integer>(
+    bound: u64,
+    value: u64,
+    from_target: bool,
+) -> Dissection<T> {
+    let target_pending = from_target && value != bound;
+    if !target_pending && halfway_u64(bound, value) == bound {
+        return singleton(T::from_u64_offset(value));
+    }
+    let make = if target_pending {
+        integer_root_iter::<T>
+    } else {
+        integer_child_iter::<T>
+    };
+    Dissection::new(
+        T::from_u64_offset(value),
+        Stream::inline([bound, value, 0], make),
+    )
+}
+
+/// A node of a 128-bit integer shrink tree, in offsets. `bound` is the
 /// alternative offered before `value`, or the target at the root; the
 /// alternatives of `value` lie strictly between the two.
 fn integer_node<T: Integer>(
@@ -322,6 +419,7 @@ pub fn floating<F: Float>(target: F, value: F) -> Dissection<F> {
 }
 
 /// Whether `candidate` is strictly closer to `target` than `value` is.
+#[inline]
 fn closer<F: Float>(target: F, candidate: F, value: F) -> bool {
     (candidate.to_f64() - target.to_f64()).abs()
         < (value.to_f64() - target.to_f64()).abs()
@@ -329,16 +427,105 @@ fn closer<F: Float>(target: F, candidate: F, value: F) -> bool {
 
 /// Whether `candidate` differs from `target` and lies on `value`'s side
 /// of it.
+#[inline]
 fn same_side<F: Float>(target: F, candidate: F, value: F) -> bool {
     candidate != target && (candidate > target) == (value > target)
 }
 
 /// Whether `a` and `b` differ by at most the float resolution, relative
 /// to the larger magnitude: Python's `math.isclose` with `rel_tol` only.
+#[inline]
 #[allow(clippy::float_cmp)]
 fn is_close<F: Float>(a: F, b: F) -> bool {
     let (a, b) = (a.to_f64(), b.to_f64());
     a == b || (a - b).abs() <= FLOAT_RESOLUTION * a.abs().max(b.abs())
+}
+
+struct FloatIter<F: Float> {
+    target: F,
+    bound: F,
+    previous: F,
+    value: F,
+    // 0: yield target, 1: check truncation, 2: halve, 3: done.
+    stage: u8,
+}
+
+impl<F: Float> Iterator for FloatIter<F> {
+    type Item = Dissection<F>;
+
+    #[allow(clippy::float_cmp)]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.stage == 0 {
+            self.stage = 1;
+            return Some(singleton(self.target));
+        }
+        if self.stage == 1 {
+            self.stage = 2;
+            // Python's float(math.trunc(x)) is +0.0 for -1 < x < 0.
+            let truncated = self.value.trunc() + F::ZERO;
+            if truncated != self.value
+                && same_side(self.target, truncated, self.value)
+                && closer(self.target, truncated, self.value)
+                && closer(self.target, self.bound, truncated)
+            {
+                let child =
+                    float_node(self.target, self.bound, truncated, false);
+                self.previous = truncated;
+                return Some(child);
+            }
+        }
+        if self.stage == 2 {
+            let candidate =
+                self.previous + (self.value - self.previous) / F::TWO;
+            if candidate == self.previous
+                || !closer(self.target, candidate, self.value)
+                || is_close(candidate, self.value)
+            {
+                self.stage = 3;
+                return None;
+            }
+            let child =
+                float_node(self.target, self.previous, candidate, false);
+            self.previous = candidate;
+            return Some(child);
+        }
+        None
+    }
+}
+
+fn float_nonfinite_iter<F: Float>(
+    data: [u64; 3],
+) -> Box<dyn Iterator<Item = Dissection<F>>> {
+    Box::new(std::iter::once(singleton(F::from_bits_u64(data[0]))))
+}
+
+fn float_root_iter<F: Float>(
+    data: [u64; 3],
+) -> Box<dyn Iterator<Item = Dissection<F>>> {
+    let target = F::from_bits_u64(data[0]);
+    let value = F::from_bits_u64(data[1]);
+    Box::new(FloatIter {
+        target,
+        bound: target,
+        previous: target,
+        value,
+        stage: 0,
+    })
+}
+
+fn float_child_iter<F: Float>(
+    data: [u64; 3],
+) -> Box<dyn Iterator<Item = Dissection<F>>> {
+    let target = F::from_bits_u64(data[0]);
+    let bound = F::from_bits_u64(data[1]);
+    let value = F::from_bits_u64(data[2]);
+    Box::new(FloatIter {
+        target,
+        bound,
+        previous: bound,
+        value,
+        stage: 1,
+    })
 }
 
 /// A node of a float shrink tree; as [`integer_node`], `bound` is the
@@ -350,45 +537,121 @@ fn float_node<F: Float>(
     value: F,
     from_target: bool,
 ) -> Dissection<F> {
-    let shrinks = Stream::new(move || {
-        let mut children: Box<dyn Iterator<Item = Dissection<F>>> =
-            Box::new(std::iter::empty());
-        if value == target {
-            return children;
-        }
-        if !value.is_finite() {
-            return Box::new(std::iter::once(singleton(target)));
-        }
-        if from_target {
-            children = Box::new(std::iter::once(singleton(target)));
-        }
-        let mut previous = bound;
-        // Python's float(math.trunc(x)) is +0.0 for -1 < x < 0.
-        let truncated = value.trunc() + F::ZERO;
-        if truncated != value
-            && same_side(target, truncated, value)
-            && closer(target, truncated, value)
-            && closer(target, bound, truncated)
-        {
-            let child = float_node(target, bound, truncated, false);
-            children = Box::new(children.chain(std::iter::once(child)));
-            previous = truncated;
-        }
-        let halving = std::iter::from_fn(move || {
-            let candidate = previous + (value - previous) / F::TWO;
-            if candidate == previous
-                || !closer(target, candidate, value)
-                || is_close(candidate, value)
-            {
-                return None;
-            }
-            let child = float_node(target, previous, candidate, false);
-            previous = candidate;
-            Some(child)
-        });
-        Box::new(children.chain(halving))
-    });
+    if value == target {
+        return singleton(value);
+    }
+    if !value.is_finite() {
+        return Dissection::new(
+            value,
+            Stream::inline(
+                [target.to_bits_u64(), 0, 0],
+                float_nonfinite_iter::<F>,
+            ),
+        );
+    }
+    let shrinks = if from_target {
+        Stream::inline(
+            [target.to_bits_u64(), value.to_bits_u64(), 0],
+            float_root_iter::<F>,
+        )
+    } else {
+        Stream::inline(
+            [
+                target.to_bits_u64(),
+                bound.to_bits_u64(),
+                value.to_bits_u64(),
+            ],
+            float_child_iter::<F>,
+        )
+    };
     Dissection::new(value, shrinks)
+}
+
+/// Maximum UTF-8 byte length packed inline into [`Stream::inline`] (24 bytes
+/// minus 1 byte for length and 1 byte for `min_length`).
+const INLINE_STRING_MAX_BYTES: usize = 22;
+
+struct InlineStringIter {
+    bytes: [u8; INLINE_STRING_MAX_BYTES],
+    char_offsets: [u8; INLINE_STRING_MAX_BYTES + 1],
+    char_count: usize,
+    min_length: usize,
+    size: usize,
+    start: usize,
+}
+
+impl Iterator for InlineStringIter {
+    type Item = Dissection<String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.size >= 1 {
+            if self.start + self.size <= self.char_count {
+                let start = self.start;
+                let end = start + self.size;
+                self.start += self.size;
+                let start_byte = usize::from(self.char_offsets[start]);
+                let end_byte = usize::from(self.char_offsets[end]);
+                let total_bytes =
+                    usize::from(self.char_offsets[self.char_count]);
+                let text = std::str::from_utf8(&self.bytes[..total_bytes])
+                    .expect("packed string is valid UTF-8");
+                let mut shrunk = String::with_capacity(
+                    total_bytes - (end_byte - start_byte),
+                );
+                shrunk.push_str(&text[..start_byte]);
+                shrunk.push_str(&text[end_byte..]);
+                return Some(string(shrunk, self.min_length));
+            }
+            self.size /= 2;
+            self.start = 0;
+        }
+        None
+    }
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn pack_inline_string(value: &str, min_length: usize) -> [u64; 3] {
+    let mut buf = [0u8; 24];
+    buf[0] = value.len() as u8;
+    buf[1] = min_length as u8;
+    buf[2..2 + value.len()].copy_from_slice(value.as_bytes());
+    [
+        u64::from_ne_bytes(buf[0..8].try_into().expect("8 bytes")),
+        u64::from_ne_bytes(buf[8..16].try_into().expect("8 bytes")),
+        u64::from_ne_bytes(buf[16..24].try_into().expect("8 bytes")),
+    ]
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn string_inline_iter(
+    data: [u64; 3],
+) -> Box<dyn Iterator<Item = Dissection<String>>> {
+    let mut buf = [0u8; 24];
+    buf[0..8].copy_from_slice(&data[0].to_ne_bytes());
+    buf[8..16].copy_from_slice(&data[1].to_ne_bytes());
+    buf[16..24].copy_from_slice(&data[2].to_ne_bytes());
+    let byte_len = usize::from(buf[0]);
+    let min_length = usize::from(buf[1]);
+    let mut bytes = [0u8; INLINE_STRING_MAX_BYTES];
+    bytes[..byte_len].copy_from_slice(&buf[2..2 + byte_len]);
+    let text = std::str::from_utf8(&bytes[..byte_len])
+        .expect("packed string is valid UTF-8");
+    let mut char_offsets = [0u8; INLINE_STRING_MAX_BYTES + 1];
+    let mut char_count = 0usize;
+    for (idx, _) in text.char_indices() {
+        char_offsets[char_count] = idx as u8;
+        char_count += 1;
+    }
+    char_offsets[char_count] = byte_len as u8;
+    let removable = char_count.saturating_sub(min_length);
+    Box::new(InlineStringIter {
+        bytes,
+        char_offsets,
+        char_count,
+        min_length,
+        size: char_count.min(removable),
+        start: 0,
+    })
 }
 
 /// The dissection of a string that shrinks by removing chunks of
@@ -407,8 +670,17 @@ fn float_node<F: Float>(
 /// ```
 #[must_use]
 pub fn string(value: String, min_length: usize) -> Dissection<String> {
-    if value.len() <= min_length {
+    if value.len() <= min_length || value.chars().count() <= min_length {
         return singleton(value);
+    }
+    if value.len() <= INLINE_STRING_MAX_BYTES
+        && u8::try_from(min_length).is_ok()
+    {
+        let data = pack_inline_string(&value, min_length);
+        return Dissection::new(
+            value,
+            Stream::inline(data, string_inline_iter),
+        );
     }
     let parent: Rc<str> = Rc::from(value.as_str());
     let shrinks = Stream::new(move || {

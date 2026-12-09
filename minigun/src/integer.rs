@@ -8,8 +8,14 @@
 
 use std::fmt::Debug;
 
-mod sealed {
-    pub trait Sealed {}
+pub(crate) mod sealed {
+    pub trait Sealed: Copy {
+        /// Order-preserving offset into `u64` for types at most 64 bits wide.
+        fn to_u64_offset(self) -> u64;
+
+        /// Inverse of [`to_u64_offset`](Self::to_u64_offset).
+        fn from_u64_offset(offset: u64) -> Self;
+    }
 }
 
 /// A primitive integer type: `u8` to `u128`, `i8` to `i128`, `usize` and
@@ -41,7 +47,21 @@ pub trait Integer: Copy + Ord + Debug + 'static + sealed::Sealed {
 
 macro_rules! unsigned {
     ($($t:ty),*) => {$(
-        impl sealed::Sealed for $t {}
+        impl sealed::Sealed for $t {
+            #[inline]
+            #[allow(clippy::cast_lossless, clippy::cast_possible_truncation)]
+            fn to_u64_offset(self) -> u64 {
+                debug_assert!(std::mem::size_of::<Self>() <= 8);
+                self as u64
+            }
+
+            #[inline]
+            #[allow(clippy::cast_lossless, clippy::cast_possible_truncation)]
+            fn from_u64_offset(offset: u64) -> Self {
+                debug_assert!(std::mem::size_of::<Self>() <= 8);
+                offset as $t
+            }
+        }
 
         impl Integer for $t {
             const MIN: Self = <$t>::MIN;
@@ -71,9 +91,35 @@ macro_rules! unsigned {
 /// `0..=u128::MAX` in order.
 const SIGN: u128 = 1 << 127;
 
+/// The sign bit of `i64`: flipping it maps `i64::MIN..=i64::MAX` (and any
+/// sign-extended narrower signed type) onto `0..=u64::MAX` in order.
+const SIGN64: u64 = 1 << 63;
+
 macro_rules! signed {
     ($($t:ty),*) => {$(
-        impl sealed::Sealed for $t {}
+        impl sealed::Sealed for $t {
+            #[inline]
+            #[allow(
+                clippy::cast_lossless,
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss
+            )]
+            fn to_u64_offset(self) -> u64 {
+                debug_assert!(std::mem::size_of::<Self>() <= 8);
+                (self as i64 as u64) ^ SIGN64
+            }
+
+            #[inline]
+            #[allow(
+                clippy::cast_lossless,
+                clippy::cast_possible_truncation,
+                clippy::cast_possible_wrap
+            )]
+            fn from_u64_offset(offset: u64) -> Self {
+                debug_assert!(std::mem::size_of::<Self>() <= 8);
+                ((offset ^ SIGN64) as i64) as $t
+            }
+        }
 
         impl Integer for $t {
             const MIN: Self = <$t>::MIN;

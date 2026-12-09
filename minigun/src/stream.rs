@@ -27,18 +27,39 @@ use std::rc::Rc;
 
 type Iterate<T> = Rc<dyn Fn() -> Box<dyn Iterator<Item = T>>>;
 
+/// Internal representation of a [`Stream`].
+///
+/// Primitive shrinkers (integers, floats, booleans, short strings) pack their
+/// small state inline with a function pointer to avoid allocating an `Rc`
+/// closure on every drawn value.
+enum Repr<T> {
+    Empty,
+    Inline {
+        data: [u64; 3],
+        make: fn([u64; 3]) -> Box<dyn Iterator<Item = T>>,
+    },
+    Shared(Iterate<T>),
+}
+
 /// A lazy, re-traversable sequence of values of type `T`.
 ///
 /// Cloning a stream is cheap: clones share the function that makes
 /// iterators.
 pub struct Stream<T> {
-    iterate: Option<Iterate<T>>,
+    repr: Repr<T>,
 }
 
 impl<T> Clone for Stream<T> {
     fn clone(&self) -> Self {
         Stream {
-            iterate: self.iterate.as_ref().map(Rc::clone),
+            repr: match &self.repr {
+                Repr::Empty => Repr::Empty,
+                Repr::Inline { data, make } => Repr::Inline {
+                    data: *data,
+                    make: *make,
+                },
+                Repr::Shared(iterate) => Repr::Shared(Rc::clone(iterate)),
+            },
         }
     }
 }
@@ -56,19 +77,30 @@ impl<T: 'static> Stream<T> {
         I: Iterator<Item = T> + 'static,
     {
         Stream {
-            iterate: Some(Rc::new(move || Box::new(iterate()))),
+            repr: Repr::Shared(Rc::new(move || Box::new(iterate()))),
+        }
+    }
+
+    /// A zero-allocation stream backed by up to 24 bytes of inline state and
+    /// a static iterator factory function.
+    pub(crate) fn inline(
+        data: [u64; 3],
+        make: fn([u64; 3]) -> Box<dyn Iterator<Item = T>>,
+    ) -> Stream<T> {
+        Stream {
+            repr: Repr::Inline { data, make },
         }
     }
 
     /// A stream with no values.
     #[must_use]
     pub fn empty() -> Stream<T> {
-        Stream { iterate: None }
+        Stream { repr: Repr::Empty }
     }
 
     /// Whether this stream is known to be empty (constructed via [`Stream::empty`]).
     pub(crate) fn is_known_empty(&self) -> bool {
-        self.iterate.is_none()
+        matches!(self.repr, Repr::Empty)
     }
 
     /// A stream of exactly one value.
@@ -123,9 +155,10 @@ impl<T: 'static> Stream<T> {
 
     /// A fresh iterator over the stream's values.
     pub fn iter(&self) -> Box<dyn Iterator<Item = T>> {
-        match &self.iterate {
-            Some(iterate) => iterate(),
-            None => Box::new(std::iter::empty()),
+        match &self.repr {
+            Repr::Empty => Box::new(std::iter::empty()),
+            Repr::Inline { data, make } => make(*data),
+            Repr::Shared(iterate) => iterate(),
         }
     }
 

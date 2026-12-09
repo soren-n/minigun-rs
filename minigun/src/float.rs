@@ -9,8 +9,11 @@
 use std::fmt::Debug;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
-mod sealed {
-    pub trait Sealed {}
+pub(crate) mod sealed {
+    pub trait Sealed: Copy {
+        fn to_bits_u64(self) -> u64;
+        fn from_bits_u64(bits: u64) -> Self;
+    }
 }
 
 /// A primitive float type: `f32` or `f64`.
@@ -55,7 +58,17 @@ pub trait Float:
     fn trunc(self) -> Self;
 }
 
-impl sealed::Sealed for f64 {}
+impl sealed::Sealed for f64 {
+    #[inline]
+    fn to_bits_u64(self) -> u64 {
+        self.to_bits()
+    }
+
+    #[inline]
+    fn from_bits_u64(bits: u64) -> Self {
+        f64::from_bits(bits)
+    }
+}
 
 impl Float for f64 {
     const ZERO: Self = 0.0;
@@ -80,7 +93,18 @@ impl Float for f64 {
     }
 }
 
-impl sealed::Sealed for f32 {}
+impl sealed::Sealed for f32 {
+    #[inline]
+    fn to_bits_u64(self) -> u64 {
+        u64::from(self.to_bits())
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn from_bits_u64(bits: u64) -> Self {
+        f32::from_bits(bits as u32)
+    }
+}
 
 impl Float for f32 {
     const ZERO: Self = 0.0;
