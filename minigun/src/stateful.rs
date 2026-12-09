@@ -67,7 +67,8 @@
 //! draws and shrinks, not tested cases. Inside the law, in [`Program::run`]
 //! and [`Program::models`], a panic is a failure as usual.
 
-use std::any::Any;
+use std::any::{Any, TypeId};
+use std::cell::RefCell;
 use std::fmt::{self, Debug};
 use std::rc::Rc;
 
@@ -75,7 +76,7 @@ use crate::cardinality::Cardinality;
 use crate::generate::Generator;
 use crate::rng::Rng;
 use crate::shrink::{Dissection, chunk_removals};
-use crate::stream::Stream;
+use crate::stream::{Source, Stream};
 
 /// The usual bound on a program's steps for [`programs`], minigun-py's
 /// default.
@@ -269,11 +270,24 @@ trait Erased<M, S> {
     fn name(&self) -> &str;
     /// The generator of its steps in the model, or `None` when it cannot
     /// run there.
+    #[cfg(test)]
     fn steps_in(&self, model: &M) -> Option<Generator<Step<M, S>>>;
+    /// Draw a step that meets its precondition in `model`, advancing `rng`
+    /// identically to sampling `steps_in(model)` without building a mapped
+    /// generator per try or wrapping rejected arguments.
+    fn draw_step(
+        &self,
+        model: &M,
+        rng: &mut Rng,
+    ) -> Option<Dissection<Step<M, S>>>;
 }
 
 /// A command's functions, shared by the machine and the steps drawn.
-struct Shared<M, S, A, R>(Rc<Functions<M, S, A, R>>);
+struct Shared<M, S, A, R> {
+    functions: Rc<Functions<M, S, A, R>>,
+    wrap: Rc<dyn Fn(A) -> Step<M, S>>,
+    unit_step: RefCell<Option<Step<M, S>>>,
+}
 
 impl<M, S, A, R> Erased<M, S> for Shared<M, S, A, R>
 where
@@ -283,18 +297,37 @@ where
     R: Debug + 'static,
 {
     fn name(&self) -> &str {
-        &self.0.name
+        &self.functions.name
     }
 
+    #[cfg(test)]
     fn steps_in(&self, model: &M) -> Option<Generator<Step<M, S>>> {
-        let generator = (self.0.arguments)(model)?;
-        let functions = Rc::clone(&self.0);
-        Some(generator.map(move |arguments| Step {
-            step: Rc::new(Typed {
-                functions: Rc::clone(&functions),
-                arguments,
-            }),
-        }))
+        let generator = (self.functions.arguments)(model)?;
+        let wrap = Rc::clone(&self.wrap);
+        Some(generator.map(move |arguments| wrap(arguments)))
+    }
+
+    fn draw_step(
+        &self,
+        model: &M,
+        rng: &mut Rng,
+    ) -> Option<Dissection<Step<M, S>>> {
+        let generator = (self.functions.arguments)(model)?;
+        let dissection = generator.sample(rng)?;
+        if !(self.functions.precondition)(model, &dissection.head) {
+            return None;
+        }
+        if TypeId::of::<A>() == TypeId::of::<()>()
+            && dissection.shrinks.is_known_empty()
+        {
+            let step = self
+                .unit_step
+                .borrow_mut()
+                .get_or_insert_with(|| (self.wrap)(dissection.head))
+                .clone();
+            return Some(Dissection::new(step, Stream::empty()));
+        }
+        Some(crate::shrink::map_rc(dissection, &self.wrap))
     }
 }
 
@@ -409,8 +442,20 @@ impl<M, S> Machine<M, S> {
             self.commands.iter().all(|other| other.name() != name),
             "Commands of a machine need distinct names; repeated: {name}"
         );
-        self.commands
-            .push(Rc::new(Shared(Rc::new(command.functions))));
+        let functions = Rc::new(command.functions);
+        let wrap_functions = Rc::clone(&functions);
+        let wrap: Rc<dyn Fn(A) -> Step<M, S>> =
+            Rc::new(move |arguments| Step {
+                step: Rc::new(Typed {
+                    functions: Rc::clone(&wrap_functions),
+                    arguments,
+                }),
+            });
+        self.commands.push(Rc::new(Shared {
+            functions,
+            wrap,
+            unit_step: RefCell::new(None),
+        }));
         self
     }
 
@@ -680,7 +725,8 @@ impl<M: Clone, S> Program<M, S> {
     #[must_use]
     pub fn models(&self) -> Vec<M> {
         let mut model = self.machine.initial.clone();
-        let mut models = vec![model.clone()];
+        let mut models = Vec::with_capacity(self.steps.len() + 1);
+        models.push(model.clone());
         for step in &self.steps {
             model = step.next_state(&model);
             models.push(model.clone());
@@ -727,6 +773,7 @@ impl<M: Clone + Debug, S> Program<M, S> {
 
 /// Whether every step meets its precondition, replaying the model from
 /// `initial`.
+#[cfg(test)]
 fn valid<M: Clone, S>(initial: &M, steps: &[Dissection<Step<M, S>>]) -> bool {
     let mut model = initial.clone();
     for step in steps {
@@ -738,45 +785,211 @@ fn valid<M: Clone, S>(initial: &M, steps: &[Dissection<Step<M, S>>]) -> bool {
     true
 }
 
+/// Whether `steps` with `start..end` removed meets every precondition,
+/// replaying the model from `initial` without allocating a candidate vector.
+fn valid_without<M: Clone, S>(
+    initial: &M,
+    steps: &[Dissection<Step<M, S>>],
+    start: usize,
+    end: usize,
+) -> bool {
+    let mut model = initial.clone();
+    for step in steps[..start].iter().chain(&steps[end..]) {
+        if !step.head.meets_precondition(&model) {
+            return false;
+        }
+        model = step.head.next_state(&model);
+    }
+    true
+}
+
+/// Whether `steps` with `index` replaced by `replacement` meets every
+/// precondition, replaying the model from `initial` without allocating.
+fn valid_replaced<M: Clone, S>(
+    initial: &M,
+    steps: &[Dissection<Step<M, S>>],
+    index: usize,
+    replacement: &Step<M, S>,
+) -> bool {
+    let mut model = initial.clone();
+    for (i, step) in steps.iter().enumerate() {
+        let head = if i == index { replacement } else { &step.head };
+        if !head.meets_precondition(&model) {
+            return false;
+        }
+        model = head.next_state(&model);
+    }
+    true
+}
+
+struct ProgramSource<M, S> {
+    machine: Rc<Machine<M, S>>,
+    steps: Vec<Dissection<Step<M, S>>>,
+}
+
+struct RemovedProgramSource<M, S> {
+    parent: Rc<ProgramSource<M, S>>,
+    start: usize,
+    end: usize,
+}
+
+impl<M: Clone + 'static, S: 'static> Source<Dissection<Program<M, S>>>
+    for RemovedProgramSource<M, S>
+{
+    fn iter(
+        self: Rc<Self>,
+    ) -> Box<dyn Iterator<Item = Dissection<Program<M, S>>>> {
+        let remaining = self.parent.steps.len() - (self.end - self.start);
+        let mut candidate = Vec::with_capacity(remaining);
+        candidate.extend_from_slice(&self.parent.steps[..self.start]);
+        candidate.extend_from_slice(&self.parent.steps[self.end..]);
+        Rc::new(ProgramSource {
+            machine: Rc::clone(&self.parent.machine),
+            steps: candidate,
+        })
+        .iter()
+    }
+}
+
+struct ReplacedProgramSource<M, S> {
+    parent: Rc<ProgramSource<M, S>>,
+    index: usize,
+    child: Dissection<Step<M, S>>,
+}
+
+impl<M: Clone + 'static, S: 'static> Source<Dissection<Program<M, S>>>
+    for ReplacedProgramSource<M, S>
+{
+    fn iter(
+        self: Rc<Self>,
+    ) -> Box<dyn Iterator<Item = Dissection<Program<M, S>>>> {
+        let mut candidate = self.parent.steps.clone();
+        candidate[self.index] = self.child.clone();
+        Rc::new(ProgramSource {
+            machine: Rc::clone(&self.parent.machine),
+            steps: candidate,
+        })
+        .iter()
+    }
+}
+
+impl<M: Clone + 'static, S: 'static> Source<Dissection<Program<M, S>>>
+    for ProgramSource<M, S>
+{
+    fn iter(
+        self: Rc<Self>,
+    ) -> Box<dyn Iterator<Item = Dissection<Program<M, S>>>> {
+        let length = self.steps.len();
+        let removed_src = Rc::clone(&self);
+        let removals =
+            chunk_removals(length, length).filter_map(move |(start, end)| {
+                if !valid_without(
+                    &removed_src.machine.initial,
+                    &removed_src.steps,
+                    start,
+                    end,
+                ) {
+                    return None;
+                }
+                let remaining = length - (end - start);
+                if remaining == 0 {
+                    return Some(Dissection::new(
+                        Program {
+                            machine: Rc::clone(&removed_src.machine),
+                            steps: Vec::new(),
+                        },
+                        Stream::empty(),
+                    ));
+                }
+                let mut steps = Vec::with_capacity(remaining);
+                steps.extend(
+                    removed_src.steps[..start]
+                        .iter()
+                        .chain(&removed_src.steps[end..])
+                        .map(|s| s.head.clone()),
+                );
+                let program = Program {
+                    machine: Rc::clone(&removed_src.machine),
+                    steps,
+                };
+                let shrinks =
+                    Stream::from_source(Rc::new(RemovedProgramSource {
+                        parent: Rc::clone(&removed_src),
+                        start,
+                        end,
+                    }));
+                Some(Dissection::new(program, shrinks))
+            });
+        let arg_src = self;
+        let arguments =
+            (0..length).flat_map(move |index| {
+                if arg_src.steps[index].shrinks.is_known_empty() {
+                    return None.into_iter().flatten();
+                }
+                let parent = Rc::clone(&arg_src);
+                Some(arg_src.steps[index].shrinks.iter().filter_map(
+                    move |child| {
+                        if !valid_replaced(
+                            &parent.machine.initial,
+                            &parent.steps,
+                            index,
+                            &child.head,
+                        ) {
+                            return None;
+                        }
+                        let mut steps = Vec::with_capacity(parent.steps.len());
+                        for (i, step) in parent.steps.iter().enumerate() {
+                            if i == index {
+                                steps.push(child.head.clone());
+                            } else {
+                                steps.push(step.head.clone());
+                            }
+                        }
+                        let program = Program {
+                            machine: Rc::clone(&parent.machine),
+                            steps,
+                        };
+                        let shrinks = Stream::from_source(Rc::new(
+                            ReplacedProgramSource {
+                                parent: Rc::clone(&parent),
+                                index,
+                                child,
+                            },
+                        ));
+                        Some(Dissection::new(program, shrinks))
+                    },
+                ))
+                .into_iter()
+                .flatten()
+            });
+        Box::new(removals.chain(arguments))
+    }
+}
+
 /// The dissection of the program of `steps`: its shrinks remove chunks
 /// of steps, largest first, then shrink each step's arguments in order,
 /// keeping the valid candidates.
 fn node<M: Clone + 'static, S: 'static>(
     machine: &Rc<Machine<M, S>>,
-    steps: Rc<Vec<Dissection<Step<M, S>>>>,
+    steps: Vec<Dissection<Step<M, S>>>,
 ) -> Dissection<Program<M, S>> {
+    if steps.is_empty() {
+        return Dissection::new(
+            Program {
+                machine: Rc::clone(machine),
+                steps: Vec::new(),
+            },
+            Stream::empty(),
+        );
+    }
     let program = Program {
         machine: Rc::clone(machine),
         steps: steps.iter().map(|step| step.head.clone()).collect(),
     };
-    let machine = Rc::clone(machine);
-    let shrinks = Stream::new(move || {
-        let length = steps.len();
-        let removed = Rc::clone(&steps);
-        let removals =
-            chunk_removals(length, length).map(move |(start, end)| {
-                let mut candidate = removed[..start].to_vec();
-                candidate.extend_from_slice(&removed[end..]);
-                candidate
-            });
-        let shrunk = Rc::clone(&steps);
-        let arguments = (0..length).flat_map(move |index| {
-            let steps = Rc::clone(&shrunk);
-            shrunk[index].shrinks.iter().map(move |child| {
-                let mut candidate = steps.to_vec();
-                candidate[index] = child;
-                candidate
-            })
-        });
-        let machine = Rc::clone(&machine);
-        removals
-            .chain(arguments)
-            .filter({
-                let machine = Rc::clone(&machine);
-                move |candidate| valid(&machine.initial, candidate)
-            })
-            .map(move |candidate| node(&machine, Rc::new(candidate)))
-    });
+    let shrinks = Stream::from_source(Rc::new(ProgramSource {
+        machine: Rc::clone(machine),
+        steps,
+    }));
     Dissection::new(program, shrinks)
 }
 
@@ -789,12 +1002,7 @@ fn draw_step<M: 'static, S: 'static>(
 ) -> Option<Dissection<Step<M, S>>> {
     for _ in 0..TRIES_PER_COMMAND * machine.commands.len() {
         let command = rng.choice(&machine.commands);
-        let Some(generator) = command.steps_in(model) else {
-            continue;
-        };
-        if let Some(step) = generator.sample(rng)
-            && step.head.meets_precondition(model)
-        {
+        if let Some(step) = command.draw_step(model, rng) {
             return Some(step);
         }
     }
@@ -839,8 +1047,17 @@ where
     };
     Generator::new(cardinality, move |rng| {
         let length = rng.draw_int(0, max_steps);
+        if length == 0 {
+            return Some(Dissection::new(
+                Program {
+                    machine: Rc::clone(&machine),
+                    steps: Vec::new(),
+                },
+                Stream::empty(),
+            ));
+        }
         let mut model = machine.initial.clone();
-        let mut drawn = Vec::new();
+        let mut drawn = Vec::with_capacity(length);
         for _ in 0..length {
             let Some(step) = draw_step(rng, &machine, &model) else {
                 break;
@@ -848,7 +1065,7 @@ where
             model = step.head.next_state(&model);
             drawn.push(step);
         }
-        Some(node(&machine, Rc::new(drawn)))
+        Some(node(&machine, drawn))
     })
 }
 
