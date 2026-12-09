@@ -2470,4 +2470,224 @@ mod tests {
             19,
         );
     }
+
+    #[test]
+    fn custom_stateful_generator_is_never_redrawn_on_failure() {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let counter = std::rc::Rc::clone(&calls);
+        let generator = crate::generate::Generator::new(
+            crate::Cardinality::INFINITE,
+            move |rng| {
+                let n = counter.get() + 1;
+                counter.set(n);
+                Some(crate::shrink::integer(0, rng.draw_int(0i32, 100)))
+            },
+        );
+        let mut rng = Rng::seed(7);
+        let found = find_counter_example(
+            &mut rng,
+            |x| x < 50,
+            &generator,
+            100,
+            None,
+            None,
+            None,
+        );
+        let ce = found.counter_example.expect("must fail");
+        // Attempt index is 0-based; exact number of draws is attempt + 1 (no redraw!).
+        assert_eq!(calls.get(), ce.attempt + 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pure_search_matches_full_dissection_search_outcomes() {
+        use crate::generate::{
+            DEFAULT_ALPHABET, arrays, bounded_btree_maps, bounded_btree_sets,
+            bounded_strings, bounded_vec_deques, bounded_vecs, boxes,
+            btree_map_insert, btree_maps, btree_set_insert, btree_sets,
+            char_range, chars, choice, float_range, floats, ints,
+            map_btree_map, map_btree_set, map_vec, nonzero_int_range, options,
+            results, strings, uniform_float_range, vec_deques, vec_push, vecs,
+            weighted_choice,
+        };
+
+        fn check_search<A: Clone + std::fmt::Debug + 'static>(
+            seed: u64,
+            generator: &crate::Generator<A>,
+            law: impl Fn(A) -> bool + Copy,
+            attempts: usize,
+        ) {
+            // Wrap in an impure Generator::new to force the classic dissection path.
+            let g_clone = generator.clone();
+            let impure =
+                crate::Generator::new(generator.cardinality(), move |rng| {
+                    g_clone.sample(rng)
+                });
+            let mut r1 = Rng::seed(seed);
+            let mut r2 = Rng::seed(seed);
+            let s1 = find_counter_example(
+                &mut r1, law, generator, attempts, None, None, None,
+            );
+            let s2 = find_counter_example(
+                &mut r2, law, &impure, attempts, None, None, None,
+            );
+            assert_eq!(s1.attempts, s2.attempts);
+            assert_eq!(s1.discards, s2.discards);
+            assert_eq!(s1.counter_example, s2.counter_example);
+            assert_eq!(r1.state(), r2.state());
+        }
+
+        check_search(1, &crate::generate::bools(), |b| !b, 50);
+        check_search(2, &int_range(-50i32, 50), |x| x < 20, 100);
+        check_search(3, &ints::<i64>(), |x| x < 500, 100);
+        check_search(4, &nonzero_int_range(-20i32, 20), |x| x != 5, 100);
+        check_search(5, &floats::<f64>(), |x| x <= 10.0, 100);
+        check_search(6, &floats::<f32>(), |x| x <= 10.0, 100);
+        check_search(7, &float_range(-10.0f64, 10.0), |x| x <= 5.0, 100);
+        check_search(
+            8,
+            &uniform_float_range(-10.0f32, 10.0),
+            |x| x <= 5.0,
+            100,
+        );
+        check_search(9, &chars("abcdef"), |c| c != 'd', 100);
+        check_search(10, &char_range('a', 'z'), |c| c != 'm', 100);
+        check_search(11, &strings(DEFAULT_ALPHABET), |s| s.len() < 15, 100);
+        check_search(
+            12,
+            &bounded_strings(1, 20, DEFAULT_ALPHABET),
+            |s| !s.contains('a'),
+            100,
+        );
+        check_search(13, &vecs(int_range(0u8, 50)), |xs| !xs.contains(&7), 100);
+        check_search(
+            14,
+            &bounded_vecs(2, 10, int_range(0u8, 20)),
+            |xs| xs.iter().sum::<u8>() < 50,
+            100,
+        );
+        check_search(15, &vec_deques(int_range(0u8, 20)), |d| d.len() < 8, 100);
+        check_search(
+            16,
+            &bounded_vec_deques(1, 5, int_range(0u8, 20)),
+            |d| d.front() != Some(&3),
+            100,
+        );
+        check_search(
+            17,
+            &arrays::<_, 4>(int_range(0u8, 20)),
+            |a| a[0] < 15,
+            100,
+        );
+        check_search(18, &boxes(int_range(0i32, 50)), |b| *b < 25, 100);
+        check_search(
+            19,
+            &options(int_range(0i32, 50)),
+            |o| o.unwrap_or(0) < 25,
+            100,
+        );
+        check_search(
+            20,
+            &results(int_range(0i32, 50), int_range(0u8, 20)),
+            |r| r.is_ok(),
+            100,
+        );
+        check_search(
+            21,
+            &btree_maps(int_range(0u8, 15), int_range(0i32, 20)),
+            |m| m.len() < 5,
+            100,
+        );
+        check_search(
+            22,
+            &bounded_btree_maps(1, 6, int_range(0u8, 10), int_range(0i32, 10)),
+            |m| !m.contains_key(&2),
+            100,
+        );
+        check_search(23, &btree_sets(int_range(0u8, 20)), |s| s.len() < 6, 100);
+        check_search(
+            24,
+            &bounded_btree_sets(1, 6, int_range(0u8, 20)),
+            |s| !s.contains(&4),
+            100,
+        );
+        check_search(
+            25,
+            &tuples((int_range(0i32, 30), vecs(int_range(0u8, 10)))),
+            |(x, xs)| x < 15 || xs.len() < 3,
+            100,
+        );
+        check_search(
+            26,
+            &choice(vec![int_range(0, 10), int_range(10, 20)]),
+            |x| x < 15,
+            100,
+        );
+        check_search(
+            27,
+            &weighted_choice(vec![
+                (1, int_range(0, 10)),
+                (3, int_range(10, 20)),
+            ]),
+            |x| x < 15,
+            100,
+        );
+        check_search(
+            28,
+            &map_vec(vec![int_range(0u8, 10), int_range(0u8, 10)]),
+            |xs| xs[0] + xs[1] < 12,
+            100,
+        );
+        check_search(
+            29,
+            &vec_push(
+                bounded_vecs(1, 3, int_range(0u8, 10)),
+                int_range(0u8, 10),
+            ),
+            |xs| xs.len() < 4,
+            100,
+        );
+        check_search(
+            30,
+            &map_btree_map(vec![
+                (1u8, int_range(0, 10)),
+                (2u8, int_range(0, 10)),
+            ]),
+            |m| m[&1] < 6,
+            100,
+        );
+        check_search(
+            31,
+            &btree_map_insert(
+                btree_maps(int_range(0u8, 5), int_range(0, 10)),
+                int_range(0u8, 5),
+                int_range(0, 10),
+            ),
+            |m| m.len() < 3,
+            100,
+        );
+        check_search(
+            32,
+            &map_btree_set(vec![int_range(0u8, 10), int_range(0u8, 10)]),
+            |s| s.len() < 2,
+            100,
+        );
+        check_search(
+            33,
+            &btree_set_insert(
+                btree_sets(int_range(0u8, 10)),
+                int_range(0u8, 10),
+            ),
+            |s| s.len() < 4,
+            100,
+        );
+        // Passing law (full run without failure):
+        check_search(34, &vecs(int_range(0u8, 99)), |xs| xs.len() <= 100, 200);
+        check_search(
+            35,
+            &btree_maps(int_range(0u8, 31), int_range(0i32, 99)),
+            |m| m.len() <= 32,
+            200,
+        );
+    }
 }

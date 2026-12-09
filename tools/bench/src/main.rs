@@ -738,6 +738,33 @@ fn bench_attempts(cfg: &Config) -> Vec<BenchResult> {
         },
     ));
 
+    let map_attempts = scale(1_000, cfg.quick);
+    let map_prop = prop(
+        "trivial btree_map",
+        btree_maps(int_range(0u8, 31), int_range(0i32, 99)),
+        |m| m.len() <= 32,
+    );
+    out.push(measure(
+        "attempts",
+        "btree_maps",
+        "attempts/s",
+        map_attempts,
+        cfg.repeat,
+        None,
+        |n| {
+            let limit = usize::try_from(n).unwrap_or(usize::MAX);
+            let outcome = evaluate_property(
+                44,
+                &map_prop,
+                false,
+                &Allowance::new(limit),
+                None,
+            );
+            assert!(outcome.holds);
+            black_box(outcome.attempts);
+        },
+    ));
+
     out
 }
 
