@@ -2058,4 +2058,15 @@ mod tests {
         ));
         assert_eq!(prep_skip, prep_zero);
     }
+
+    #[test]
+    fn payload_message_formats_str_string_and_other_payloads() {
+        let s: Box<dyn std::any::Any + Send> = Box::new("boom");
+        assert_eq!(super::payload_message(&*s), "boom");
+        let owned: Box<dyn std::any::Any + Send> =
+            Box::new(String::from("bang"));
+        assert_eq!(super::payload_message(&*owned), "bang");
+        let other: Box<dyn std::any::Any + Send> = Box::new(42_u32);
+        assert_eq!(super::payload_message(&*other), "Box<dyn Any>");
+    }
 }
