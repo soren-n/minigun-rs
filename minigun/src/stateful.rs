@@ -1396,4 +1396,239 @@ mod tests {
         assert_eq!(stack().names().collect::<Vec<_>>(), ["push", "pop"]);
         assert_eq!(stack().initial(), &Vec::<u8>::new());
     }
+
+    /// Reference unoptimized `node` / `draw_step` / `programs` used to check
+    /// bit-for-bit draw, RNG-state, and shrink-tree equivalence.
+    fn ref_node<M: Clone + 'static, S: 'static>(
+        machine: &Rc<Machine<M, S>>,
+        steps: Rc<Vec<Dissection<Step<M, S>>>>,
+    ) -> Dissection<Program<M, S>> {
+        let program = Program {
+            machine: Rc::clone(machine),
+            steps: steps.iter().map(|step| step.head.clone()).collect(),
+        };
+        let machine = Rc::clone(machine);
+        let shrinks = Stream::new(move || {
+            let length = steps.len();
+            let removed = Rc::clone(&steps);
+            let removals =
+                chunk_removals(length, length).map(move |(start, end)| {
+                    let mut candidate = removed[..start].to_vec();
+                    candidate.extend_from_slice(&removed[end..]);
+                    candidate
+                });
+            let shrunk = Rc::clone(&steps);
+            let arguments = (0..length).flat_map(move |index| {
+                let steps = Rc::clone(&shrunk);
+                shrunk[index].shrinks.iter().map(move |child| {
+                    let mut candidate = steps.to_vec();
+                    candidate[index] = child;
+                    candidate
+                })
+            });
+            let machine = Rc::clone(&machine);
+            removals
+                .chain(arguments)
+                .filter({
+                    let machine = Rc::clone(&machine);
+                    move |candidate| valid(&machine.initial, candidate)
+                })
+                .map(move |candidate| ref_node(&machine, Rc::new(candidate)))
+        });
+        Dissection::new(program, shrinks)
+    }
+
+    fn ref_draw_step<M: 'static, S: 'static>(
+        rng: &mut Rng,
+        machine: &Machine<M, S>,
+        model: &M,
+    ) -> Option<Dissection<Step<M, S>>> {
+        for _ in 0..TRIES_PER_COMMAND * machine.commands.len() {
+            let command = rng.choice(&machine.commands);
+            let Some(generator) = command.steps_in(model) else {
+                continue;
+            };
+            if let Some(step) = generator.sample(rng)
+                && step.head.meets_precondition(model)
+            {
+                return Some(step);
+            }
+        }
+        None
+    }
+
+    fn ref_programs<M: Clone + 'static, S: 'static>(
+        machine: &Machine<M, S>,
+        max_steps: usize,
+    ) -> Generator<Program<M, S>> {
+        let machine = Rc::new(machine.clone());
+        let cardinality = if max_steps == 0 {
+            Cardinality::ONE
+        } else {
+            Cardinality::INFINITE
+        };
+        Generator::new(cardinality, move |rng| {
+            let length = rng.draw_int(0, max_steps);
+            let mut model = machine.initial.clone();
+            let mut drawn = Vec::new();
+            for _ in 0..length {
+                let Some(step) = ref_draw_step(rng, &machine, &model) else {
+                    break;
+                };
+                model = step.head.next_state(&model);
+                drawn.push(step);
+            }
+            Some(ref_node(&machine, Rc::new(drawn)))
+        })
+    }
+
+    fn trees_match<M: Clone + 'static, S: 'static>(
+        a: &Dissection<Program<M, S>>,
+        b: &Dissection<Program<M, S>>,
+        depth: usize,
+        limit: usize,
+    ) -> bool {
+        if format!("{:?}", a.head) != format!("{:?}", b.head) {
+            return false;
+        }
+        if depth == 0 {
+            return true;
+        }
+        let ca: Vec<_> = a.shrinks.iter().take(limit).collect();
+        let cb: Vec<_> = b.shrinks.iter().take(limit).collect();
+        if ca.len() != cb.len() {
+            return false;
+        }
+        ca.iter()
+            .zip(&cb)
+            .all(|(x, y)| trees_match(x, y, depth - 1, limit))
+    }
+
+    fn trim_program<M: Clone + Debug + 'static, S: 'static>(
+        mut node: Dissection<Program<M, S>>,
+        mut pred: impl FnMut(&Program<M, S>) -> bool,
+    ) -> (String, usize, usize) {
+        let mut steps = 0usize;
+        let mut evals = 0usize;
+        loop {
+            let mut next = None;
+            for child in &node.shrinks {
+                evals += 1;
+                if !pred(&child.head) {
+                    steps += 1;
+                    next = Some(child);
+                    break;
+                }
+            }
+            match next {
+                Some(child) => node = child,
+                None => return (format!("{:?}", node.head), steps, evals),
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn stateful_programs_match_reference_draws_and_shrinks() {
+        // Machine with constant(()), non-singleton Generator<()>, preconditions
+        // that frequently reject, and model-dependent arguments.
+        let tricky = || -> Machine<Vec<u8>, Stack> {
+            stack()
+                .command(
+                    // Non-singleton Generator<()>: advances RNG and has shrinks!
+                    command(
+                        "peek",
+                        int_range(0u8, 4).map(|_| ()),
+                        |stack: &mut Stack, ()| stack.items.last().copied(),
+                    )
+                    .precondition(|model: &Vec<u8>, ()| model.len() >= 2)
+                    .postcondition(
+                        |model: &Vec<u8>, (), got| {
+                            *got == model.last().copied()
+                        },
+                    ),
+                )
+                .command(
+                    command(
+                        "push_even",
+                        int_range(0u8, 9),
+                        |s: &mut Stack, x| {
+                            if s.capacity.is_none_or(|c| s.items.len() < c) {
+                                s.items.push(*x);
+                            }
+                        },
+                    )
+                    .precondition(|_: &Vec<u8>, x| x % 2 == 0)
+                    .next_state(|m: &Vec<u8>, x| {
+                        let mut next = m.clone();
+                        next.push(*x);
+                        next
+                    }),
+                )
+        };
+
+        let m = tricky();
+        // max_steps == 0
+        for seed in 0..8 {
+            let mut r1 = Rng::seed(seed);
+            let mut r2 = Rng::seed(seed);
+            let a = programs(&m, 0).sample(&mut r1).unwrap();
+            let b = ref_programs(&m, 0).sample(&mut r2).unwrap();
+            assert_eq!(r1.state(), r2.state());
+            assert!(a.head.is_empty() && b.head.is_empty());
+            assert_eq!(a.shrinks.iter().count(), 0);
+            assert_eq!(b.shrinks.iter().count(), 0);
+        }
+
+        // Differential property check over random seeds & max_steps:
+        // verifies RNG state, head, models(), run(), depth-3 shrink trees, and
+        // multi-step shrinking convergence against a buggy stack (capacity=2).
+        let gen_a = programs(&m, 10);
+        let gen_b = ref_programs(&m, 10);
+        crate::check_with_seed(
+            crate::prop(
+                "stateful_equivalence",
+                crate::generate::ints::<u64>(),
+                move |seed| {
+                    let mut r1 = Rng::seed(seed);
+                    let mut r2 = Rng::seed(seed);
+                    let d1 = gen_a.sample(&mut r1).unwrap();
+                    let d2 = gen_b.sample(&mut r2).unwrap();
+                    if r1.state() != r2.state() {
+                        return false;
+                    }
+                    if d1.head.models() != d2.head.models() {
+                        return false;
+                    }
+                    let mut s1 = Stack::default();
+                    let mut s2 = Stack::default();
+                    if d1.head.run(&mut s1) != d2.head.run(&mut s2)
+                        || s1.items != s2.items
+                    {
+                        return false;
+                    }
+                    if !trees_match(&d1, &d2, 3, 12) {
+                        return false;
+                    }
+                    let buggy_ok = |prog: &Program<Vec<u8>, Stack>| {
+                        prog.run(&mut Stack {
+                            items: Vec::new(),
+                            capacity: Some(2),
+                        })
+                        .is_ok()
+                    };
+                    if !buggy_ok(&d1.head) {
+                        let t1 = trim_program(d1, buggy_ok);
+                        let t2 = trim_program(d2, buggy_ok);
+                        if t1 != t2 {
+                            return false;
+                        }
+                    }
+                    true
+                },
+            )
+            .attempts(40),
+            0x57A7_EF01,
+        );
+    }
 }

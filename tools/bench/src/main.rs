@@ -681,6 +681,70 @@ fn bench_shrink(cfg: &Config) -> Vec<BenchResult> {
         },
     ));
 
+    // 5. Failing stateful stack program (drops pushes past capacity 3) shrunk
+    // via full property search.
+    let buggy_stack = machine(Vec::<u8>::new())
+        .command(
+            command("push", int_range(0u8, 255), |s: &mut Vec<u8>, &v: &u8| {
+                if s.len() < 3 {
+                    s.push(v);
+                }
+            })
+            .next_state(|m: &Vec<u8>, &v| {
+                let mut next = m.clone();
+                next.push(v);
+                next
+            }),
+        )
+        .command(
+            command("pop", constant(()), |s: &mut Vec<u8>, ()| s.pop())
+                .precondition(|m: &Vec<u8>, ()| !m.is_empty())
+                .next_state(|m: &Vec<u8>, ()| {
+                    let mut next = m.clone();
+                    let _ = next.pop();
+                    next
+                })
+                .postcondition(|m: &Vec<u8>, (), got| {
+                    *got == m.last().copied()
+                }),
+        );
+    let stateful_prop =
+        prop("buggy stack model", programs(&buggy_stack, 20), |prog| {
+            prog.run(&mut Vec::new())
+        });
+    let s_probe = evaluate_property(
+        17,
+        &stateful_prop,
+        false,
+        &Allowance::new(200),
+        None,
+    );
+    let s_ce = s_probe
+        .counter_example
+        .as_ref()
+        .expect("shrink/stateful benchmark must find a counterexample");
+    let stateful_detail =
+        Some(format!("steps={} attempt={}", s_ce.shrinks, s_ce.attempt));
+    out.push(measure(
+        "shrink",
+        "stateful",
+        "runs/s",
+        scale(50, cfg.quick),
+        cfg.repeat,
+        stateful_detail,
+        |n| {
+            for _ in 0..n {
+                black_box(evaluate_property(
+                    17,
+                    &stateful_prop,
+                    false,
+                    &Allowance::new(200),
+                    None,
+                ));
+            }
+        },
+    ));
+
     out
 }
 
