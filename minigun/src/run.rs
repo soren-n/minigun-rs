@@ -3990,4 +3990,175 @@ mod tests {
             });
         });
     }
+
+    #[test]
+    fn quiet_and_json_keep_found_announcements_off_stdout() {
+        let modules: &[Module] = &[("failing", failing)];
+        let (holds, quiet_out) =
+            rich_run(modules, &["--seed", "1", "-o", "quiet"]);
+        assert!(!holds);
+        assert!(
+            !quiet_out.contains("FOUND ["),
+            "quiet stdout must not contain FOUND:\n{quiet_out}"
+        );
+        assert!(quiet_out.contains("FAIL [failing]"), "{quiet_out}");
+
+        let (holds, json_out) =
+            rich_run(modules, &["--seed", "1", "-o", "json"]);
+        assert!(!holds);
+        assert!(
+            crate::json::parse(&json_out).is_ok(),
+            "json stdout must remain pure JSON:\n{json_out}"
+        );
+        assert!(
+            !json_out.contains("FOUND ["),
+            "json stdout must not contain FOUND:\n{json_out}"
+        );
+    }
+
+    #[test]
+    fn finalize_footprints_explicit_record_paths() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let dir = scratch("finalize-fp-rec");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "fn a() {}\n").unwrap();
+        let fp_path = dir.join("fp.json");
+
+        let prop_modules = BTreeMap::from([("p".to_string(), "m".to_string())]);
+        let all_props = BTreeMap::from([(
+            "m".to_string(),
+            BTreeSet::from(["p".to_string()]),
+        )]);
+
+        let make_state = || super::FootprintState {
+            path: fp_path.clone(),
+            root: dir.clone(),
+            existing: BTreeMap::new(),
+            explicit_record: true,
+            recorder: None,
+            changes_report: None,
+        };
+
+        let mut errors = Vec::new();
+        let no_profraw = super::ProcessSummary {
+            any_no_profraw: true,
+            ..super::ProcessSummary::default()
+        };
+        let cr = super::finalize_footprints(
+            Some(make_state()),
+            &no_profraw,
+            &prop_modules,
+            &all_props,
+            true,
+            &mut errors,
+        );
+        assert!(cr.is_none());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("No coverage profiles were written"));
+        assert!(!fp_path.exists());
+
+        let mut errors = Vec::new();
+        let recorded = super::ProcessSummary {
+            recorded_files: BTreeMap::from([(
+                "p".to_string(),
+                vec!["src/a.rs".to_string()],
+            )]),
+            any_profraw: true,
+            any_no_profraw: true,
+            ..super::ProcessSummary::default()
+        };
+        super::finalize_footprints(
+            Some(make_state()),
+            &recorded,
+            &prop_modules,
+            &all_props,
+            true,
+            &mut errors,
+        );
+        assert_eq!(errors, Vec::<String>::new());
+        let saved = crate::footprint::load(&fp_path).unwrap();
+        assert_eq!(saved["p"].files, vec!["src/a.rs"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_footprints_select_paths() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let dir = scratch("finalize-fp-sel");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "fn a() {}\n").unwrap();
+        let fp_path = dir.join("fp.json");
+
+        let prop_modules = BTreeMap::from([("p".to_string(), "m".to_string())]);
+        let all_props = BTreeMap::from([(
+            "m".to_string(),
+            BTreeSet::from(["p".to_string()]),
+        )]);
+        let make_state = || super::FootprintState {
+            path: fp_path.clone(),
+            root: dir.clone(),
+            existing: BTreeMap::new(),
+            explicit_record: false,
+            recorder: None,
+            changes_report: Some(super::ChangesReport {
+                changes: crate::footprint::Changes::new(
+                    BTreeSet::from(["src/a.rs".into()]),
+                    BTreeSet::new(),
+                    "listed",
+                ),
+                selection: crate::footprint::Selection {
+                    selected: BTreeSet::from(["p".into()]),
+                    unrecorded: BTreeSet::new(),
+                    stale: BTreeSet::new(),
+                    unattributed: Vec::new(),
+                    fallback_all: false,
+                },
+                considered: 1,
+                note: None,
+            }),
+        };
+
+        let mut errors = Vec::new();
+        let cr = super::finalize_footprints(
+            Some(make_state()),
+            &super::ProcessSummary::default(),
+            &prop_modules,
+            &all_props,
+            true,
+            &mut errors,
+        )
+        .expect("changes report");
+        assert_eq!(errors, Vec::<String>::new());
+        assert!(
+            cr.note
+                .as_deref()
+                .is_some_and(|n| n.contains("Footprints not updated"))
+        );
+
+        let mut errors = Vec::new();
+        let recorded = super::ProcessSummary {
+            recorded_files: BTreeMap::from([(
+                "p".to_string(),
+                vec!["src/a.rs".to_string()],
+            )]),
+            any_profraw: true,
+            any_no_profraw: true,
+            ..super::ProcessSummary::default()
+        };
+        let cr = super::finalize_footprints(
+            Some(make_state()),
+            &recorded,
+            &prop_modules,
+            &all_props,
+            true,
+            &mut errors,
+        )
+        .expect("changes report");
+        assert_eq!(errors, Vec::<String>::new());
+        assert_eq!(cr.note, None);
+        assert!(fp_path.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
