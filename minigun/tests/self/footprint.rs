@@ -523,6 +523,55 @@ fn affected_model(
         && sel.unattributed == expected_unattributed
 }
 
+fn special_footprint_maps() -> Generator<BTreeMap<String, Footprint>> {
+    bounded_vecs(
+        0,
+        4,
+        tuples((
+            bounded_strings(1, 16, "ab\"'\\\n\t\u{e9} "),
+            bounded_strings(1, 10, "mn\"\\\u{e9}_"),
+            bounded_vecs(0, 3, rel_paths()),
+            bounded_strings(0, 16, "0123456789abcdef"),
+        )),
+    )
+    .map(|entries| {
+        entries
+            .into_iter()
+            .map(|(desc, module, files, dig)| {
+                (desc, Footprint::new(module, files, dig))
+            })
+            .collect()
+    })
+}
+
+#[minigun::prop(
+    "repeated atomic saves with special characters overwrite cleanly without temp leftovers",
+    rounds = bounded_vecs(2, 5, special_footprint_maps()),
+    attempts = 50
+)]
+fn save_repeated_overwrites_and_special_chars(
+    rounds: Vec<BTreeMap<String, Footprint>>,
+) -> bool {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("footprints.json");
+    for fps in rounds {
+        if footprint::save(&path, &fps).is_err() {
+            return false;
+        }
+        if footprint::load(&path) != Ok(fps) {
+            return false;
+        }
+        let entries_in_dir: Vec<_> = fs::read_dir(&scratch.0)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .collect();
+        if entries_in_dir.len() != 1 {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn spec() -> Spec {
     conj![
         footprint_new_sorts_dedups(),
@@ -530,6 +579,7 @@ pub fn spec() -> Spec {
         project_files_filters(),
         digest_laws(),
         save_load_round_trip(),
+        save_repeated_overwrites_and_special_chars(),
         load_rejects_invalid(),
         update_semantics(),
         affected_model(),

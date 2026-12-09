@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use minigun::generate::{
-    Generator, PRINTABLE, bounded_btree_sets, bounded_vecs, int_range, one_of,
-    options, strings, tuples,
+    Generator, PRINTABLE, bounded_btree_sets, bounded_strings, bounded_vecs,
+    int_range, one_of, options, strings, tuples,
 };
 use minigun::generate::{constant, hash_sets};
 use minigun::regressions::{
@@ -624,9 +624,69 @@ fn edge_cases_and_error_display(attempt: usize) -> bool {
     max_ok && dup_ok && bad_ver_ok
 }
 
+fn special_regressions() -> Generator<Regression> {
+    tuples((
+        bounded_strings(1, 14, "pq\"'\\\n\t\u{e9} "),
+        int_range(0u64, u64::MAX),
+        int_range(0usize, 100),
+        bounded_strings(0, 14, "val\"\\\n\u{e9}"),
+        options(bounded_strings(0, 14, "err\"\\\n\u{e9}")),
+    ))
+    .map(|(desc, seed, attempt, val, exc)| {
+        Regression::new(
+            desc,
+            seed,
+            attempt,
+            vec![("x".to_string(), val.clone())],
+            vec![("x".to_string(), val)],
+            exc,
+        )
+    })
+}
+
+#[minigun::prop(
+    "repeated regression saves with special characters round-trip without temp leftovers",
+    entries = bounded_vecs(1, 5, special_regressions()),
+    attempts = 50
+)]
+fn repeated_records_with_special_chars(entries: Vec<Regression>) -> bool {
+    let scratch = Scratch::new();
+    let path = module_file(&scratch.0, "special");
+    let mut expected = Vec::new();
+    for entry in entries {
+        let duplicate = expected.iter().any(|seen: &Regression| {
+            seen.desc == entry.desc
+                && seen.seed == entry.seed
+                && seen.attempt == entry.attempt
+                && seen.drawn == entry.drawn
+        });
+        let Ok(added) = record(&path, &entry) else {
+            return false;
+        };
+        if added == duplicate {
+            return false;
+        }
+        if added {
+            expected.push(entry);
+        }
+        if load(&path) != Ok(expected.clone()) {
+            return false;
+        }
+        let siblings: Vec<_> = fs::read_dir(&scratch.0)
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .collect();
+        if siblings.len() != 1 {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn spec() -> Spec {
     conj![
         recorded_load_back(),
+        repeated_records_with_special_chars(),
         missing_is_empty(),
         malformed_refused(),
         record_keeps_malformed(),

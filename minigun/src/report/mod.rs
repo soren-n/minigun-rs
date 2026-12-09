@@ -1459,4 +1459,36 @@ mod tests {
         assert!(json.contains("\"considered\": 3"), "{json}");
         assert!(json.contains("\"selected\": 1"), "{json}");
     }
+
+    #[test]
+    fn captured_output_normalizes_line_endings_and_stays_valid_json() {
+        let raw_gen = crate::generate::bounded_strings(
+            0,
+            60,
+            "abc123 \t\r\n\"'\\\u{e9}\u{1f600}",
+        );
+        crate::check_with_seed(
+            crate::prop(
+                "captured output removes CRs, trims trailing empty lines, and keeps JSON valid",
+                raw_gen,
+                |raw: String| {
+                    let norm = super::normalize_captured(&raw);
+                    let norm_ok = !norm.contains('\r')
+                        && (norm.is_empty() || !norm.ends_with('\n'));
+                    let mut report = golden_report();
+                    report.captured.insert("fails 'x'".into(), raw.clone());
+                    let quiet = report.quiet();
+                    let quiet_ok = !quiet.contains('\r');
+                    let rich = super::rich::Painter::detect(super::Color::Never)
+                        .captured(&raw);
+                    let rich_ok = !rich.contains('\r');
+                    let json = report.json(UNIX_EPOCH, Duration::from_secs(1));
+                    let json_ok = crate::json::parse(&json).is_ok();
+                    norm_ok && quiet_ok && rich_ok && json_ok
+                },
+            )
+            .attempts(150),
+            41,
+        );
+    }
 }

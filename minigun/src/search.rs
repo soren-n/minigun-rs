@@ -2283,4 +2283,191 @@ mod tests {
             } if steps.is_empty()
         ));
     }
+
+    fn verify_trim_vs_shrink_from<V: Verdict>(
+        seed: u64,
+        generator: &Generator<(i32, Vec<i32>)>,
+        law: impl Fn((i32, Vec<i32>)) -> V,
+        split_at: usize,
+    ) -> bool {
+        let render = |pair: &(i32, Vec<i32>)| {
+            vec![
+                super::Argument::new("x", &pair.0),
+                super::Argument::new("xs", &pair.1),
+            ]
+        };
+        let mut rng = Rng::seed(seed);
+        let mut fail_state = None;
+        let mut trim_events = Vec::new();
+        let result = super::search_with_progress(
+            &mut rng,
+            &law,
+            generator,
+            super::SearchConfig {
+                max_attempts: 200,
+                deadline: None,
+                shrink_deadline: None,
+                render: Some(&render),
+                replays: Vec::new(),
+            },
+            super::SearchHooks {
+                on_found: None,
+                progress: Some(&mut |ev| {
+                    if let super::SearchEvent::TryingDraw {
+                        rng_state, ..
+                    } = ev
+                    {
+                        fail_state = Some(rng_state);
+                    } else {
+                        record_shrink_event(&mut trim_events, &ev);
+                    }
+                }),
+            },
+        );
+        let Some(ce) = result.counter_example else {
+            return true;
+        };
+        let state = fail_state.expect("captured rng state");
+        let mut shrink_events = Vec::new();
+        let super::ShrinkOutcome::Finished {
+            node_args,
+            node_arguments,
+            minimal,
+            steps,
+        } = super::shrink_from(
+            &law,
+            generator,
+            Some(&render),
+            &shrink_req(state, &[], 0, &ce.failure),
+            super::ShrinkHooks {
+                on_node: &mut |_, _| {},
+                progress: Some(&mut |ev| {
+                    record_shrink_event(&mut shrink_events, &ev);
+                }),
+            },
+        )
+        else {
+            return false;
+        };
+        let mut path = vec![node_args];
+        let mut path_args = vec![node_arguments];
+        for (_, a, named, _) in &steps {
+            path.push(a.clone());
+            path_args.push(named.clone());
+        }
+        if !(shrink_events == trim_events
+            && minimal == ce.minimal
+            && steps.len() == ce.shrinks
+            && path == ce.path
+            && path_args == ce.path_arguments)
+        {
+            return false;
+        }
+        let prefix_len = if steps.is_empty() {
+            0
+        } else {
+            split_at % steps.len()
+        };
+        let prefix: Vec<usize> =
+            steps[..prefix_len].iter().map(|(idx, ..)| *idx).collect();
+        verify_mid_shrink_resume(&law, generator, &render, state, &ce, &prefix)
+    }
+
+    fn verify_mid_shrink_resume<V: Verdict>(
+        law: &impl Fn((i32, Vec<i32>)) -> V,
+        generator: &Generator<(i32, Vec<i32>)>,
+        render: &super::Render<(i32, Vec<i32>)>,
+        state: [u64; 4],
+        ce: &CounterExample,
+        prefix: &[usize],
+    ) -> bool {
+        let super::ShrinkOutcome::Finished {
+            node_args: mid_args,
+            minimal: mid_minimal,
+            steps: tail,
+            ..
+        } = super::shrink_from(
+            law,
+            generator,
+            Some(render),
+            &shrink_req(state, prefix, 0, &ce.failure),
+            super::ShrinkHooks {
+                on_node: &mut |_, _| {},
+                progress: None,
+            },
+        )
+        else {
+            return false;
+        };
+        let resumed_final = tail
+            .last()
+            .map_or(mid_args.as_str(), |(_, a, ..)| a.as_str());
+        mid_minimal == ce.minimal
+            && prefix.len() + tail.len() == ce.shrinks
+            && resumed_final == ce.args
+    }
+
+    #[test]
+    fn trim_and_shrink_from_agree_across_seeds_laws_and_resumes() {
+        let input = tuples((
+            crate::generate::ints::<u64>(),
+            int_range(1i32, 80),
+            int_range(1usize, 3),
+            int_range(0u8, 2),
+            int_range(0usize, 16),
+        ));
+        crate::check_with_seed(
+            crate::prop(
+                "trim and shrink_from agree across seeds, verdicts, and resumes",
+                input,
+                |(seed, threshold, min_len, kind, split): (
+                    u64,
+                    i32,
+                    usize,
+                    u8,
+                    usize,
+                )| {
+                    let generator = tuples((
+                        int_range(0, 120),
+                        crate::generate::bounded_vecs(0, 5, int_range(-20, 20)),
+                    ));
+                    match kind {
+                        0 => verify_trim_vs_shrink_from(
+                            seed,
+                            &generator,
+                            move |(x, xs): (i32, Vec<i32>)| {
+                                x < threshold || xs.len() < min_len
+                            },
+                            split,
+                        ),
+                        1 => verify_trim_vs_shrink_from(
+                            seed,
+                            &generator,
+                            move |(x, xs): (i32, Vec<i32>)| {
+                                if x < threshold || xs.len() < min_len {
+                                    Ok(())
+                                } else {
+                                    Err(x)
+                                }
+                            },
+                            split,
+                        ),
+                        _ => verify_trim_vs_shrink_from(
+                            seed,
+                            &generator,
+                            move |(x, xs): (i32, Vec<i32>)| {
+                                assert!(
+                                    x < threshold || xs.len() < min_len,
+                                    "boom {x}"
+                                );
+                            },
+                            split,
+                        ),
+                    }
+                },
+            )
+            .attempts(60),
+            19,
+        );
+    }
 }

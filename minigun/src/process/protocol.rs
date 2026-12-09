@@ -788,4 +788,172 @@ mod tests {
             ]
         );
     }
+
+    fn wire_text() -> crate::generate::Generator<String> {
+        crate::generate::bounded_strings(
+            0,
+            24,
+            "ab\"'\\\n\r\t\u{1}\u{7f}\u{e9}\u{1f600} ",
+        )
+    }
+
+    fn wire_failure() -> crate::generate::Generator<Failure> {
+        use crate::generate::{choice, constant, int_range, options, tuples};
+        choice(vec![
+            constant(Failure::False),
+            wire_text().map(Failure::Err),
+            tuples((options(wire_text()), wire_text())).map(
+                |(location, message)| Failure::Panic { location, message },
+            ),
+            tuples((
+                options(int_range(1i32, 31)),
+                options(int_range(-5i32, 255)),
+            ))
+            .map(|(signal, code)| Failure::Crash { signal, code }),
+            int_range(0u64, 10_000_000).map(|micros| Failure::Timeout {
+                limit: Duration::from_micros(micros),
+            }),
+        ])
+    }
+
+    #[derive(Clone, Debug)]
+    struct FrameSample {
+        module: String,
+        desc: String,
+        seed: u64,
+        negated: bool,
+        max_attempts: usize,
+        deadline: Option<Duration>,
+        failure: Failure,
+        accepted_path: Vec<usize>,
+        rng_state: [u64; 4],
+    }
+
+    fn command_frame_ok(cmd: Command) -> bool {
+        let encoded = encode_command(&cmd);
+        let line = encoded.strip_suffix('\n').unwrap_or("");
+        encoded.ends_with('\n')
+            && !line.contains('\n')
+            && !line.contains('\r')
+            && decode_command(line) == Ok(cmd)
+    }
+
+    fn events_frame_ok(s: &FrameSample) -> bool {
+        let arg = Argument {
+            name: "a".into(),
+            value: s.desc.clone(),
+            pretty: s.negated.then(|| s.desc.clone()),
+        };
+        let mut buf = Vec::new();
+        write_accepted_shrink(
+            &mut buf,
+            s.max_attempts,
+            &s.desc,
+            std::slice::from_ref(&arg),
+            &s.failure,
+        )
+        .unwrap();
+        write_error(&mut buf, &s.desc).unwrap();
+        write_temp_fixture(&mut buf, &PathBuf::from(&s.desc)).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        let lines: Vec<&str> = text.split('\n').collect();
+        lines.len() == 4
+            && lines[3].is_empty()
+            && lines[..3].iter().all(|l| !l.contains('\r'))
+            && decode_event(lines[0])
+                == Ok(WorkerEvent::AcceptedShrink {
+                    index: s.max_attempts,
+                    args: s.desc.clone(),
+                    arguments: vec![arg],
+                    failure: s.failure.clone(),
+                })
+            && decode_event(lines[1]) == Ok(WorkerEvent::Error(s.desc.clone()))
+            && decode_event(lines[2])
+                == Ok(WorkerEvent::TempFixture(PathBuf::from(&s.desc)))
+    }
+
+    #[test]
+    fn protocol_frames_are_single_line_and_round_trip() {
+        use crate::generate::{
+            bools, bounded_vecs, int_range, ints, options, tuples,
+        };
+
+        let sample_gen = tuples((
+            wire_text(),
+            wire_text(),
+            ints::<u64>(),
+            bools(),
+            int_range(0usize, 10_000),
+            options(int_range(0u64, 5_000_000).map(Duration::from_micros)),
+            wire_failure(),
+            bounded_vecs(0, 4, int_range(0usize, 32)),
+            tuples((
+                ints::<u64>(),
+                ints::<u64>(),
+                ints::<u64>(),
+                ints::<u64>(),
+            )),
+        ))
+        .map(
+            |(
+                module,
+                desc,
+                seed,
+                negated,
+                max_attempts,
+                deadline,
+                failure,
+                accepted_path,
+                (s0, s1, s2, s3),
+            )| FrameSample {
+                module,
+                desc,
+                seed,
+                negated,
+                max_attempts,
+                deadline,
+                failure,
+                accepted_path,
+                rng_state: [s0, s1, s2, s3],
+            },
+        );
+        crate::check_with_seed(
+            crate::prop(
+                "protocol commands and events encode to single lines and round-trip",
+                sample_gen,
+                |s: FrameSample| {
+                    let run_ok = command_frame_ok(Command::RunProperty(
+                        super::RunCommand {
+                            module: s.module.clone(),
+                            desc: s.desc.clone(),
+                            seed: s.seed,
+                            negated: s.negated,
+                            max_attempts: s.max_attempts,
+                            deadline: s.deadline,
+                            shrink_deadline: s.deadline,
+                            recorded: vec![Recorded::new(
+                                s.seed,
+                                s.max_attempts,
+                                vec![("x".into(), s.desc.clone())],
+                            )],
+                        },
+                    ));
+                    let shrink_ok = command_frame_ok(Command::Shrink(
+                        super::ShrinkCommand {
+                            module: s.module.clone(),
+                            desc: s.desc.clone(),
+                            rng_state: s.rng_state,
+                            accepted_path: s.accepted_path.clone(),
+                            start_index: s.max_attempts,
+                            shrink_deadline: s.deadline,
+                            expected_failure: s.failure.clone(),
+                        },
+                    ));
+                    run_ok && shrink_ok && events_frame_ok(&s)
+                },
+            )
+            .attempts(100),
+            23,
+        );
+    }
 }

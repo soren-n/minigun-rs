@@ -307,11 +307,67 @@ fn since_git_classification(body_val: u32, const_val: u32) -> bool {
         && ch.source == "since HEAD"
 }
 
+#[minigun::prop(
+    "skeleton_digest handles const-generic and Fn-trait headers on fn, impl, trait",
+    body_a = fn_body_stmts(),
+    body_b = fn_body_stmts(),
+    k = int_range(1u32, 500),
+    kind = int_range(0u8, 3)
+)]
+fn skeleton_const_generics_and_fn_trait_headers(
+    body_a: String,
+    body_b: String,
+    k: u32,
+    kind: u8,
+) -> bool {
+    let m = k + 1;
+    let render = |val: u32, body: &str| match kind {
+        0 => format!(
+            "pub fn f<F: Fn(i32) -> i32, const N: usize>(x: [u8; {{ {val} }}]) \
+             -> Arr<{{ N + {val} }}> {{ {body} }}"
+        ),
+        1 => format!(
+            "impl<F: Fn() -> i32, const N: usize> Foo<F, {{ N + {val} }}> {{ \
+             pub fn m(&self) -> i32 {{ {body} }} }}"
+        ),
+        2 => format!(
+            "trait T<F: Fn(i32) -> i32> {{ fn req(x: [u8; {{ {val} }}]); \
+             fn def(&self) -> i32 {{ {body} }} }}"
+        ),
+        _ => format!(
+            "extern \"C\" {{ fn ext(x: [u8; {{ {val} }}]); }} \
+             pub fn wrap() {{ {body} }}"
+        ),
+    };
+    let same_a = changes::skeleton_digest(&render(k, &body_a));
+    let same_b = changes::skeleton_digest(&render(k, &body_b));
+    let diff_hdr = changes::skeleton_digest(&render(m, &body_a));
+    same_a.is_some()
+        && same_a == same_b
+        && diff_hdr.is_some()
+        && same_a != diff_hdr
+}
+
+#[minigun::prop(
+    "skeleton_digest never panics on arbitrary token-like strings and is deterministic",
+    src = bounded_strings(0, 80, "fnimpltraitmodconstpubr#\"'\\/*{}[]()<>:;=- \n\t\u{e9}01a_")
+)]
+fn skeleton_fuzz_never_panics_and_is_deterministic(src: String) -> bool {
+    let first = changes::skeleton_digest(&src);
+    let second = changes::skeleton_digest(&src);
+    first == second
+        && first.as_ref().is_none_or(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
 pub fn spec() -> Spec {
     conj![
         listed_laws(),
         skeleton_ignores_bodies_and_comments(),
         skeleton_catches_non_body(),
+        skeleton_const_generics_and_fn_trait_headers(),
+        skeleton_fuzz_never_panics_and_is_deterministic(),
         skeleton_none_on_malformed(),
         since_rejects_bad_ref_and_non_git(),
         since_git_classification(),

@@ -756,3 +756,182 @@ pub(super) fn positive_seconds(
 fn budget(seconds: f64, text: &str) -> Result<Duration, String> {
     positive_seconds("--time-budget", seconds, text)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Action, ExecutionPlan, FootprintPlan, MainOptions, Parsed,
+        apply_defaults, parse,
+    };
+    use crate::generate::{
+        bools, bounded_strings, bounded_vecs, ints, one_of, tuples,
+    };
+    use crate::report::reproduce_flags;
+    use std::time::Duration;
+
+    /// POSIX shell word splitting for [`reproduce_flags`].
+    fn split_shell_words(line: &str) -> Option<Vec<String>> {
+        let mut words = Vec::new();
+        let mut word = None::<String>;
+        let mut quote = None::<char>;
+        for c in line.chars() {
+            match (quote, c) {
+                (None, '\'' | '"') => {
+                    quote = Some(c);
+                    word.get_or_insert_with(String::new);
+                }
+                (Some(open), c) if c == open => quote = None,
+                (Some('"'), '$' | '`' | '\\' | '!') => return None,
+                (None, ' ') => words.extend(word.take()),
+                (_, c) => word.get_or_insert_with(String::new).push(c),
+            }
+        }
+        words.extend(word);
+        Some(words)
+    }
+
+    #[test]
+    fn reproduce_flags_round_trip_through_cli_parse() {
+        let input = tuples((
+            ints::<u64>(),
+            bounded_strings(0, 14, "ab_ -'\"\\$\u{e9}"),
+            bounded_strings(1, 20, "ab \"'\\$-\u{e9}\n="),
+        ));
+        crate::check_with_seed(
+            crate::prop(
+                "reproduce_flags parses back via cli::parse to the same target",
+                input,
+                |(seed, module, desc): (u64, String, String)| {
+                    let rendered = reproduce_flags(seed, &module, &desc);
+                    let Some(words) = split_shell_words(&rendered) else {
+                        return false;
+                    };
+                    match parse(words, 30.0) {
+                        Ok(Parsed::Run(cli)) => {
+                            cli.seed == Some(seed)
+                                && cli.filter.modules == vec![module]
+                                && cli.filter.select == vec![desc]
+                        }
+                        _ => false,
+                    }
+                },
+            )
+            .attempts(150),
+            31,
+        );
+    }
+
+    fn action_invariants_hold(
+        args: &[String],
+        result: &Result<Action, String>,
+    ) -> bool {
+        let has_since = args.iter().any(|a| a == "--since");
+        let has_changed = args.iter().any(|a| a == "--changed");
+        let has_fp = args.iter().any(|a| a == "-f" || a == "--footprints");
+        match result {
+            Ok(Action::Run(cfg)) => {
+                let fp_ok = match &cfg.execution {
+                    ExecutionPlan::Threads { footprints } => {
+                        footprints.is_none() || has_fp
+                    }
+                    ExecutionPlan::Processes {
+                        footprints: Some(FootprintPlan::Record(_)),
+                        ..
+                    } => has_fp,
+                    ExecutionPlan::Processes {
+                        footprints: Some(FootprintPlan::Select(_)),
+                        ..
+                    } => has_fp && (has_since || has_changed),
+                    ExecutionPlan::Processes {
+                        footprints: None, ..
+                    } => true,
+                };
+                cfg.jobs >= 1 && !cfg.time_budget.is_zero() && fp_ok
+            }
+            Ok(Action::Examples(ex)) => ex.count > 0,
+            Err(_)
+            | Ok(
+                Action::Help
+                | Action::Version
+                | Action::List { .. }
+                | Action::ListModules,
+            ) => true,
+        }
+    }
+
+    #[test]
+    fn cli_flag_combinations_satisfy_invariants_and_never_panic() {
+        let token = one_of(&[
+            "-t",
+            "5",
+            "0",
+            "-s",
+            "42",
+            "-m",
+            "mod_a",
+            "-k",
+            "pat",
+            "--skip",
+            "bad",
+            "--exact",
+            "--ignored",
+            "--include-ignored",
+            "-o",
+            "quiet",
+            "json",
+            "--verbose",
+            "-j",
+            "2",
+            "auto",
+            "-e",
+            "1",
+            "-r",
+            "regs",
+            "--worker-mode",
+            "threads",
+            "processes",
+            "--attempt-timeout",
+            "0.5",
+            "-f",
+            "fp.json",
+            "--since",
+            "main",
+            "--changed",
+            "src/a.rs",
+            "--list",
+            "-l",
+            "--",
+            "filter",
+        ])
+        .map(str::to_string);
+
+        let input = tuples((bounded_vecs(0, 8, token), bools(), bools()));
+        crate::check_with_seed(
+            crate::prop(
+                "arbitrary CLI token sequences satisfy parse and apply_defaults invariants",
+                input,
+                |(args, default_procs, has_default_timeout): (
+                    Vec<String>,
+                    bool,
+                    bool,
+                )| {
+                    let opts = if default_procs {
+                        MainOptions::new().processes(true)
+                    } else {
+                        MainOptions::new()
+                    };
+                    let default_to = (default_procs && has_default_timeout)
+                        .then_some(Duration::from_secs(2));
+                    let result = apply_defaults(
+                        parse(args.clone(), 30.0),
+                        &opts,
+                        default_to,
+                    );
+                    action_invariants_hold(&args, &result)
+                },
+            )
+            .attempts(300),
+            37,
+        );
+    }
+}

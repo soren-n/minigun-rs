@@ -776,4 +776,92 @@ mod tests {
         assert!(after_unwind.iter().all(|p| !p.exists()));
         let _ = crate::fixture::remove_tree(&dir);
     }
+
+    fn mixed_spec() -> Spec {
+        crate::conj![
+            crate::prop("pass_fast", int_range(0, 9), |_: i32| true)
+                .attempts(10),
+            crate::prop("fail_threshold", int_range(0, 99), |x: i32| x < 35)
+                .attempts(100),
+            crate::prop("panic_threshold", int_range(0, 99), |x: i32| {
+                assert!(x < 40, "too big");
+                true
+            })
+            .attempts(100),
+            crate::prop("err_threshold", int_range(0, 99), |x: i32| {
+                if x < 45 { Ok(()) } else { Err(x) }
+            })
+            .attempts(100),
+        ]
+    }
+
+    #[test]
+    fn ordered_dispatcher_matches_sequential_across_jobs_and_mixes() {
+        use crate::generate::{bools, bounded_vecs, ints, one_of, tuples};
+
+        let item_gen = tuples((
+            one_of(&[
+                "pass_fast",
+                "fail_threshold",
+                "panic_threshold",
+                "err_threshold",
+            ])
+            .map(str::to_string),
+            bools(),
+        ));
+        let case_gen = tuples((
+            ints::<u64>(),
+            int_range(2usize, 6),
+            bounded_vecs(0, 8, item_gen),
+        ));
+        crate::check_with_seed(
+            crate::prop(
+                "parallel::evaluate matches single-job order and outcomes",
+                case_gen,
+                |(seed, jobs, spec_items): (
+                    u64,
+                    usize,
+                    Vec<(String, bool)>,
+                )| {
+                    let entries: Vec<Entry> = spec_items
+                        .into_iter()
+                        .map(|(desc, negated)| Entry {
+                            recorded: Vec::new(),
+                            module: 0,
+                            build: mixed_spec,
+                            desc,
+                            negated,
+                        })
+                        .collect();
+                    let eval_with = |j: usize| {
+                        let mut log = Log::default();
+                        evaluate(
+                            seed,
+                            &entries,
+                            j,
+                            &mut |_| Allowance {
+                                max_attempts: 100,
+                                deadline: None,
+                                shrink_deadline: None,
+                            },
+                            &mut |_| {},
+                            &mut log,
+                        );
+                        let timeless: Vec<Outcome> = log
+                            .1
+                            .into_iter()
+                            .map(|o| Outcome {
+                                duration: std::time::Duration::ZERO,
+                                ..o
+                            })
+                            .collect();
+                        (log.0, timeless)
+                    };
+                    eval_with(1) == eval_with(jobs)
+                },
+            )
+            .attempts(40),
+            29,
+        );
+    }
 }

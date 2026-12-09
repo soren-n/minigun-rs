@@ -488,6 +488,7 @@ mod tests {
         let scalars = choice(vec![
             bools().map(Json::Bool),
             ints::<u64>().map(Json::Int),
+            ints::<i64>().map(Json::signed),
             floats::<f64>().map(Json::Float),
             texts().map(Json::Str),
             constant(Json::Null),
