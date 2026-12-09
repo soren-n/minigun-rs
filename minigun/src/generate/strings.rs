@@ -59,10 +59,13 @@ pub fn chars(alphabet: &str) -> Generator<char> {
         .collect();
     let distinct = first.iter().enumerate().filter(|&(i, &f)| i == f).count();
     let size = u128::try_from(distinct).expect("a count fits");
+    let last_pos = (alphabet.len() - 1) as u64;
+    let to_char: Rc<dyn Fn(usize) -> char> =
+        Rc::new(move |index| alphabet[index]);
     Generator::new(count(Some(size)), move |rng| {
-        let index = first[rng.draw_int(0, alphabet.len() - 1)];
-        let alphabet = Rc::clone(&alphabet);
-        Some(shrink::integer(0, index).map(move |index| alphabet[index]))
+        #[allow(clippy::cast_possible_truncation)]
+        let index = first[rng.lemire(last_pos) as usize];
+        Some(shrink::map_rc(shrink::integer(0, index), &to_char))
     })
 }
 
@@ -83,6 +86,7 @@ fn char_index(c: char) -> u32 {
 }
 
 /// The character at `index` among the characters, surrogates skipped.
+#[cfg(test)]
 fn char_at(index: u32) -> char {
     let code = if index >= SURROGATES_START {
         index + SURROGATES
@@ -109,26 +113,57 @@ pub fn char_range(lower_bound: char, upper_bound: char) -> Generator<char> {
          {lower_bound:?} > {upper_bound:?}"
     );
     let (low, high) = (char_index(lower_bound), char_index(upper_bound));
-    let to_char: std::rc::Rc<dyn Fn(u32) -> char> = std::rc::Rc::new(char_at);
+    let span = u64::from(high - low);
     Generator::new(count(Some(u128::from(high - low) + 1)), move |rng| {
-        let index = rng.draw_int(low, high);
-        Some(shrink::map_rc(shrink::integer(low, index), &to_char))
+        #[allow(clippy::cast_possible_truncation)]
+        let index = low + rng.lemire(span) as u32;
+        Some(shrink::char_from_index(low, index))
     })
 }
 
+/// Stack buffer size for pre-sizing multi-byte UTF-8 strings without reallocs.
+const DRAW_STRING_STACK_CHARS: usize = 128;
+
 /// A string of `lower_bound..=upper_bound` characters drawn from
 /// `alphabet`, as minigun-py's `_draw_string`.
+#[allow(clippy::cast_possible_truncation)]
 fn draw_string(
     rng: &mut Rng,
     lower_bound: usize,
     upper_bound: usize,
     alphabet: &[char],
+    all_ascii: bool,
 ) -> shrink::Dissection<String> {
     let length = rng.draw_int(lower_bound, upper_bound);
-    let mut value = String::with_capacity(length);
-    for _ in 0..length {
-        value.push(*rng.choice(alphabet));
-    }
+    let last_pos = (alphabet.len() - 1) as u64;
+    let value = if length == 0 {
+        String::new()
+    } else if all_ascii {
+        let mut bytes = Vec::with_capacity(length);
+        for _ in 0..length {
+            bytes.push(alphabet[rng.lemire(last_pos) as usize] as u8);
+        }
+        String::from_utf8(bytes).expect("all_ascii guarantees valid UTF-8")
+    } else if length <= DRAW_STRING_STACK_CHARS {
+        let mut chars = ['\0'; DRAW_STRING_STACK_CHARS];
+        let mut total_bytes = 0usize;
+        for slot in &mut chars[..length] {
+            let ch = alphabet[rng.lemire(last_pos) as usize];
+            total_bytes += ch.len_utf8();
+            *slot = ch;
+        }
+        let mut value = String::with_capacity(total_bytes);
+        for &ch in &chars[..length] {
+            value.push(ch);
+        }
+        value
+    } else {
+        let mut value = String::with_capacity(length);
+        for _ in 0..length {
+            value.push(alphabet[rng.lemire(last_pos) as usize]);
+        }
+        value
+    };
     shrink::string(value, lower_bound)
 }
 
@@ -156,10 +191,11 @@ fn draw_string(
 #[must_use]
 pub fn strings(alphabet: &str) -> Generator<String> {
     let alphabet = alphabet_chars("strings", alphabet);
+    let all_ascii = alphabet.iter().all(char::is_ascii);
     let size = Cardinality::finite(alphabet.len() as u64);
     Generator::new(sized_cardinality(0, COLLECTION_BOUND, size), move |rng| {
         let bound = draw_small_nat(rng);
-        Some(draw_string(rng, 0, bound, &alphabet))
+        Some(draw_string(rng, 0, bound, &alphabet, all_ascii))
     })
 }
 
@@ -187,10 +223,19 @@ pub fn bounded_strings(
          {lower_bound} > {upper_bound}"
     );
     let alphabet = alphabet_chars("bounded_strings", alphabet);
+    let all_ascii = alphabet.iter().all(char::is_ascii);
     let size = Cardinality::finite(alphabet.len() as u64);
     Generator::new(
         sized_cardinality(lower_bound, upper_bound, size),
-        move |rng| Some(draw_string(rng, lower_bound, upper_bound, &alphabet)),
+        move |rng| {
+            Some(draw_string(
+                rng,
+                lower_bound,
+                upper_bound,
+                &alphabet,
+                all_ascii,
+            ))
+        },
     )
 }
 

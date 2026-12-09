@@ -150,8 +150,16 @@ pub fn weighted_choice<T: Clone + 'static>(
         total > 0,
         "weighted_choice requires a positive total weight"
     );
+    let span = total - 1;
     Generator::new(sum(&generators), move |rng| {
-        rng.weighted_choice(&weights, &generators).sample(rng)
+        let mut point = rng.lemire(span);
+        for (&weight, generator) in weights.iter().zip(&generators) {
+            if point < weight {
+                return generator.sample(rng);
+            }
+            point -= weight;
+        }
+        unreachable!("the drawn point lies below the total weight")
     })
 }
 

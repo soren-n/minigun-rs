@@ -146,20 +146,43 @@ pub fn nonzero_int_range<T: Integer>(
     // Only a range below zero has negative values, and -1 exists there.
     let negative_target =
         (lower_bound < T::ZERO).then(|| upper_bound.min(integer_at(-1)));
-    let span = upper_bound.to_offset() - lower_bound.to_offset();
-    // Drawn from a range one shorter, skipping over zero, so every
-    // non-zero value is equally likely.
-    let drawn_upper = T::from_offset(upper_bound.to_offset() - skipped);
-    Generator::new(count((span - skipped).checked_add(1)), move |rng| {
-        let mut value = rng.draw_int(lower_bound, drawn_upper);
-        if holds_zero && value >= T::ZERO {
-            value = T::from_offset(value.to_offset() + 1);
+    let lower_off = lower_bound.to_offset();
+    let span = upper_bound.to_offset() - lower_off;
+    let drawn_span = span - skipped;
+    let cardinality = count(drawn_span.checked_add(1));
+    if const { std::mem::size_of::<T>() <= 8 } {
+        let lower_u64 = lower_bound.to_u64_offset();
+        let drawn_span_u64 =
+            (upper_bound.to_u64_offset() - lower_u64) - u64::from(holds_zero);
+        let zero_u64 = T::ZERO.to_u64_offset();
+        let pos_target_u64 = positive_target.to_u64_offset();
+        let neg_target_u64 =
+            negative_target.map(crate::integer::sealed::Sealed::to_u64_offset);
+        return Generator::new(cardinality, move |rng| {
+            let mut value_u64 = lower_u64 + rng.lemire(drawn_span_u64);
+            if holds_zero && value_u64 >= zero_u64 {
+                value_u64 += 1;
+            }
+            let target_u64 = match neg_target_u64 {
+                Some(t) if value_u64 < zero_u64 => t,
+                _ => pos_target_u64,
+            };
+            Some(shrink::integer_from_u64_offset(target_u64, value_u64))
+        });
+    }
+    let zero_off = T::ZERO.to_offset();
+    let pos_target_off = positive_target.to_offset();
+    let neg_target_off = negative_target.map(Integer::to_offset);
+    Generator::new(cardinality, move |rng| {
+        let mut value_off = lower_off + rng.draw_offset(drawn_span);
+        if holds_zero && value_off >= zero_off {
+            value_off += 1;
         }
-        let target = match negative_target {
-            Some(target) if value < T::ZERO => target,
-            _ => positive_target,
+        let target_off = match neg_target_off {
+            Some(t) if value_off < zero_off => t,
+            _ => pos_target_off,
         };
-        Some(shrink::integer(target, value))
+        Some(shrink::integer_from_u128_offset(target_off, value_off))
     })
 }
 
@@ -207,14 +230,17 @@ const TINY_EXPONENT: f64 = -20.0;
 /// The range holds zero and is more than one point, so it extends to at
 /// least one side of zero.
 fn draw_tiny<F: Float>(rng: &mut Rng, lower_bound: F, upper_bound: F) -> F {
-    let mut signs = Vec::with_capacity(2);
+    let mut signs = [0.0f64; 2];
+    let mut len = 0usize;
     if lower_bound < F::ZERO {
-        signs.push(-1.0);
+        signs[len] = -1.0;
+        len += 1;
     }
     if upper_bound > F::ZERO {
-        signs.push(1.0);
+        signs[len] = 1.0;
+        len += 1;
     }
-    let sign: f64 = *rng.choice(&signs);
+    let sign: f64 = *rng.choice(&signs[..len]);
     let magnitude = match rng.draw_int(0u8, 2) {
         0 => return F::from_f64(sign * 0.0),
         1 => F::SMALLEST_SUBNORMAL.to_f64(),

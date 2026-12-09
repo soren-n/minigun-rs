@@ -348,6 +348,105 @@ pub fn integer<T: Integer>(target: T, value: T) -> Dissection<T> {
     integer_node(target, target, value.to_offset(), true)
 }
 
+/// Fast path for [`integer`] when `target` and `value` are already in 64-bit
+/// offset space (`size_of::<T>() <= 8`).
+#[inline]
+pub(crate) fn integer_from_u64_offset<T: Integer>(
+    target: u64,
+    value: u64,
+) -> Dissection<T> {
+    integer_node_u64(target, value, true)
+}
+
+/// Fast path for [`integer`] when `target` and `value` are already in 128-bit
+/// offset space.
+#[inline]
+pub(crate) fn integer_from_u128_offset<T: Integer>(
+    target: u128,
+    value: u128,
+) -> Dissection<T> {
+    integer_node(target, target, value, true)
+}
+
+/// Zero-allocation inline dissection of a `char` index (surrogates skipped)
+/// shrinking toward `low`.
+#[inline]
+pub(crate) fn char_from_index(low: u32, index: u32) -> Dissection<char> {
+    char_node(u64::from(low), u64::from(index), true)
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn char_at_u64(index: u64) -> char {
+    const SURROGATES_START: u32 = 0xd800;
+    const SURROGATES: u32 = 0x800;
+    let idx = index as u32;
+    let code = if idx >= SURROGATES_START {
+        idx + SURROGATES
+    } else {
+        idx
+    };
+    char::from_u32(code).expect("an index below the character count")
+}
+
+struct CharIndexIter {
+    previous: u64,
+    value: u64,
+    target_pending: bool,
+}
+
+impl Iterator for CharIndexIter {
+    type Item = Dissection<char>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.target_pending {
+            self.target_pending = false;
+            return Some(singleton(char_at_u64(self.previous)));
+        }
+        let candidate = halfway_u64(self.previous, self.value);
+        if candidate == self.previous {
+            return None;
+        }
+        let child = char_node(self.previous, candidate, false);
+        self.previous = candidate;
+        Some(child)
+    }
+}
+
+fn char_root_iter(
+    data: [u64; 3],
+) -> Box<dyn Iterator<Item = Dissection<char>>> {
+    Box::new(CharIndexIter {
+        previous: data[0],
+        value: data[1],
+        target_pending: true,
+    })
+}
+
+fn char_child_iter(
+    data: [u64; 3],
+) -> Box<dyn Iterator<Item = Dissection<char>>> {
+    Box::new(CharIndexIter {
+        previous: data[0],
+        value: data[1],
+        target_pending: false,
+    })
+}
+
+#[inline]
+fn char_node(bound: u64, value: u64, from_target: bool) -> Dissection<char> {
+    let target_pending = from_target && value != bound;
+    if !target_pending && halfway_u64(bound, value) == bound {
+        return singleton(char_at_u64(value));
+    }
+    let make = if target_pending {
+        char_root_iter
+    } else {
+        char_child_iter
+    };
+    Dissection::new(char_at_u64(value), Stream::inline([bound, value, 0], make))
+}
+
 /// The midpoint from `previous` toward `value`, truncated toward
 /// `previous`.
 #[inline]

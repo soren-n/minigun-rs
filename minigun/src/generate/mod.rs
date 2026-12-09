@@ -253,12 +253,22 @@ pub fn int_range<T: Integer>(lower_bound: T, upper_bound: T) -> Generator<T> {
          {lower_bound:?} > {upper_bound:?}"
     );
     let target = lower_bound.max(T::ZERO.min(upper_bound));
-    let span = upper_bound.to_offset() - lower_bound.to_offset();
-    Generator::new(count(span.checked_add(1)), move |rng| {
-        Some(shrink::integer(
-            target,
-            rng.draw_int(lower_bound, upper_bound),
-        ))
+    let lower_off = lower_bound.to_offset();
+    let span = upper_bound.to_offset() - lower_off;
+    let cardinality = count(span.checked_add(1));
+    if const { std::mem::size_of::<T>() <= 8 } {
+        let lower_u64 = lower_bound.to_u64_offset();
+        let span_u64 = upper_bound.to_u64_offset() - lower_u64;
+        let target_u64 = target.to_u64_offset();
+        return Generator::new(cardinality, move |rng| {
+            let value_u64 = lower_u64 + rng.lemire(span_u64);
+            Some(shrink::integer_from_u64_offset(target_u64, value_u64))
+        });
+    }
+    let target_off = target.to_offset();
+    Generator::new(cardinality, move |rng| {
+        let value_off = lower_off + rng.draw_offset(span);
+        Some(shrink::integer_from_u128_offset(target_off, value_off))
     })
 }
 
