@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 
 use super::{
-    COLLECTION_BOUND, Generator, bounded_vecs, draw_small_nat, draw_vec,
-    sized_cardinality, vecs,
+    COLLECTION_BOUND, Generator, draw_small_nat, draw_vec, draw_vec_head,
+    sized_cardinality,
 };
 use crate::cardinality::Cardinality;
 use crate::rng::Rng;
@@ -26,12 +26,24 @@ pub fn options<T: Clone + 'static>(
     generator: Generator<T>,
 ) -> Generator<Option<T>> {
     let cardinality = generator.cardinality() + Cardinality::ONE;
-    Generator::new(cardinality, move |rng| {
-        if rng.probability() < NONE_CHANCE {
-            return Some(shrink::singleton(None));
-        }
-        Some(shrink::option_some(generator.sample(rng)?))
-    })
+    let pure = generator.is_pure();
+    Generator::with_pure_state(
+        cardinality,
+        pure,
+        generator,
+        |generator, rng| {
+            if rng.probability() < NONE_CHANCE {
+                return Some(shrink::singleton(None));
+            }
+            Some(shrink::option_some(generator.sample(rng)?))
+        },
+        |generator, rng| {
+            if rng.probability() < NONE_CHANCE {
+                return Some(None);
+            }
+            Some(Some(generator.sample_head_pure(rng)?))
+        },
+    )
 }
 
 /// A generator of `Result`s: `Ok` of a value from `ok` or `Err` of a
@@ -45,16 +57,29 @@ pub fn results<T: Clone + 'static, E: Clone + 'static>(
     err: Generator<E>,
 ) -> Generator<Result<T, E>> {
     let cardinality = ok.cardinality() + err.cardinality();
+    let pure = ok.is_pure() && err.is_pure();
     let wrap_ok: std::rc::Rc<dyn Fn(T) -> Result<T, E>> = std::rc::Rc::new(Ok);
     let wrap_err: std::rc::Rc<dyn Fn(E) -> Result<T, E>> =
         std::rc::Rc::new(Err);
-    Generator::new(cardinality, move |rng| {
-        if rng.draw_bool() {
-            Some(shrink::map_rc(ok.sample(rng)?, &wrap_ok))
-        } else {
-            Some(shrink::map_rc(err.sample(rng)?, &wrap_err))
-        }
-    })
+    Generator::with_pure_state(
+        cardinality,
+        pure,
+        (ok, err, wrap_ok, wrap_err),
+        |(ok, err, wrap_ok, wrap_err), rng| {
+            if rng.draw_bool() {
+                Some(shrink::map_rc(ok.sample(rng)?, wrap_ok))
+            } else {
+                Some(shrink::map_rc(err.sample(rng)?, wrap_err))
+            }
+        },
+        |(ok, err, _, _), rng| {
+            if rng.draw_bool() {
+                Some(Ok(ok.sample_head_pure(rng)?))
+            } else {
+                Some(Err(err.sample_head_pure(rng)?))
+            }
+        },
+    )
 }
 
 /// A generator of boxed values from `generator`, shrinking as its values
@@ -63,7 +88,18 @@ pub fn results<T: Clone + 'static, E: Clone + 'static>(
 // By value, as every generator constructor takes its parts.
 #[allow(clippy::needless_pass_by_value)]
 pub fn boxes<T: Clone + 'static>(generator: Generator<T>) -> Generator<Box<T>> {
-    generator.map(Box::new)
+    let cardinality = generator.cardinality();
+    let pure = generator.is_pure();
+    let wrap: std::rc::Rc<dyn Fn(T) -> Box<T>> = std::rc::Rc::new(Box::new);
+    Generator::with_pure_state(
+        cardinality,
+        pure,
+        (generator, wrap),
+        |(generator, wrap), rng| {
+            Some(shrink::map_rc(generator.sample(rng)?, wrap))
+        },
+        |(generator, _), rng| Some(Box::new(generator.sample_head_pure(rng)?)),
+    )
 }
 
 /// A generator of arrays of `N` values from `generator`, drawn in order.
@@ -86,6 +122,7 @@ pub fn arrays<T: Clone + 'static, const N: usize>(
 ) -> Generator<[T; N]> {
     let exponent = Cardinality::finite(u64::try_from(N).unwrap_or(u64::MAX));
     let cardinality = generator.cardinality().pow(exponent);
+    let pure = generator.is_pure();
     let to_array: std::rc::Rc<dyn Fn(Vec<T>) -> [T; N]> =
         std::rc::Rc::new(|elements: Vec<T>| {
             // The sequence keeps N elements: no removals below N.
@@ -94,12 +131,26 @@ pub fn arrays<T: Clone + 'static, const N: usize>(
             };
             array
         });
-    Generator::new(cardinality, move |rng| {
-        let elements = (0..N)
-            .map(|_| generator.sample(rng))
-            .collect::<Option<Vec<_>>>()?;
-        Some(shrink::map_rc(shrink::sequence(elements, N), &to_array))
-    })
+    Generator::with_pure_state(
+        cardinality,
+        pure,
+        (generator, to_array),
+        |(generator, to_array), rng| {
+            let elements = (0..N)
+                .map(|_| generator.sample(rng))
+                .collect::<Option<Vec<_>>>()?;
+            Some(shrink::map_rc(shrink::sequence(elements, N), to_array))
+        },
+        |(generator, _), rng| {
+            let elements = (0..N)
+                .map(|_| generator.sample_head_pure(rng))
+                .collect::<Option<Vec<_>>>()?;
+            let Ok(array) = <[T; N]>::try_from(elements) else {
+                unreachable!("N elements fit in [T; N]")
+            };
+            Some(array)
+        },
+    )
 }
 
 /// A generator of `VecDeque`s, drawn and shrunk as [`vecs`]' vectors.
@@ -107,7 +158,27 @@ pub fn arrays<T: Clone + 'static, const N: usize>(
 pub fn vec_deques<T: Clone + 'static>(
     generator: Generator<T>,
 ) -> Generator<VecDeque<T>> {
-    vecs(generator).map(VecDeque::from)
+    let cardinality =
+        sized_cardinality(0, COLLECTION_BOUND, generator.cardinality());
+    let pure = generator.is_pure();
+    let to_deque: std::rc::Rc<dyn Fn(Vec<T>) -> VecDeque<T>> =
+        std::rc::Rc::new(VecDeque::from);
+    Generator::with_pure_state(
+        cardinality,
+        pure,
+        (generator, to_deque),
+        |(generator, to_deque), rng| {
+            let bound = draw_small_nat(rng);
+            Some(shrink::map_rc(
+                draw_vec(rng, 0, bound, generator)?,
+                to_deque,
+            ))
+        },
+        |(generator, _), rng| {
+            let bound = draw_small_nat(rng);
+            Some(VecDeque::from(draw_vec_head(rng, 0, bound, generator)?))
+        },
+    )
 }
 
 /// A generator of `VecDeque`s, drawn and shrunk as [`bounded_vecs`]'
@@ -122,7 +193,30 @@ pub fn bounded_vec_deques<T: Clone + 'static>(
     upper_bound: usize,
     generator: Generator<T>,
 ) -> Generator<VecDeque<T>> {
-    bounded_vecs(lower_bound, upper_bound, generator).map(VecDeque::from)
+    assert!(
+        lower_bound <= upper_bound,
+        "bounded_vecs requires lower_bound <= upper_bound, got \
+         {lower_bound} > {upper_bound}"
+    );
+    let cardinality =
+        sized_cardinality(lower_bound, upper_bound, generator.cardinality());
+    let pure = generator.is_pure();
+    let to_deque: std::rc::Rc<dyn Fn(Vec<T>) -> VecDeque<T>> =
+        std::rc::Rc::new(VecDeque::from);
+    Generator::with_pure_state(
+        cardinality,
+        pure,
+        (lower_bound, upper_bound, generator, to_deque),
+        |(lo, hi, generator, to_deque), rng| {
+            Some(shrink::map_rc(
+                draw_vec(rng, *lo, *hi, generator)?,
+                to_deque,
+            ))
+        },
+        |(lo, hi, generator, _), rng| {
+            Some(VecDeque::from(draw_vec_head(rng, *lo, *hi, generator)?))
+        },
+    )
 }
 
 /// Panics unless `lower_bound <= upper_bound`, naming `name`.
@@ -262,7 +356,33 @@ where
     K: Ord + Clone + 'static,
     V: Clone + 'static,
 {
-    unsized_map(keys, values, |entries| entries.into_iter().collect())
+    let item = keys.cardinality() * values.cardinality();
+    let pure = keys.is_pure() && values.is_pure();
+    let collect: MapCollector<K, V, BTreeMap<K, V>> =
+        std::rc::Rc::new(|entries| entries.into_iter().collect());
+    Generator::with_pure_state(
+        sized_cardinality(0, COLLECTION_BOUND, item),
+        pure,
+        (keys, values, collect),
+        |(keys, values, collect), rng| {
+            let bound = draw_small_nat(rng);
+            Some(shrink::map_rc(
+                draw_entries(rng, 0, bound, keys, values)?,
+                collect,
+            ))
+        },
+        |(keys, values, _), rng| {
+            let bound = draw_small_nat(rng);
+            let size = rng.draw_int(0, bound);
+            let mut map = BTreeMap::new();
+            for _ in 0..size {
+                let k = keys.sample_head_pure(rng)?;
+                let v = values.sample_head_pure(rng)?;
+                map.insert(k, v);
+            }
+            Some(map)
+        },
+    )
 }
 
 /// A generator of `BTreeMap`s of `lower_bound..=upper_bound` entries
@@ -283,9 +403,31 @@ where
     V: Clone + 'static,
 {
     check_bounds("bounded_btree_maps", lower_bound, upper_bound);
-    bounded_map(lower_bound, upper_bound, keys, values, |entries| {
-        entries.into_iter().collect()
-    })
+    let item = keys.cardinality() * values.cardinality();
+    let pure = keys.is_pure() && values.is_pure();
+    let collect: MapCollector<K, V, BTreeMap<K, V>> =
+        std::rc::Rc::new(|entries| entries.into_iter().collect());
+    Generator::with_pure_state(
+        sized_cardinality(lower_bound, upper_bound, item),
+        pure,
+        (lower_bound, upper_bound, keys, values, collect),
+        |(lo, hi, keys, values, collect), rng| {
+            Some(shrink::map_rc(
+                draw_entries(rng, *lo, *hi, keys, values)?,
+                collect,
+            ))
+        },
+        |(lo, hi, keys, values, _), rng| {
+            let size = rng.draw_int(*lo, *hi);
+            let mut map = BTreeMap::new();
+            for _ in 0..size {
+                let k = keys.sample_head_pure(rng)?;
+                let v = values.sample_head_pure(rng)?;
+                map.insert(k, v);
+            }
+            Some(map)
+        },
+    )
 }
 
 /// A generator of `HashMap`s of up to 100 entries drawn, biased small,
@@ -333,7 +475,29 @@ where
 pub fn btree_sets<T: Ord + Clone + 'static>(
     generator: Generator<T>,
 ) -> Generator<BTreeSet<T>> {
-    unsized_set(generator, |elements| elements.into_iter().collect())
+    let cardinality =
+        sized_cardinality(0, COLLECTION_BOUND, generator.cardinality());
+    let pure = generator.is_pure();
+    let collect: std::rc::Rc<dyn Fn(Vec<T>) -> BTreeSet<T>> =
+        std::rc::Rc::new(|elements| elements.into_iter().collect());
+    Generator::with_pure_state(
+        cardinality,
+        pure,
+        (generator, collect),
+        |(generator, collect), rng| {
+            let bound = draw_small_nat(rng);
+            Some(shrink::map_rc(draw_vec(rng, 0, bound, generator)?, collect))
+        },
+        |(generator, _), rng| {
+            let bound = draw_small_nat(rng);
+            let length = rng.draw_int(0, bound);
+            let mut set = BTreeSet::new();
+            for _ in 0..length {
+                set.insert(generator.sample_head_pure(rng)?);
+            }
+            Some(set)
+        },
+    )
 }
 
 /// A generator of `BTreeSet`s of `lower_bound..=upper_bound` elements
@@ -350,9 +514,27 @@ pub fn bounded_btree_sets<T: Ord + Clone + 'static>(
     generator: Generator<T>,
 ) -> Generator<BTreeSet<T>> {
     check_bounds("bounded_btree_sets", lower_bound, upper_bound);
-    bounded_set(lower_bound, upper_bound, generator, |elements| {
-        elements.into_iter().collect()
-    })
+    let cardinality =
+        sized_cardinality(lower_bound, upper_bound, generator.cardinality());
+    let pure = generator.is_pure();
+    let collect: std::rc::Rc<dyn Fn(Vec<T>) -> BTreeSet<T>> =
+        std::rc::Rc::new(|elements| elements.into_iter().collect());
+    Generator::with_pure_state(
+        cardinality,
+        pure,
+        (lower_bound, upper_bound, generator, collect),
+        |(lo, hi, generator, collect), rng| {
+            Some(shrink::map_rc(draw_vec(rng, *lo, *hi, generator)?, collect))
+        },
+        |(lo, hi, generator, _), rng| {
+            let length = rng.draw_int(*lo, *hi);
+            let mut set = BTreeSet::new();
+            for _ in 0..length {
+                set.insert(generator.sample_head_pure(rng)?);
+            }
+            Some(set)
+        },
+    )
 }
 
 /// A generator of `HashSet`s of up to 100 elements drawn, biased small,
@@ -387,7 +569,7 @@ pub fn bounded_hash_sets<T: Hash + Eq + Clone + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generate::{bools, constant, int_range};
+    use crate::generate::{bools, constant, int_range, vecs};
     use crate::testing::heads;
 
     fn draws<T: Clone + 'static>(

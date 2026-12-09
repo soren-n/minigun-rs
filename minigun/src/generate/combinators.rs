@@ -116,9 +116,14 @@ pub fn choice<T: Clone + 'static>(
         !generators.is_empty(),
         "choice requires at least one generator"
     );
-    Generator::new(sum(&generators), move |rng| {
-        rng.choice(&generators).sample(rng)
-    })
+    let pure = generators.iter().all(Generator::is_pure);
+    Generator::with_pure_state(
+        sum(&generators),
+        pure,
+        generators,
+        |generators, rng| rng.choice(generators).sample(rng),
+        |generators, rng| rng.choice(generators).sample_head_pure(rng),
+    )
 }
 
 /// A generator that draws from one of the generators with probability
@@ -151,16 +156,30 @@ pub fn weighted_choice<T: Clone + 'static>(
         "weighted_choice requires a positive total weight"
     );
     let span = total - 1;
-    Generator::new(sum(&generators), move |rng| {
+    let pure = generators.iter().all(Generator::is_pure);
+    let pick = |weights: &[u64], rng: &mut Rng, span: u64| -> usize {
         let mut point = rng.lemire(span);
-        for (&weight, generator) in weights.iter().zip(&generators) {
+        for (i, &weight) in weights.iter().enumerate() {
             if point < weight {
-                return generator.sample(rng);
+                return i;
             }
             point -= weight;
         }
         unreachable!("the drawn point lies below the total weight")
-    })
+    };
+    Generator::with_pure_state(
+        sum(&generators),
+        pure,
+        (weights, generators, span),
+        move |(weights, generators, span), rng| {
+            let idx = pick(weights, rng, *span);
+            generators[idx].sample(rng)
+        },
+        move |(weights, generators, span), rng| {
+            let idx = pick(weights, rng, *span);
+            generators[idx].sample_head_pure(rng)
+        },
+    )
 }
 
 /// A generator built by `thunk` on its first draw, then reused.
@@ -225,9 +244,16 @@ pub fn rngs() -> Generator<Rng> {
 pub fn map_vec<T: Clone + 'static>(
     generators: Vec<Generator<T>>,
 ) -> Generator<Vec<T>> {
-    Generator::new(product(&generators), move |rng| {
-        Some(shrink::braid(sample_all(rng, &generators)?))
-    })
+    let pure = generators.iter().all(Generator::is_pure);
+    Generator::with_pure_state(
+        product(&generators),
+        pure,
+        generators,
+        |generators, rng| Some(shrink::braid(sample_all(rng, generators)?)),
+        |generators, rng| {
+            generators.iter().map(|g| g.sample_head_pure(rng)).collect()
+        },
+    )
 }
 
 /// A generator of pairs, one value from each generator, shrinking
@@ -266,6 +292,8 @@ fn braided_triple<
     })
 }
 
+type MapFn<I, O> = Rc<dyn Fn(I) -> O>;
+
 /// A generator of vectors from `items` with a value from `item` pushed:
 /// minigun-py's `list_append`. The vector and the value shrink
 /// round-robin.
@@ -274,10 +302,28 @@ pub fn vec_push<T: Clone + 'static>(
     items: Generator<Vec<T>>,
     item: Generator<T>,
 ) -> Generator<Vec<T>> {
-    braided_pair(items, item).map(|(mut items, item)| {
+    let cardinality = items.cardinality * item.cardinality;
+    let pure = items.is_pure() && item.is_pure();
+    let push_fn: MapFn<(Vec<T>, T), Vec<T>> = Rc::new(|(mut items, item)| {
         items.push(item);
         items
-    })
+    });
+    Generator::with_pure_state(
+        cardinality,
+        pure,
+        (items, item, push_fn),
+        |(items, item, push_fn), rng| {
+            let a = items.sample(rng)?;
+            let b = item.sample(rng)?;
+            Some(shrink::map_rc((a, b).product(), push_fn))
+        },
+        |(items, item, _), rng| {
+            let mut a = items.sample_head_pure(rng)?;
+            let b = item.sample_head_pure(rng)?;
+            a.push(b);
+            Some(a)
+        },
+    )
 }
 
 /// The keys and value generators of a fixed-key map.
@@ -316,8 +362,28 @@ where
     let (keys, generators) = split_entries("map_btree_map", entries, |keys| {
         keys.iter().collect::<BTreeSet<_>>().len() == keys.len()
     });
-    map_vec(generators)
-        .map(move |values| keys.iter().cloned().zip(values).collect())
+    let pure = generators.iter().all(Generator::is_pure);
+    let keys_map = Rc::clone(&keys);
+    let to_map: Rc<dyn Fn(Vec<V>) -> BTreeMap<K, V>> =
+        Rc::new(move |values| keys_map.iter().cloned().zip(values).collect());
+    Generator::with_pure_state(
+        product(&generators),
+        pure,
+        (keys, generators, to_map),
+        |(_, generators, to_map), rng| {
+            Some(shrink::map_rc(
+                shrink::braid(sample_all(rng, generators)?),
+                to_map,
+            ))
+        },
+        |(keys, generators, _), rng| {
+            let mut map = BTreeMap::new();
+            for (k, g) in keys.iter().zip(generators) {
+                map.insert(k.clone(), g.sample_head_pure(rng)?);
+            }
+            Some(map)
+        },
+    )
 }
 
 /// A generator of `HashMap`s with fixed keys, one value per key from its
@@ -357,10 +423,31 @@ where
     K: Ord + Clone + 'static,
     V: Clone + 'static,
 {
-    braided_triple(entries, key, value).map(|(mut entries, key, value)| {
+    type InsertFn<K, V> = Rc<dyn Fn((BTreeMap<K, V>, K, V)) -> BTreeMap<K, V>>;
+    let cardinality = entries.cardinality * key.cardinality * value.cardinality;
+    let pure = entries.is_pure() && key.is_pure() && value.is_pure();
+    let insert_fn: InsertFn<K, V> = Rc::new(|(mut entries, key, value)| {
         entries.insert(key, value);
         entries
-    })
+    });
+    Generator::with_pure_state(
+        cardinality,
+        pure,
+        (entries, key, value, insert_fn),
+        |(entries, key, value, insert_fn), rng| {
+            let a = entries.sample(rng)?;
+            let b = key.sample(rng)?;
+            let c = value.sample(rng)?;
+            Some(shrink::map_rc((a, b, c).product(), insert_fn))
+        },
+        |(entries, key, value, _), rng| {
+            let mut a = entries.sample_head_pure(rng)?;
+            let b = key.sample_head_pure(rng)?;
+            let c = value.sample_head_pure(rng)?;
+            a.insert(b, c);
+            Some(a)
+        },
+    )
 }
 
 /// A generator of `HashMap`s from `entries` with an entry from `key` and
@@ -392,7 +479,27 @@ where
 pub fn map_btree_set<T: Ord + Clone + 'static>(
     generators: Vec<Generator<T>>,
 ) -> Generator<BTreeSet<T>> {
-    map_vec(generators).map(|elements| elements.into_iter().collect())
+    let pure = generators.iter().all(Generator::is_pure);
+    let to_set: Rc<dyn Fn(Vec<T>) -> BTreeSet<T>> =
+        Rc::new(|elements| elements.into_iter().collect());
+    Generator::with_pure_state(
+        product(&generators),
+        pure,
+        (generators, to_set),
+        |(generators, to_set), rng| {
+            Some(shrink::map_rc(
+                shrink::braid(sample_all(rng, generators)?),
+                to_set,
+            ))
+        },
+        |(generators, _), rng| {
+            let mut set = BTreeSet::new();
+            for g in generators {
+                set.insert(g.sample_head_pure(rng)?);
+            }
+            Some(set)
+        },
+    )
 }
 
 /// A generator of `HashSet`s with one element from each generator, drawn
@@ -414,10 +521,29 @@ pub fn btree_set_insert<T: Ord + Clone + 'static>(
     items: Generator<BTreeSet<T>>,
     item: Generator<T>,
 ) -> Generator<BTreeSet<T>> {
-    braided_pair(items, item).map(|(mut items, item)| {
-        items.insert(item);
-        items
-    })
+    let cardinality = items.cardinality * item.cardinality;
+    let pure = items.is_pure() && item.is_pure();
+    let insert_fn: MapFn<(BTreeSet<T>, T), BTreeSet<T>> =
+        Rc::new(|(mut items, item)| {
+            items.insert(item);
+            items
+        });
+    Generator::with_pure_state(
+        cardinality,
+        pure,
+        (items, item, insert_fn),
+        |(items, item, insert_fn), rng| {
+            let a = items.sample(rng)?;
+            let b = item.sample(rng)?;
+            Some(shrink::map_rc((a, b).product(), insert_fn))
+        },
+        |(items, item, _), rng| {
+            let mut a = items.sample_head_pure(rng)?;
+            let b = item.sample_head_pure(rng)?;
+            a.insert(b);
+            Some(a)
+        },
+    )
 }
 
 /// A generator of `HashSet`s from `items` with a value from `item`

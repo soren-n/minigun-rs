@@ -96,23 +96,67 @@ pub use strings::{
     DEFAULT_ALPHABET, PRINTABLE, bounded_strings, char_range, chars, strings,
 };
 
-/// The sampler of a [`Generator<T>`]: draws a dissection, or `None` on a
-/// discard.
-type Sampler<T> = Rc<dyn Fn(&mut Rng) -> Option<Dissection<T>>>;
+/// Internal generator implementation supporting an optional pure head-only
+/// fast path (used by `search_with_progress` and `Generator::bind` to skip
+/// constructing shrink trees and cloning heads on passing attempts).
+pub(crate) trait GenImpl<T> {
+    fn sample(&self, rng: &mut Rng) -> Option<Dissection<T>>;
+
+    fn is_pure(&self) -> bool {
+        false
+    }
+
+    fn sample_head_pure(&self, rng: &mut Rng) -> Option<T> {
+        self.sample(rng).map(|dissection| dissection.head)
+    }
+}
+
+struct FnGen<F>(F);
+
+impl<T, F: Fn(&mut Rng) -> Option<Dissection<T>>> GenImpl<T> for FnGen<F> {
+    fn sample(&self, rng: &mut Rng) -> Option<Dissection<T>> {
+        (self.0)(rng)
+    }
+}
+
+struct PureStateGen<State, S, H> {
+    state: State,
+    pure: bool,
+    sample_fn: S,
+    head_fn: H,
+}
+
+impl<T, State, S, H> GenImpl<T> for PureStateGen<State, S, H>
+where
+    S: Fn(&State, &mut Rng) -> Option<Dissection<T>>,
+    H: Fn(&State, &mut Rng) -> Option<T>,
+{
+    fn sample(&self, rng: &mut Rng) -> Option<Dissection<T>> {
+        (self.sample_fn)(&self.state, rng)
+    }
+
+    fn is_pure(&self) -> bool {
+        self.pure
+    }
+
+    fn sample_head_pure(&self, rng: &mut Rng) -> Option<T> {
+        (self.head_fn)(&self.state, rng)
+    }
+}
 
 /// A generator of values of type `T`, with their shrink trees.
 ///
 /// Generators are cheap to clone (clones share the sampler) and are not
 /// `Send`: each thread builds its own.
 pub struct Generator<T> {
-    sample: Sampler<T>,
+    imp: Rc<dyn GenImpl<T>>,
     cardinality: Cardinality,
 }
 
 impl<T> Clone for Generator<T> {
     fn clone(&self) -> Self {
         Generator {
-            sample: Rc::clone(&self.sample),
+            imp: Rc::clone(&self.imp),
             cardinality: self.cardinality,
         }
     }
@@ -135,15 +179,55 @@ impl<T: Clone + 'static> Generator<T> {
         sample: impl Fn(&mut Rng) -> Option<Dissection<T>> + 'static,
     ) -> Generator<T> {
         Generator {
-            sample: Rc::new(sample),
+            imp: Rc::new(FnGen(sample)),
             cardinality,
         }
     }
 
+    /// A generator with shared state and an optional pure head-only fast path.
+    pub(crate) fn with_pure_state<State, S, H>(
+        cardinality: Cardinality,
+        pure: bool,
+        state: State,
+        sample_fn: S,
+        head_fn: H,
+    ) -> Generator<T>
+    where
+        State: 'static,
+        S: Fn(&State, &mut Rng) -> Option<Dissection<T>> + 'static,
+        H: Fn(&State, &mut Rng) -> Option<T> + 'static,
+    {
+        Generator {
+            imp: Rc::new(PureStateGen {
+                state,
+                pure,
+                sample_fn,
+                head_fn,
+            }),
+            cardinality,
+        }
+    }
+
+    /// Whether this generator is a deterministic built-in whose head can be
+    /// drawn directly without building a shrink tree, and redrawn identically
+    /// from the saved `Rng` state on failure.
+    #[inline]
+    pub(crate) fn is_pure(&self) -> bool {
+        self.imp.is_pure()
+    }
+
+    /// Draw only the head value (valid when [`is_pure`](Self::is_pure) is true),
+    /// advancing `rng` identically to [`sample`](Self::sample).
+    #[inline]
+    pub(crate) fn sample_head_pure(&self, rng: &mut Rng) -> Option<T> {
+        self.imp.sample_head_pure(rng)
+    }
+
     /// Draw a value with its shrink tree, or `None` when the draw is
     /// discarded.
+    #[inline]
     pub fn sample(&self, rng: &mut Rng) -> Option<Dissection<T>> {
-        (self.sample)(rng)
+        self.imp.sample(rng)
     }
 
     /// The cardinality of the generator's domain.
@@ -203,7 +287,12 @@ impl<T: Clone + 'static> Generator<T> {
     ) -> Generator<R> {
         let source = self.clone();
         Generator::new(Cardinality::INFINITE, move |rng| {
-            let chosen = func(source.sample(rng)?.head);
+            let head = if source.is_pure() {
+                source.sample_head_pure(rng)?
+            } else {
+                source.sample(rng)?.head
+            };
+            let chosen = func(head);
             chosen.sample(rng)
         })
     }
@@ -213,7 +302,7 @@ impl<T: Clone + 'static> Generator<T> {
     #[must_use]
     pub fn with_cardinality(&self, cardinality: Cardinality) -> Generator<T> {
         Generator {
-            sample: Rc::clone(&self.sample),
+            imp: Rc::clone(&self.imp),
             cardinality,
         }
     }
@@ -231,9 +320,13 @@ pub fn constant<T: Clone + 'static>(value: T) -> Generator<T> {
 /// `false`.
 #[must_use]
 pub fn bools() -> Generator<bool> {
-    Generator::new(Cardinality::finite(2), |rng| {
-        Some(shrink::boolean(rng.draw_bool()))
-    })
+    Generator::with_pure_state(
+        Cardinality::finite(2),
+        true,
+        (),
+        |(), rng| Some(shrink::boolean(rng.draw_bool())),
+        |(), rng| Some(rng.draw_bool()),
+    )
 }
 
 /// A generator of integers `n` with `lower_bound <= n <= upper_bound`,
@@ -260,16 +353,32 @@ pub fn int_range<T: Integer>(lower_bound: T, upper_bound: T) -> Generator<T> {
         let lower_u64 = lower_bound.to_u64_offset();
         let span_u64 = upper_bound.to_u64_offset() - lower_u64;
         let target_u64 = target.to_u64_offset();
-        return Generator::new(cardinality, move |rng| {
-            let value_u64 = lower_u64 + rng.lemire(span_u64);
-            Some(shrink::integer_from_u64_offset(target_u64, value_u64))
-        });
+        return Generator::with_pure_state(
+            cardinality,
+            true,
+            (lower_u64, span_u64, target_u64),
+            |&(lower, span, target), rng| {
+                let value = lower + rng.lemire(span);
+                Some(shrink::integer_from_u64_offset(target, value))
+            },
+            |&(lower, span, _), rng| {
+                Some(T::from_u64_offset(lower + rng.lemire(span)))
+            },
+        );
     }
     let target_off = target.to_offset();
-    Generator::new(cardinality, move |rng| {
-        let value_off = lower_off + rng.draw_offset(span);
-        Some(shrink::integer_from_u128_offset(target_off, value_off))
-    })
+    Generator::with_pure_state(
+        cardinality,
+        true,
+        (lower_off, span, target_off),
+        |&(lower, span, target), rng| {
+            let value = lower + rng.draw_offset(span);
+            Some(shrink::integer_from_u128_offset(target, value))
+        },
+        |&(lower, span, _), rng| {
+            Some(T::from_offset(lower + rng.draw_offset(span)))
+        },
+    )
 }
 
 /// The cardinality of a count, `None` standing for 2^128.
@@ -314,6 +423,22 @@ fn draw_vec<T: Clone + 'static>(
     Some(shrink::sequence(elements, lower_bound))
 }
 
+/// A vector of `lower_bound..=upper_bound` heads drawn directly from a pure
+/// `generator` without building dissections.
+fn draw_vec_head<T: Clone + 'static>(
+    rng: &mut Rng,
+    lower_bound: usize,
+    upper_bound: usize,
+    generator: &Generator<T>,
+) -> Option<Vec<T>> {
+    let length = rng.draw_int(lower_bound, upper_bound);
+    let mut elements = Vec::with_capacity(length);
+    for _ in 0..length {
+        elements.push(generator.sample_head_pure(rng)?);
+    }
+    Some(elements)
+}
+
 /// A generator of vectors of up to 100 elements, biased short: the
 /// length is drawn up to a bound that is itself drawn, at most 10 with
 /// probability 0.75 and at most 100 otherwise.
@@ -324,10 +449,20 @@ fn draw_vec<T: Clone + 'static>(
 pub fn vecs<T: Clone + 'static>(generator: Generator<T>) -> Generator<Vec<T>> {
     let cardinality =
         sized_cardinality(0, COLLECTION_BOUND, generator.cardinality);
-    Generator::new(cardinality, move |rng| {
-        let bound = draw_small_nat(rng);
-        draw_vec(rng, 0, bound, &generator)
-    })
+    let pure = generator.is_pure();
+    Generator::with_pure_state(
+        cardinality,
+        pure,
+        generator,
+        |generator, rng| {
+            let bound = draw_small_nat(rng);
+            draw_vec(rng, 0, bound, generator)
+        },
+        |generator, rng| {
+            let bound = draw_small_nat(rng);
+            draw_vec_head(rng, 0, bound, generator)
+        },
+    )
 }
 
 /// A generator of vectors with a length `l` where
@@ -353,9 +488,14 @@ pub fn bounded_vecs<T: Clone + 'static>(
     );
     let cardinality =
         sized_cardinality(lower_bound, upper_bound, generator.cardinality);
-    Generator::new(cardinality, move |rng| {
-        draw_vec(rng, lower_bound, upper_bound, &generator)
-    })
+    let pure = generator.is_pure();
+    Generator::with_pure_state(
+        cardinality,
+        pure,
+        (lower_bound, upper_bound, generator),
+        |(lo, hi, generator), rng| draw_vec(rng, *lo, *hi, generator),
+        |(lo, hi, generator), rng| draw_vec_head(rng, *lo, *hi, generator),
+    )
 }
 
 /// Bits beyond which a term of a sized cardinality cannot be an `f64`.
@@ -473,10 +613,17 @@ macro_rules! tuple_impls {
             fn tuples(self) -> Generator<Self::Output> {
                 let cardinality =
                     Cardinality::ONE $(* self.$index.cardinality)+;
-                Generator::new(cardinality, move |rng| {
-                    let dissections = ($(self.$index.sample(rng)?,)+);
-                    Some(dissections.tuple())
-                })
+                let pure = $(self.$index.is_pure())&&+;
+                Generator::with_pure_state(
+                    cardinality,
+                    pure,
+                    self,
+                    |gens, rng| {
+                        let dissections = ($(gens.$index.sample(rng)?,)+);
+                        Some(dissections.tuple())
+                    },
+                    |gens, rng| Some(($(gens.$index.sample_head_pure(rng)?,)+)),
+                )
             }
         }
     )+};

@@ -90,14 +90,27 @@ pub fn ints<T: Integer>() -> Generator<T> {
     };
     let outside: u128 = if signed { 2 } else { 1 };
     let size = tiered.unsigned_abs() + outside;
-    Generator::new(count(Some(size)), move |rng| {
-        let value = if rng.probability() < BOUNDARY_CHANCE {
-            *rng.choice(&boundaries)
-        } else {
-            draw_tiered(rng, signed)
-        };
-        Some(shrink::integer(T::ZERO, value))
-    })
+    Generator::with_pure_state(
+        count(Some(size)),
+        true,
+        (boundaries, signed),
+        |(boundaries, signed), rng| {
+            let value = if rng.probability() < BOUNDARY_CHANCE {
+                *rng.choice(boundaries)
+            } else {
+                draw_tiered(rng, *signed)
+            };
+            Some(shrink::integer(T::ZERO, value))
+        },
+        |(boundaries, signed), rng| {
+            let value = if rng.probability() < BOUNDARY_CHANCE {
+                *rng.choice(boundaries)
+            } else {
+                draw_tiered(rng, *signed)
+            };
+            Some(value)
+        },
+    )
 }
 
 /// A value of up to a magnitude drawn from [`INT_TIERS`], as minigun-py's
@@ -158,32 +171,87 @@ pub fn nonzero_int_range<T: Integer>(
         let pos_target_u64 = positive_target.to_u64_offset();
         let neg_target_u64 =
             negative_target.map(crate::integer::sealed::Sealed::to_u64_offset);
-        return Generator::new(cardinality, move |rng| {
-            let mut value_u64 = lower_u64 + rng.lemire(drawn_span_u64);
-            if holds_zero && value_u64 >= zero_u64 {
-                value_u64 += 1;
-            }
-            let target_u64 = match neg_target_u64 {
-                Some(t) if value_u64 < zero_u64 => t,
-                _ => pos_target_u64,
-            };
-            Some(shrink::integer_from_u64_offset(target_u64, value_u64))
-        });
+        return Generator::with_pure_state(
+            cardinality,
+            true,
+            (
+                lower_u64,
+                drawn_span_u64,
+                zero_u64,
+                holds_zero,
+                pos_target_u64,
+                neg_target_u64,
+            ),
+            |&(lower, drawn_span, zero, holds_zero, pos_t, neg_t), rng| {
+                let mut value = lower + rng.lemire(drawn_span);
+                if holds_zero && value >= zero {
+                    value += 1;
+                }
+                let target = match neg_t {
+                    Some(t) if value < zero => t,
+                    _ => pos_t,
+                };
+                Some(shrink::integer_from_u64_offset(target, value))
+            },
+            |&(lower, drawn_span, zero, holds_zero, _, _), rng| {
+                let mut value = lower + rng.lemire(drawn_span);
+                if holds_zero && value >= zero {
+                    value += 1;
+                }
+                Some(T::from_u64_offset(value))
+            },
+        );
     }
     let zero_off = T::ZERO.to_offset();
     let pos_target_off = positive_target.to_offset();
     let neg_target_off = negative_target.map(Integer::to_offset);
-    Generator::new(cardinality, move |rng| {
-        let mut value_off = lower_off + rng.draw_offset(drawn_span);
-        if holds_zero && value_off >= zero_off {
-            value_off += 1;
+    Generator::with_pure_state(
+        cardinality,
+        true,
+        (
+            lower_off,
+            drawn_span,
+            zero_off,
+            holds_zero,
+            pos_target_off,
+            neg_target_off,
+        ),
+        |&(lower, drawn_span, zero, holds_zero, pos_t, neg_t), rng| {
+            let mut value = lower + rng.draw_offset(drawn_span);
+            if holds_zero && value >= zero {
+                value += 1;
+            }
+            let target = match neg_t {
+                Some(t) if value < zero => t,
+                _ => pos_t,
+            };
+            Some(shrink::integer_from_u128_offset(target, value))
+        },
+        |&(lower, drawn_span, zero, holds_zero, _, _), rng| {
+            let mut value = lower + rng.draw_offset(drawn_span);
+            if holds_zero && value >= zero {
+                value += 1;
+            }
+            Some(T::from_offset(value))
+        },
+    )
+}
+
+fn draw_float_value<F: Float>(rng: &mut Rng) -> F {
+    let roll = rng.probability();
+    let value = if roll < 0.05 {
+        if rng.draw_bool() { 0.0 } else { -0.0 }
+    } else if roll < 0.20 {
+        f64::from(rng.draw_int(-100i32, 100))
+    } else {
+        let magnitude = float::exp(rng.draw_float(-15.0, 15.0));
+        if rng.draw_bool() {
+            magnitude
+        } else {
+            -magnitude
         }
-        let target_off = match neg_target_off {
-            Some(t) if value_off < zero_off => t,
-            _ => pos_target_off,
-        };
-        Some(shrink::integer_from_u128_offset(target_off, value_off))
-    })
+    };
+    F::from_f64(value)
 }
 
 /// A generator of finite floats of type `F`.
@@ -196,22 +264,13 @@ pub fn nonzero_int_range<T: Integer>(
 /// Values shrink toward zero.
 #[must_use]
 pub fn floats<F: Float>() -> Generator<F> {
-    Generator::new(Cardinality::INFINITE, |rng| {
-        let roll = rng.probability();
-        let value = if roll < 0.05 {
-            if rng.draw_bool() { 0.0 } else { -0.0 }
-        } else if roll < 0.20 {
-            f64::from(rng.draw_int(-100i32, 100))
-        } else {
-            let magnitude = float::exp(rng.draw_float(-15.0, 15.0));
-            if rng.draw_bool() {
-                magnitude
-            } else {
-                -magnitude
-            }
-        };
-        Some(shrink::floating(F::ZERO, F::from_f64(value)))
-    })
+    Generator::with_pure_state(
+        Cardinality::INFINITE,
+        true,
+        (),
+        |(), rng| Some(shrink::floating(F::ZERO, draw_float_value(rng))),
+        |(), rng| Some(draw_float_value(rng)),
+    )
 }
 
 /// Chance of drawing each bound of a float range.
@@ -338,23 +397,40 @@ fn floats_between<F: Float>(
         lower_bound
     };
     let holds_zero = lower_bound <= F::ZERO && F::ZERO <= upper_bound;
-    Generator::new(Cardinality::INFINITE, move |rng| {
+    let draw_val = |rng: &mut Rng,
+                    lower_bound: F,
+                    upper_bound: F,
+                    edges: bool,
+                    holds_zero: bool|
+     -> F {
         if edges {
             let roll = rng.probability();
             if roll < BOUND_CHANCE {
-                return Some(shrink::floating(target, lower_bound));
+                return lower_bound;
             }
             if roll < 2.0 * BOUND_CHANCE {
-                return Some(shrink::floating(target, upper_bound));
+                return upper_bound;
             }
             if holds_zero && roll < 2.0 * BOUND_CHANCE + TINY_CHANCE {
-                let tiny = draw_tiny(rng, lower_bound, upper_bound);
-                return Some(shrink::floating(target, tiny));
+                return draw_tiny(rng, lower_bound, upper_bound);
             }
         }
-        let value = rng.draw_float(lower_bound.to_f64(), upper_bound.to_f64());
-        Some(shrink::floating(target, F::from_f64(value)))
-    })
+        F::from_f64(rng.draw_float(lower_bound.to_f64(), upper_bound.to_f64()))
+    };
+    Generator::with_pure_state(
+        Cardinality::INFINITE,
+        true,
+        (lower_bound, upper_bound, target, edges, holds_zero),
+        move |&(lo, hi, target, edges, holds_zero), rng| {
+            Some(shrink::floating(
+                target,
+                draw_val(rng, lo, hi, edges, holds_zero),
+            ))
+        },
+        move |&(lo, hi, _, edges, holds_zero), rng| {
+            Some(draw_val(rng, lo, hi, edges, holds_zero))
+        },
+    )
 }
 
 #[cfg(test)]

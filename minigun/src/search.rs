@@ -857,6 +857,7 @@ where
 
 /// [`find_counter_example`], naming arguments, replaying recorded draws, and
 /// emitting explicit [`SearchEvent`] progress callbacks when configured.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn search_with_progress<A, V>(
     rng: &mut Rng,
     law: impl Fn(A) -> V,
@@ -886,6 +887,7 @@ where
     let limit = if failed.is_some() { 0 } else { max_attempts };
     let mut attempts = limit;
     let mut discards = 0;
+    let pure = generator.is_pure();
     for attempt in 0..limit {
         if attempt - discards >= crate::budget::MINIMUM_BASELINE
             && deadline.is_some_and(|deadline| Instant::now() >= deadline)
@@ -893,18 +895,32 @@ where
             attempts = attempt;
             break;
         }
+        let rng_state = if pure || hooks.progress.is_some() {
+            rng.state()
+        } else {
+            [0; 4]
+        };
         if let Some(progress) = hooks.progress.as_deref_mut() {
             progress(SearchEvent::TryingDraw {
                 attempt,
                 discards,
-                rng_state: rng.state(),
+                rng_state,
             });
         }
-        let Some(dissection) = generator.sample(rng) else {
-            discards += 1;
-            continue;
+        let (args, dissection) = if pure {
+            let Some(args) = generator.sample_head_pure(rng) else {
+                discards += 1;
+                continue;
+            };
+            (args, None)
+        } else {
+            let Some(dissection) = generator.sample(rng) else {
+                discards += 1;
+                continue;
+            };
+            let args = dissection.head.clone();
+            (args, Some(dissection))
         };
-        let args = dissection.head.clone();
         if let Some(progress) = hooks.progress.as_deref_mut() {
             progress(SearchEvent::RunningAttempt { attempt });
         }
@@ -917,6 +933,14 @@ where
             Evaluation::Holds => {}
             Evaluation::Discarded => discards += 1,
             Evaluation::Fails(failure) => {
+                let dissection = match dissection {
+                    Some(d) => d,
+                    None => generator
+                        .sample(&mut Rng::from_state(rng_state))
+                        .expect(
+                            "pure generator redraw from saved state cannot discard",
+                        ),
+                };
                 attempts = attempt + 1;
                 failed = Some(FailedAttempt {
                     dissection,
@@ -2689,5 +2713,187 @@ mod tests {
             |m| m.len() <= 32,
             200,
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sample_head_pure_matches_sample_head_and_rng_state() {
+        use crate::generate::{
+            DEFAULT_ALPHABET, arrays, bounded_btree_maps, bounded_btree_sets,
+            bounded_strings, bounded_vec_deques, bounded_vecs, boxes,
+            btree_map_insert, btree_maps, btree_set_insert, btree_sets,
+            char_range, chars, choice, constant, float_range, floats,
+            hash_maps, hash_sets, int_range, ints, map_btree_map,
+            map_btree_set, map_vec, nonzero_int_range, options, results,
+            strings, tuples, uniform_float_range, vec_deques, vec_push, vecs,
+            weighted_choice,
+        };
+
+        fn assert_pure_matches<
+            T: Clone + PartialEq + std::fmt::Debug + 'static,
+        >(
+            generator: &Generator<T>,
+            eq: fn(&T, &T) -> bool,
+        ) {
+            assert!(generator.is_pure(), "expected generator to be pure");
+            let gen_clone = generator.clone();
+            crate::check_with_seed(
+                crate::prop(
+                    "pure_matches_sample",
+                    ints::<u64>(),
+                    move |seed| {
+                        let mut r_pure = Rng::seed(seed);
+                        let mut r_full = Rng::seed(seed);
+                        for _ in 0..8 {
+                            let h_pure =
+                                gen_clone.sample_head_pure(&mut r_pure);
+                            let h_full =
+                                gen_clone.sample(&mut r_full).map(|d| d.head);
+                            if r_pure.state() != r_full.state() {
+                                return false;
+                            }
+                            match (h_pure, h_full) {
+                                (Some(a), Some(b)) if eq(&a, &b) => {}
+                                (None, None) => {}
+                                _ => return false,
+                            }
+                        }
+                        true
+                    },
+                )
+                .attempts(32),
+                0x5A17_F00D,
+            );
+        }
+
+        assert_pure_matches(&crate::generate::bools(), |a, b| a == b);
+        assert_pure_matches(&int_range(-50i32, 50), |a, b| a == b);
+        assert_pure_matches(&ints::<i128>(), |a, b| a == b);
+        assert_pure_matches(&nonzero_int_range(-20i64, 20), |a, b| a == b);
+        assert_pure_matches(&floats::<f64>(), |a, b| {
+            a.to_bits() == b.to_bits()
+        });
+        assert_pure_matches(&floats::<f32>(), |a, b| {
+            a.to_bits() == b.to_bits()
+        });
+        assert_pure_matches(&float_range(-10.0f64, 10.0), |a, b| {
+            a.to_bits() == b.to_bits()
+        });
+        assert_pure_matches(&float_range(-10.0f32, 10.0), |a, b| {
+            a.to_bits() == b.to_bits()
+        });
+        assert_pure_matches(&uniform_float_range(-5.0f64, 5.0), |a, b| {
+            a.to_bits() == b.to_bits()
+        });
+        assert_pure_matches(&uniform_float_range(-5.0f32, 5.0), |a, b| {
+            a.to_bits() == b.to_bits()
+        });
+        assert_pure_matches(&chars("abcdef😀β"), |a, b| a == b);
+        assert_pure_matches(&char_range('a', 'z'), |a, b| a == b);
+        assert_pure_matches(&strings(DEFAULT_ALPHABET), |a, b| a == b);
+        assert_pure_matches(&bounded_strings(1, 20, "ab😀"), |a, b| a == b);
+        assert_pure_matches(&vecs(int_range(0u8, 50)), |a, b| a == b);
+        assert_pure_matches(
+            &bounded_vecs(2, 10, int_range(0u8, 20)),
+            |a, b| a == b,
+        );
+        assert_pure_matches(&vec_deques(int_range(0u8, 20)), |a, b| a == b);
+        assert_pure_matches(
+            &bounded_vec_deques(1, 5, int_range(0u8, 20)),
+            |a, b| a == b,
+        );
+        assert_pure_matches(&arrays::<_, 4>(int_range(0u8, 20)), |a, b| a == b);
+        assert_pure_matches(&boxes(int_range(0i32, 50)), |a, b| a == b);
+        assert_pure_matches(&options(int_range(0i32, 50)), |a, b| a == b);
+        assert_pure_matches(
+            &results(int_range(0i32, 50), int_range(0u8, 20)),
+            |a, b| a == b,
+        );
+        assert_pure_matches(
+            &btree_maps(int_range(0u8, 15), int_range(0i32, 20)),
+            |a, b| a == b,
+        );
+        assert_pure_matches(
+            &bounded_btree_maps(1, 6, int_range(0u8, 10), int_range(0i32, 10)),
+            |a, b| a == b,
+        );
+        assert_pure_matches(&btree_sets(int_range(0u8, 20)), |a, b| a == b);
+        assert_pure_matches(
+            &bounded_btree_sets(1, 6, int_range(0u8, 20)),
+            |a, b| a == b,
+        );
+        assert_pure_matches(
+            &tuples((
+                int_range(0i32, 30),
+                vecs(int_range(0u8, 10)),
+                floats::<f32>(),
+            )),
+            |(a0, a1, a2), (b0, b1, b2)| {
+                a0 == b0 && a1 == b1 && a2.to_bits() == b2.to_bits()
+            },
+        );
+        assert_pure_matches(
+            &choice(vec![int_range(0, 10), int_range(10, 20)]),
+            |a, b| a == b,
+        );
+        assert_pure_matches(
+            &weighted_choice(vec![
+                (1, int_range(0, 10)),
+                (3, int_range(10, 20)),
+            ]),
+            |a, b| a == b,
+        );
+        assert_pure_matches(
+            &map_vec(vec![int_range(0u8, 10), int_range(0u8, 10)]),
+            |a, b| a == b,
+        );
+        assert_pure_matches(
+            &vec_push(
+                bounded_vecs(1, 3, int_range(0u8, 10)),
+                int_range(0u8, 10),
+            ),
+            |a, b| a == b,
+        );
+        assert_pure_matches(
+            &map_btree_map(vec![
+                (1u8, int_range(0, 10)),
+                (2u8, int_range(0, 10)),
+            ]),
+            |a, b| a == b,
+        );
+        assert_pure_matches(
+            &btree_map_insert(
+                btree_maps(int_range(0u8, 5), int_range(0, 10)),
+                int_range(0u8, 5),
+                int_range(0, 10),
+            ),
+            |a, b| a == b,
+        );
+        assert_pure_matches(
+            &map_btree_set(vec![int_range(0u8, 10), int_range(0u8, 10)]),
+            |a, b| a == b,
+        );
+        assert_pure_matches(
+            &btree_set_insert(
+                btree_sets(int_range(0u8, 10)),
+                int_range(0u8, 10),
+            ),
+            |a, b| a == b,
+        );
+
+        // Impure generators must stay impure (never take the head-only path).
+        assert!(!constant(7i32).is_pure());
+        assert!(!float_range(1.0f64, 1.0).is_pure());
+        assert!(!int_range(0, 10).map(|x| x + 1).is_pure());
+        assert!(!int_range(0, 10).filter(|x| *x > 0).is_pure());
+        assert!(!int_range(0, 10).bind(constant).is_pure());
+        assert!(!hash_maps(int_range(0u8, 5), int_range(0u8, 5)).is_pure());
+        assert!(!hash_sets(int_range(0u8, 5)).is_pure());
+        assert!(!choice(vec![int_range(0, 10), constant(5)]).is_pure());
+        assert!(
+            !weighted_choice(vec![(1, int_range(0, 10)), (2, constant(5))])
+                .is_pure()
+        );
+        assert!(!vecs(constant(1i32)).is_pure());
     }
 }

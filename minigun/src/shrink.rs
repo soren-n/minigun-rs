@@ -377,7 +377,7 @@ pub(crate) fn char_from_index(low: u32, index: u32) -> Dissection<char> {
 
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
-fn char_at_u64(index: u64) -> char {
+pub(crate) fn char_at_u64(index: u64) -> char {
     const SURROGATES_START: u32 = 0xd800;
     const SURROGATES: u32 = 0x800;
     let idx = index as u32;
