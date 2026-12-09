@@ -61,10 +61,6 @@ pub(crate) enum Output {
     /// minigun-py's rich report.
     #[default]
     Rich,
-    /// The report of [`check`](crate::check), not an `--output` mode: each
-    /// counterexample on stderr as it is found, and each label
-    /// distribution and failure on stdout as its property ends.
-    Plain,
     /// The verdict, then each failure.
     Quiet,
     /// One JSON document, printed at the end.

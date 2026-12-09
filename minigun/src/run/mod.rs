@@ -63,13 +63,13 @@
 //!   with `--examples`. Overrides `attempt_timeout` in
 //!   [`main!`](crate::main!);
 //! - `-f`, `--footprints FILE`: record per-property covered project files
-//!   in `FILE` (see [`footprint`]) using process mode, `-C
+//!   in `FILE` (see [`crate::footprint`]) using process mode, `-C
 //!   instrument-coverage` and rustup's `llvm-tools` component. Defaults
 //!   `--worker-mode` to `processes` unless `--worker-mode threads` is
 //!   explicitly passed with `--since`/`--changed` (read-only selection);
 //!   refused with `--examples`, `--list` and `--list-modules`;
 //! - `--since REF`: run only properties reached by git changes since the
-//!   merge base of `REF` and `HEAD` (see [`changes`]). Mutually exclusive
+//!   merge base of `REF` and `HEAD` (see [`crate::changes`]). Mutually exclusive
 //!   with `--changed`; requires `--footprints`;
 //! - `--changed PATH`: run only properties reached by `PATH` (repeatable;
 //!   `-` reads paths from stdin). Mutually exclusive with `--since`;
@@ -122,533 +122,48 @@
 //! exit code follows the verdict in every report. Errors that stop a run
 //! before it starts are printed as text whatever the report.
 
+mod check;
+mod cli;
+mod footprints;
+mod select;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::BufRead as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::budget::{PropertyPlan, TimeBudget, baseline_attempts, plan};
-use crate::changes;
+use crate::budget::{PropertyPlan, TimeBudget, plan};
 use crate::fixture;
-use crate::footprint::{self, Footprint};
 use crate::parallel;
 use crate::process::{self, FootprintRecorder, ProcessSummary};
 use crate::regressions::{self, Regression, RegressionsError};
 use crate::report::{
-    ChangesReport, Color, ModuleReport, Output, Painter, Report,
-    arguments_text, describe_changes, describe_found, describe_outcome,
-    describe_path, examples_json, examples_text, exception_text,
-    format_distribution, indent, short_of_limit,
+    ModuleReport, Output, Painter, Report, arguments_text, describe_changes,
+    describe_found, examples_json, examples_text, exception_text, indent,
+    short_of_limit,
 };
 use crate::search::CounterExample;
-use crate::specify::{
-    self, Allowance, Observer, Outcome, Prop, Recorded, Spec,
-    SpecificationError,
+use crate::specify::{self, Outcome, Prop, Recorded, Spec, SpecificationError};
+
+pub use check::{CheckOptions, check, check_with, check_with_seed};
+
+use cli::{
+    Action, ExamplesConfig, ExecutionPlan, RUN_NAME, RunConfig, USAGE,
+    apply_defaults, parse, positive_seconds,
 };
+use footprints::{FootprintState, finalize_footprints, prepare_footprints};
+use select::{Refusal, select_modules, select_properties};
 
 /// A module of a run: its name and the function that builds its
 /// specification.
 pub type Module = (&'static str, fn() -> Spec);
 
-/// The name under which `--list` lists the whole run, as one test.
-const RUN_NAME: &str = "minigun";
-
-/// How properties are evaluated: in-process worker threads (default) or
-/// isolated worker processes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum WorkerMode {
-    #[default]
-    Threads,
-    Processes,
-}
-
-impl WorkerMode {
-    /// The choice `text` names: `threads` or `processes`.
-    fn parse(text: &str) -> Option<WorkerMode> {
-        match text {
-            "threads" => Some(WorkerMode::Threads),
-            "processes" => Some(WorkerMode::Processes),
-            _ => None,
-        }
-    }
-}
-
-/// The settings a command line gives.
-#[derive(Debug, Default, PartialEq)]
-struct Settings {
-    time_budget: Duration,
-    seed: Option<u64>,
-    /// `--modules`: the modules to run, all when empty.
-    modules: Vec<String>,
-    /// `--select` patterns and, unless `exact`, the positional filters.
-    select: Vec<String>,
-    /// With `--exact`, the positional filters: whole descriptions, or
-    /// [`RUN_NAME`].
-    exact: Vec<String>,
-    /// `--skip` filters: properties whose descriptions contain one, or
-    /// with `--exact` equal one, are not run.
-    skip: Vec<String>,
-    /// `--exact` was given.
-    exact_mode: bool,
-    /// `--ignored`: run only the ignored properties, of which there are
-    /// none.
-    ignored: bool,
-    /// `--output`: the report.
-    output: Output,
-    /// `--color`: when the rich report is coloured.
-    color: Color,
-    /// `--jobs`: how many properties run at once; one when `None`.
-    jobs: Option<usize>,
-    /// `--verbose`: failures show their shrink paths.
-    verbose: bool,
-    /// `--examples`: show the arguments of each property's first attempts
-    /// instead of running.
-    examples: Option<usize>,
-    /// `--regressions`: the directory of the modules' regressions files.
-    regressions: Option<PathBuf>,
-    /// `--worker-mode`: explicit CLI override; `None` defers to `MainOptions`.
-    worker_mode: Option<WorkerMode>,
-    /// `--attempt-timeout`: per-attempt timeout in process mode.
-    attempt_timeout: Option<Duration>,
-    /// `--footprints`: JSON file recording which project files each property
-    /// runs.
-    footprints: Option<PathBuf>,
-    /// `--since`: git reference for change-based selection.
-    since: Option<String>,
-    /// `--changed`: explicitly listed changed file paths (`-` reads stdin).
-    changed: Option<Vec<String>>,
-}
-
-/// The harness's usage, printed for `--help` and after an argument
-/// error.
-const USAGE: &str = "\
-Usage: <test binary> [OPTIONS] [FILTER...]
-
-A FILTER selects the properties whose descriptions contain it, as
---select does.
-
-Options:
-  -t, --time-budget SECONDS  the run's time budget, shared equally by its
-                             properties
-  -s, --seed SEED            the run seed, a u64; drawn fresh when omitted
-  -m, --modules NAME         run only this module; repeatable
-  -k, --select PATTERN       run only the properties whose descriptions
-                             contain PATTERN; repeatable
-  -o, --output MODE          the report: rich (the default), quiet or json
-      --verbose              show each counterexample's shrink path
-  -e, --examples COUNT       show the arguments of each property's first
-                             COUNT attempts with the seed, run nothing
-  -j, --jobs N|auto          run N properties at once, or one per CPU
-                             (default 1); the budget is worker time
-  -r, --regressions DIR      replay the counterexamples recorded in
-                             DIR/<module>.json before each property's
-                             own attempts, and record every new failure
-                             there; keep DIR in version control
-      --worker-mode MODE     where properties run: threads (the default)
-                             or processes (catches aborts/crashes and
-                             captures output)
-      --attempt-timeout SEC  kill and shrink an evaluation after SEC
-                             seconds (requires --worker-mode processes)
-  -f, --footprints FILE      record per-property project file footprints in
-                             FILE (requires -C instrument-coverage and
-                             rustup's llvm-tools component)
-      --since REF            run only properties reached by git changes
-                             since REF (requires --footprints)
-      --changed PATH         run only properties reached by PATH (repeatable;
-                             '-' reads paths from stdin; requires --footprints)
-  -l, --list-modules         list the modules and exit
-  -v, --version              print minigun's version and exit
-  -h, --help                 print this help
-
-Accepted for libtest compatibility: --skip FILTER, --exact, --list,
---format pretty|terse and -q/--quiet (the listing's format), --ignored,
---include-ignored, --nocapture/--no-capture, --show-output,
---test-threads N,
---color auto|always|never (the rich report's colour). Options end at
---.";
-
-/// What parsing a command line gave: settings to run with, a request
-/// for help, or an error.
-#[derive(Debug, PartialEq)]
-enum Parsed {
-    Run(Settings),
-    Help,
-    /// `--version`.
-    Version,
-    /// `--list`: list the run as one test, or with `ignored` nothing.
-    List {
-        ignored: bool,
-        terse: bool,
-    },
-    /// `--list-modules`.
-    ListModules,
-    /// `--examples COUNT`: show the arguments of each selected property's
-    /// first `count` attempts.
-    Examples {
-        count: usize,
-        settings: Settings,
-    },
-}
-
-/// Parse the harness's arguments, `default_budget` seconds unless
-/// `--time-budget` overrides it.
-#[allow(clippy::too_many_lines)]
-fn parse(
-    args: impl IntoIterator<Item = String>,
-    default_budget: f64,
-) -> Result<Parsed, String> {
-    let mut time_budget = default_budget;
-    // As given, for messages: the flag's text, or the declared budget.
-    let mut budget_text = default_budget.to_string();
-    let mut settings = Settings::default();
-    let mut filters = Vec::new();
-    let (mut list, mut list_modules, mut terse, mut include_ignored) =
-        (false, false, false, false);
-    let mut budget_given = false;
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        // As libtest's, options end at `--`; what follows is filters.
-        if arg == "--" {
-            filters.extend(args.by_ref());
-            break;
-        }
-        let (flag, attached) = match arg.split_once('=') {
-            Some((flag, value)) if flag.starts_with("--") => {
-                (flag.to_string(), Some(value.to_string()))
-            }
-            _ => (arg.clone(), None),
-        };
-        let mut value = |name: &str| {
-            attached
-                .clone()
-                .or_else(|| args.next())
-                .ok_or_else(|| format!("{name} requires a value"))
-        };
-        match flag.as_str() {
-            "-t" | "--time-budget" => {
-                let text = value("--time-budget")?;
-                budget_given = true;
-                budget_text.clone_from(&text);
-                time_budget = text.parse().map_err(|_| {
-                    format!("--time-budget expects a number of seconds, got '{text}'")
-                })?;
-            }
-            "-s" | "--seed" => {
-                let text = value("--seed")?;
-                settings.seed = Some(text.parse().map_err(|_| {
-                    format!("--seed expects an unsigned 64-bit integer, got '{text}'")
-                })?);
-            }
-            "-m" | "--modules" => settings.modules.push(value("--modules")?),
-            "-k" | "--select" => settings.select.push(value("--select")?),
-            "--skip" => settings.skip.push(value("--skip")?),
-            "-r" | "--regressions" => {
-                let text = value("--regressions")?;
-                if text.is_empty() {
-                    return Err(
-                        "--regressions expects a directory, got ''".to_string()
-                    );
-                }
-                settings.regressions = Some(PathBuf::from(text));
-            }
-            "-f" | "--footprints" => {
-                let text = value("--footprints")?;
-                if text.is_empty() {
-                    return Err(
-                        "--footprints expects a file path, got ''".to_string()
-                    );
-                }
-                settings.footprints = Some(PathBuf::from(text));
-            }
-            "--since" => {
-                let text = value("--since")?;
-                if text.is_empty() {
-                    return Err(
-                        "--since expects a git reference, got ''".to_string()
-                    );
-                }
-                settings.since = Some(text);
-            }
-            "--changed" => {
-                let text = value("--changed")?;
-                if text.is_empty() {
-                    return Err(
-                        "--changed expects a file path, got ''".to_string()
-                    );
-                }
-                settings.changed.get_or_insert_with(Vec::new).push(text);
-            }
-            "-o" | "--output" | "-j" | "--jobs" | "-e" | "--examples"
-            | "--color" | "--worker-mode" | "--attempt-timeout" => {
-                let name = match flag.as_str() {
-                    "-o" => "--output",
-                    "-j" => "--jobs",
-                    "-e" => "--examples",
-                    long => long,
-                };
-                report_flag(&mut settings, name, &value(name)?)?;
-            }
-            "--format" | "--test-threads" => {
-                let text = value(&flag)?;
-                if let Some(format) = libtest_value(&flag, &text)? {
-                    terse = format;
-                }
-            }
-            // The flags without a value refuse one rather than drop it.
-            _ if attached.is_some() => {
-                return Err(format!("unrecognized argument '{arg}'"));
-            }
-            "-h" | "--help" => return Ok(Parsed::Help),
-            "-v" | "--version" => return Ok(Parsed::Version),
-            "-l" | "--list-modules" => list_modules = true,
-            "--verbose" => settings.verbose = true,
-            "--list" => list = true,
-            "--exact" => settings.exact_mode = true,
-            "--ignored" => settings.ignored = true,
-            "--include-ignored" => include_ignored = true,
-            // As libtest's, an alias of the terse format.
-            "-q" | "--quiet" => terse = true,
-            // libtest's own help spells it --no-capture; cargo and
-            // cargo-nextest pass --nocapture.
-            "--nocapture" | "--no-capture" | "--show-output" => {}
-            _ if arg == "-" || !arg.starts_with('-') => filters.push(arg),
-            _ => return Err(format!("unrecognized argument '{arg}'")),
-        }
-    }
-    let listing = if list_modules {
-        Some("--list-modules")
-    } else {
-        list.then_some("--list")
-    };
-    check_combination(&settings, &filters, listing, include_ignored)?;
-    settings.time_budget = budget(time_budget, &budget_text)?;
-    if settings.exact_mode {
-        settings.exact = filters;
-    } else {
-        settings.select.extend(filters);
-    }
-    request(settings, listing, terse, budget_given)
-}
-
-/// What a command line asks for, given its settings, the listing flag
-/// given (if any), whether a listing is terse and whether
-/// `--time-budget` was given.
-fn request(
-    settings: Settings,
-    listing: Option<&str>,
-    terse: bool,
-    budget_given: bool,
-) -> Result<Parsed, String> {
-    Ok(match (listing, settings.examples) {
-        (Some("--list-modules"), _) => Parsed::ListModules,
-        (Some(_), _) => Parsed::List {
-            ignored: settings.ignored,
-            terse,
-        },
-        (None, Some(count)) => {
-            check_examples(&settings, budget_given)?;
-            Parsed::Examples { count, settings }
-        }
-        (None, None) => Parsed::Run(settings),
-    })
-}
-
-/// Refuse the flags of how tests run with `--examples`, as minigun-py
-/// does: `--time-budget` (when `budget_given`), `--jobs` other than one,
-/// `--regressions`, `--verbose`, `--worker-mode` and `--attempt-timeout`.
-fn check_examples(
-    settings: &Settings,
-    budget_given: bool,
-) -> Result<(), String> {
-    let conflicting: Vec<&str> = [
-        ("--time-budget", budget_given),
-        ("--jobs", settings.jobs.is_some_and(|jobs| jobs != 1)),
-        ("--regressions", settings.regressions.is_some()),
-        ("--verbose", settings.verbose),
-        ("--worker-mode", settings.worker_mode.is_some()),
-        ("--attempt-timeout", settings.attempt_timeout.is_some()),
-        ("--footprints", settings.footprints.is_some()),
-        ("--since", settings.since.is_some()),
-        ("--changed", settings.changed.is_some()),
-    ]
-    .into_iter()
-    .filter_map(|(flag, given)| given.then_some(flag))
-    .collect();
-    if conflicting.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "--examples runs no tests and takes no {}",
-            conflicting.join(", ")
-        ))
-    }
-}
-
-/// The count `--examples` takes: a positive integer.
-fn example_count(text: &str) -> Result<usize, String> {
-    text.parse()
-        .ok()
-        .filter(|&count: &usize| count > 0)
-        .ok_or_else(|| {
-            format!("--examples expects a positive integer, got '{text}'")
-        })
-}
-
-/// Refuse combinations of flags that contradict each other, or that
-/// would select every property silently. `listing` is the listing flag
-/// given, if any.
-fn check_combination(
-    settings: &Settings,
-    filters: &[String],
-    listing: Option<&str>,
-    include_ignored: bool,
-) -> Result<(), String> {
-    if settings.ignored && include_ignored {
-        return Err("--ignored and --include-ignored cannot be given together"
-            .to_string());
-    }
-    if let (Some(flag), Some(_)) = (listing, settings.examples) {
-        return Err(format!("{flag} takes no --examples"));
-    }
-    if settings.since.is_some() && settings.changed.is_some() {
-        return Err(
-            "--since and --changed cannot be given together".to_string()
-        );
-    }
-    if (settings.since.is_some() || settings.changed.is_some())
-        && settings.footprints.is_none()
-    {
-        return Err("--since and --changed require --footprints".to_string());
-    }
-    let patterns = settings.select.iter().chain(filters).chain(&settings.skip);
-    if patterns.into_iter().any(String::is_empty) {
-        return Err("an empty pattern or filter would select every property"
-            .to_string());
-    }
-    let selecting = !(filters.is_empty()
-        && settings.select.is_empty()
-        && settings.skip.is_empty()
-        && settings.modules.is_empty()
-        && settings.footprints.is_none());
-    match listing {
-        Some(flag) if selecting => Err(format!(
-            "{flag} lists everything: it takes no filter, --modules, \
-             --select, --skip or --footprints"
-        )),
-        _ => Ok(()),
-    }
-}
-
-/// Check the value of a libtest flag that takes one: for `--format`,
-/// whether the listing is terse.
-fn libtest_value(flag: &str, text: &str) -> Result<Option<bool>, String> {
-    let expected = match flag {
-        "--format" => match text {
-            "pretty" => return Ok(Some(false)),
-            "terse" => return Ok(Some(true)),
-            _ => "pretty or terse",
-        },
-        _ if text.parse::<usize>().is_ok_and(|threads| threads > 0) => {
-            return Ok(None);
-        }
-        _ => "a positive integer",
-    };
-    Err(format!("{flag} expects {expected}, got '{text}'"))
-}
-
-/// Set the value `text` of `flag`, one of the flags of how a run is
-/// evaluated and reported: `--output`, `--jobs`, `--examples`,
-/// `--worker-mode`, `--attempt-timeout` or `--color`.
-fn report_flag(
-    settings: &mut Settings,
-    flag: &str,
-    text: &str,
-) -> Result<(), String> {
-    match flag {
-        "--output" => {
-            settings.output = Output::parse(text).ok_or_else(|| {
-                format!("--output expects rich, quiet or json, got '{text}'")
-            })?;
-        }
-        "--jobs" => settings.jobs = Some(jobs(text)?),
-        "--examples" => settings.examples = Some(example_count(text)?),
-        "--worker-mode" => {
-            settings.worker_mode =
-                Some(WorkerMode::parse(text).ok_or_else(|| {
-                    format!(
-                        "--worker-mode expects threads or processes, got '{text}'"
-                    )
-                })?);
-        }
-        "--attempt-timeout" => {
-            let seconds: f64 = text.parse().map_err(|_| {
-                format!(
-                    "--attempt-timeout expects a number of seconds, got '{text}'"
-                )
-            })?;
-            settings.attempt_timeout =
-                Some(positive_seconds("--attempt-timeout", seconds, text)?);
-        }
-        _ => {
-            settings.color = Color::parse(text).ok_or_else(|| {
-                format!("--color expects auto, always or never, got '{text}'")
-            })?;
-        }
-    }
-    Ok(())
-}
-
-/// The number of jobs `text` gives: a positive count, or `auto`, one
-/// per CPU as the system reports them (one when it cannot), as
-/// minigun-py's `--jobs`.
-fn jobs(text: &str) -> Result<usize, String> {
-    if text == "auto" {
-        return Ok(std::thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get));
-    }
-    text.parse()
-        .ok()
-        .filter(|&jobs: &usize| jobs > 0)
-        .ok_or_else(|| {
-            format!("--jobs expects a positive integer or auto, got '{text}'")
-        })
-}
-
-/// Parse a positive finite duration in seconds for `flag`, given as `text`.
-fn positive_seconds(
-    flag: &str,
-    seconds: f64,
-    text: &str,
-) -> Result<Duration, String> {
-    let positive =
-        || format!("{flag} must be a positive number of seconds, got {text}");
-    if !(seconds.is_finite() && seconds > 0.0) {
-        return Err(positive());
-    }
-    let duration = Duration::try_from_secs_f64(seconds)
-        .map_err(|_| format!("{flag} is too long, got {text}"))?;
-    // A duration below a nanosecond rounds to zero.
-    if duration.is_zero() {
-        return Err(positive());
-    }
-    if Instant::now().checked_add(duration).is_none() {
-        return Err(format!("{flag} is too long, got {text}"));
-    }
-    Ok(duration)
-}
-
-/// The time budget of `seconds`, given as `text`.
-fn budget(seconds: f64, text: &str) -> Result<Duration, String> {
-    positive_seconds("--time-budget", seconds, text)
-}
-
 /// A fresh run seed, from the clock and the process id. It is printed
 /// in the run header, so the run can be repeated.
-fn fresh_seed() -> u64 {
+pub(super) fn fresh_seed() -> u64 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
@@ -660,8 +175,9 @@ fn fresh_seed() -> u64 {
     rng.next_u64()
 }
 
-/// The reporting of a run's properties as they run, or a check's.
-struct Reporter<'a> {
+/// The reporting of a harness run's properties as they run (`rich`, `quiet`,
+/// or `json`).
+struct RunReporter<'a> {
     /// The module of the properties being reported.
     module: &'a str,
     seed: u64,
@@ -677,7 +193,7 @@ struct Reporter<'a> {
 
 /// Where a report's stdout goes: stdout, through `print!` so that
 /// libtest captures a check's output, or a string, in tests.
-enum Out {
+pub(super) enum Out {
     Stdout,
     #[cfg_attr(not(test), allow(dead_code))]
     Captured(String),
@@ -685,7 +201,7 @@ enum Out {
 
 impl Out {
     /// Write `text` and end the line.
-    fn line(&mut self, text: &str) {
+    pub(super) fn line(&mut self, text: &str) {
         match self {
             Out::Stdout => println!("{text}"),
             Out::Captured(captured) => {
@@ -710,7 +226,7 @@ impl Out {
     }
 }
 
-impl Reporter<'_> {
+impl RunReporter<'_> {
     /// The property described by `desc` starts.
     fn start(&mut self, desc: &str) {
         if self.output == Output::Rich {
@@ -749,48 +265,15 @@ impl Reporter<'_> {
             if let Some(captured) = captured.filter(|_| !outcome.holds) {
                 self.out.line(&self.painter.captured(captured));
             }
-            return;
-        }
-        if self.output != Output::Plain {
-            return;
-        }
-        if let Some(distribution) = format_distribution(outcome) {
-            self.out.line(&format!(
-                "LABELS [{}] {} ({} tested)",
-                self.module,
-                outcome.desc,
-                outcome.evaluations()
-            ));
-            self.out.line(&indent(&distribution));
-        }
-        if !outcome.holds {
-            self.out
-                .line(&format!("FAIL [{}] {}", self.module, outcome.desc));
-            self.out.line(&indent(&describe_outcome(outcome)));
-            let path = outcome.counter_example.as_ref().and_then(describe_path);
-            if let (true, Some(path)) = (self.verbose, path) {
-                self.out.line(&indent(&path));
-            }
         }
     }
 
-    /// A property's outcome.
-    fn outcome(&mut self, outcome: &Outcome) {
-        self.outcome_with_output(outcome, None);
-    }
-}
-
-impl Reporter<'_> {
-    /// The new counterexample of the property described by `desc`, which
-    /// just ended, was recorded in the regressions file `file`. Quiet and
-    /// JSON reports say so at the end.
-    fn recorded(&mut self, desc: &str, file: &str) {
-        match self.output {
-            Output::Rich => self.out.line(&self.painter.recorded(file)),
-            Output::Plain => self
-                .out
-                .line(&format!("RECORDED [{}] {desc} in {file}", self.module)),
-            Output::Quiet | Output::Json => {}
+    /// The new counterexample of the property that just ended was recorded
+    /// in the regressions file `file`. Quiet and JSON reports say so at the
+    /// end.
+    fn recorded(&mut self, file: &str) {
+        if self.output == Output::Rich {
+            self.out.line(&self.painter.recorded(file));
         }
     }
 }
@@ -798,23 +281,23 @@ impl Reporter<'_> {
 /// The regressions of a run: what each property replays, and the file a
 /// new counterexample of each is recorded in, as minigun-py's
 /// `_Regressions`.
-struct Regressions {
+pub(super) struct Regressions {
     seed: u64,
     /// The regressions file of each property by description.
     files: BTreeMap<String, PathBuf>,
     /// The recorded draws of each property by description.
-    recorded: BTreeMap<String, Vec<Recorded>>,
+    pub(super) recorded: BTreeMap<String, Vec<Recorded>>,
     /// Where each property's new counterexample was recorded.
     recorded_in: BTreeMap<String, String>,
     /// Files that could not be written.
-    errors: Vec<String>,
+    pub(super) errors: Vec<String>,
 }
 
 impl Regressions {
     /// Load the regressions file of each specification of `files`,
     /// refusing one that cannot be read or records a property its
     /// specification does not define.
-    fn load<'s>(
+    pub(super) fn load<'s>(
         seed: u64,
         files: impl IntoIterator<Item = (&'s Spec, PathBuf)>,
     ) -> Result<Regressions, RegressionsError> {
@@ -846,17 +329,17 @@ impl Regressions {
     }
 
     /// Record the counterexample of `prop`'s reported outcome, when it is
-    /// a new one the run drew, and tell `reporter` where.
+    /// a new one the run drew, and notify `on_recorded` with `(desc, file)`.
     ///
     /// # Panics
     ///
     /// When the failing attempt is discarded when drawn again: the
     /// property's generators are not deterministic.
-    fn record(
+    pub(super) fn record(
         &mut self,
         prop: &Prop,
         outcome: &Outcome,
-        reporter: &mut Reporter<'_>,
+        mut on_recorded: impl FnMut(&str, &str),
     ) {
         let Some(path) = self.files.get(&outcome.desc) else {
             return;
@@ -889,7 +372,7 @@ impl Regressions {
         match regressions::record(path, &regression) {
             Ok(true) => {
                 let file = path.display().to_string();
-                reporter.recorded(&outcome.desc, &file);
+                on_recorded(&outcome.desc, &file);
                 self.recorded_in.insert(outcome.desc.clone(), file);
             }
             Ok(false) => {}
@@ -898,47 +381,10 @@ impl Regressions {
     }
 }
 
-/// The observer of a check: its allowances, its reporter, and its
-/// regressions with the properties they record.
-struct Checker<'a> {
-    allowance: &'a mut dyn FnMut(&Prop) -> Allowance,
-    reporter: Reporter<'a>,
-    regressions: Option<(Regressions, BTreeMap<String, Prop>)>,
-}
-
-impl Observer for Checker<'_> {
-    fn allowance(&mut self, prop: &Prop) -> Allowance {
-        (self.allowance)(prop)
-    }
-
-    fn recorded(&mut self, prop: &Prop) -> Vec<Recorded> {
-        self.regressions
-            .as_ref()
-            .and_then(|(kept, _)| kept.recorded.get(prop.desc()))
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    fn on_start(&mut self, prop: &Prop) {
-        self.reporter.start(prop.desc());
-    }
-
-    fn on_found(&mut self, prop: &Prop, found: &CounterExample) {
-        self.reporter.found(prop.desc(), found);
-    }
-
-    fn on_outcome(&mut self, outcome: &Outcome) {
-        self.reporter.outcome(outcome);
-        if let Some((kept, props)) = &mut self.regressions {
-            kept.record(&props[&outcome.desc], outcome, &mut self.reporter);
-        }
-    }
-}
-
 /// The reporting of a run's properties as [`parallel::evaluate`] hands
 /// them over, opening and closing their modules in order.
 struct RunSink<'a> {
-    reporter: Reporter<'a>,
+    reporter: RunReporter<'a>,
     /// The modules' names, in order.
     names: Vec<&'a str>,
     /// Each entry's module and description.
@@ -1019,7 +465,9 @@ impl parallel::Sink for RunSink<'_> {
         // a file is loaded and saved whole, so workers must not race.
         if let Some(regressions) = &mut self.regressions {
             let prop = self.props[outcome.desc.as_str()];
-            regressions.record(prop, &outcome, &mut self.reporter);
+            regressions.record(prop, &outcome, |_, file| {
+                self.reporter.recorded(file);
+            });
         }
     }
 }
@@ -1142,99 +590,36 @@ pub fn main_with_options(
             options.processes,
             "main!'s attempt_timeout requires processes = true"
         );
-        assert!(
-            seconds.is_finite() && seconds > 0.0,
-            "main!'s attempt_timeout must be a positive number of seconds, got {seconds}"
-        );
-        let duration = Duration::try_from_secs_f64(seconds).unwrap_or_else(|_| {
-            panic!("main!'s attempt_timeout is too long, got {seconds}")
-        });
-        assert!(
-            !duration.is_zero(),
-            "main!'s attempt_timeout must be a positive number of seconds, got {seconds}"
-        );
-        assert!(
-            Instant::now().checked_add(duration).is_some(),
-            "main!'s attempt_timeout is too long, got {seconds}"
-        );
-        duration
+        positive_seconds(
+            "main!'s attempt_timeout",
+            seconds,
+            &seconds.to_string(),
+        )
+        .unwrap_or_else(|message| panic!("{message}"))
     });
     let parsed = parse(std::env::args().skip(1), default_budget);
     match apply_defaults(parsed, options, default_timeout) {
-        Ok(Parsed::Help) => {
+        Ok(Action::Help) => {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Ok(Parsed::Version) => {
+        Ok(Action::Version) => {
             println!("{}", version());
             ExitCode::SUCCESS
         }
-        Ok(Parsed::List { ignored, terse }) => {
+        Ok(Action::List { ignored, terse }) => {
             print!("{}", list(ignored, terse));
             ExitCode::SUCCESS
         }
-        Ok(Parsed::ListModules) => exit_code(list_modules(modules)),
-        Ok(Parsed::Run(settings)) => exit_code(run(modules, &settings)),
-        Ok(Parsed::Examples { count, settings }) => exit_code(show_examples(
-            modules,
-            &settings,
-            count,
-            &mut Out::Stdout,
-        )),
+        Ok(Action::ListModules) => exit_code(list_modules(modules)),
+        Ok(Action::Run(config)) => exit_code(run(modules, &config)),
+        Ok(Action::Examples(config)) => {
+            exit_code(show_examples(modules, &config, &mut Out::Stdout))
+        }
         Err(message) => {
             eprintln!("error: {message}\n\n{USAGE}");
             ExitCode::from(2)
         }
-    }
-}
-
-/// Apply `MainOptions` defaults to a parsed run (not `--examples`), and
-/// refuse `--attempt-timeout` when the effective worker mode is `threads`.
-fn apply_defaults(
-    parsed: Result<Parsed, String>,
-    options: &MainOptions,
-    default_timeout: Option<Duration>,
-) -> Result<Parsed, String> {
-    match parsed {
-        Ok(Parsed::Run(mut settings)) => {
-            if let Some(directory) = &options.regressions {
-                settings
-                    .regressions
-                    .get_or_insert_with(|| directory.clone());
-            }
-            let explicit_record = settings.footprints.is_some()
-                && settings.since.is_none()
-                && settings.changed.is_none();
-            let effective_mode = settings.worker_mode.unwrap_or(
-                if options.processes || settings.footprints.is_some() {
-                    WorkerMode::Processes
-                } else {
-                    WorkerMode::Threads
-                },
-            );
-            settings.worker_mode = Some(effective_mode);
-            if explicit_record && effective_mode == WorkerMode::Threads {
-                return Err(
-                    "recording --footprints requires --worker-mode processes"
-                        .to_string(),
-                );
-            }
-            if effective_mode == WorkerMode::Threads
-                && settings.attempt_timeout.is_some()
-            {
-                return Err(
-                    "--attempt-timeout requires --worker-mode processes"
-                        .to_string(),
-                );
-            }
-            if effective_mode == WorkerMode::Processes
-                && settings.attempt_timeout.is_none()
-            {
-                settings.attempt_timeout = default_timeout;
-            }
-            Ok(Parsed::Run(settings))
-        }
-        other => other,
     }
 }
 
@@ -1300,124 +685,6 @@ fn list_modules(modules: &[Module]) -> bool {
     })
 }
 
-/// Errors that stop a run before it starts, and a note after them.
-type Refusal = (Vec<String>, Option<String>);
-
-/// The modules `--modules` names, in the order named and each once, or
-/// all; errors naming the unknown names, noting the modules there are.
-fn select_modules(
-    modules: &[Module],
-    names: &[String],
-) -> Result<Vec<Module>, Refusal> {
-    if names.is_empty() {
-        return Ok(modules.to_vec());
-    }
-    let find = |name: &str| modules.iter().find(|(known, _)| *known == name);
-    let unknown: Vec<String> = names
-        .iter()
-        .filter(|name| find(name).is_none())
-        .map(|name| format!("Module '{name}' not found."))
-        .collect();
-    if !unknown.is_empty() {
-        let mut available: Vec<&str> =
-            modules.iter().map(|(name, _)| *name).collect();
-        available.sort_unstable();
-        return Err((
-            unknown,
-            Some(format!("Available modules: {}", available.join(", "))),
-        ));
-    }
-    let mut selected: Vec<Module> = Vec::new();
-    for name in names {
-        let module = *find(name).expect("every name is known");
-        if !selected.iter().any(|(known, _)| *known == module.0) {
-            selected.push(module);
-        }
-    }
-    Ok(selected)
-}
-
-/// The specifications pruned to the properties the settings' patterns
-/// and exact filters select, less those its `--skip` filters skip,
-/// without modules none of whose properties is kept. Without patterns
-/// and filters, or with the exact filter [`RUN_NAME`], every property is
-/// selected. An error names the patterns and filters that match no
-/// property; a `--skip` filter that matches none skips nothing, as
-/// libtest's.
-fn select_properties<'a>(
-    specs: Vec<(&'a str, Spec)>,
-    settings: &Settings,
-) -> Result<Vec<(&'a str, Spec)>, Vec<String>> {
-    let (patterns, exact) = (&settings.select, &settings.exact);
-    let whole = exact.iter().any(|filter| filter == RUN_NAME);
-    let names: Vec<&String> =
-        exact.iter().filter(|filter| *filter != RUN_NAME).collect();
-    let skipped = |prop: &Prop| {
-        settings.skip.iter().any(|skip| {
-            if settings.exact_mode {
-                prop.desc() == skip.as_str()
-            } else {
-                prop.desc().contains(skip.as_str())
-            }
-        })
-    };
-    let prune = |specs: Vec<(&'a str, Spec)>, keep: &dyn Fn(&Prop) -> bool| {
-        specs
-            .into_iter()
-            .filter_map(|(name, spec)| {
-                Some((name, specify::select(&spec, |prop| keep(prop))?))
-            })
-            .collect()
-    };
-    if patterns.is_empty() && names.is_empty() {
-        return Ok(prune(specs, &|prop| !skipped(prop)));
-    }
-    let descs: Vec<&str> = specs
-        .iter()
-        .flat_map(|(_, spec)| specify::collect(spec))
-        .map(Prop::desc)
-        .collect();
-    let mut errors = Vec::new();
-    let quoted = |unmatched: Vec<&String>| {
-        unmatched
-            .iter()
-            .map(|text| format!("'{text}'"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let uncontained: Vec<&String> = patterns
-        .iter()
-        .filter(|pattern| !descs.iter().any(|desc| desc.contains(*pattern)))
-        .collect();
-    if !uncontained.is_empty() {
-        errors.push(format!(
-            "No property description contains {} (cargo test passes a \
-             filter to every test target: add --lib or --test NAME to run \
-             one target)",
-            quoted(uncontained)
-        ));
-    }
-    let unnamed: Vec<&String> = names
-        .iter()
-        .copied()
-        .filter(|name| !descs.contains(&name.as_str()))
-        .collect();
-    if !unnamed.is_empty() {
-        errors.push(format!("No property description is {}", quoted(unnamed)));
-    }
-    if !errors.is_empty() {
-        return Err(errors);
-    }
-    let selected = |prop: &Prop| {
-        whole
-            || patterns
-                .iter()
-                .any(|pattern| prop.desc().contains(pattern.as_str()))
-            || names.iter().any(|name| prop.desc() == name.as_str())
-    };
-    Ok(prune(specs, &|prop| selected(prop) && !skipped(prop)))
-}
-
 /// Print errors that stop a run before it starts, a note, and the
 /// verdict.
 fn refuse((errors, note): Refusal, out: &mut Out) -> bool {
@@ -1431,25 +698,23 @@ fn refuse((errors, note): Refusal, out: &mut Out) -> bool {
     false
 }
 
-/// Show the arguments of the first `count` attempts of each property
-/// `settings` selects in `modules`, as a run with its seed draws them,
+/// Show the arguments of the first `config.count` attempts of each property
+/// `config` selects in `modules`, as a run with its seed draws them,
 /// without evaluating any law, as minigun-py's `show_examples`; whether
 /// every selected property's arguments were drawn. Errors a run reports
 /// before it starts, a broken module and a generator that discards
 /// nearly every draw are printed instead and fail.
 fn show_examples(
     modules: &[Module],
-    settings: &Settings,
-    count: usize,
+    config: &ExamplesConfig,
     out: &mut Out,
 ) -> bool {
-    fixture::scope(|| show_examples_scoped(modules, settings, count, out))
+    fixture::scope(|| show_examples_scoped(modules, config, out))
 }
 
 fn show_examples_scoped(
     modules: &[Module],
-    settings: &Settings,
-    count: usize,
+    config: &ExamplesConfig,
     out: &mut Out,
 ) -> bool {
     let fail = |errors: Vec<String>, out: &mut Out| {
@@ -1458,8 +723,8 @@ fn show_examples_scoped(
         }
         false
     };
-    let seed = settings.seed.unwrap_or_else(fresh_seed);
-    let modules = match select_modules(modules, &settings.modules) {
+    let seed = config.seed.unwrap_or_else(fresh_seed);
+    let modules = match select_modules(modules, &config.filter.modules) {
         Ok(modules) => modules,
         Err((errors, note)) => {
             // The note of the modules there are is plain, as a run's.
@@ -1487,22 +752,22 @@ fn show_examples_scoped(
     if let Err(error) = check_run_unique(&all) {
         return fail(vec![error.to_string()], out);
     }
-    let specs = match select_properties(specs, settings) {
+    let specs = match select_properties(specs, &config.filter) {
         // No property is ignored, so --ignored shows none.
-        Ok(_) if settings.ignored => Vec::new(),
+        Ok(_) if config.filter.ignored => Vec::new(),
         Ok(specs) => specs,
         Err(errors) => return fail(errors, out),
     };
     let mut shown = Vec::new();
     for (name, spec) in &specs {
         for prop in specify::collect(spec) {
-            match specify::first_arguments(prop, count, seed) {
+            match specify::first_arguments(prop, config.count, seed) {
                 Ok(examples) => shown.push((*name, prop.desc(), examples)),
                 Err(error) => return fail(vec![error.to_string()], out),
             }
         }
     }
-    out.line(&if settings.output == Output::Json {
+    out.line(&if config.output == Output::Json {
         examples_json(seed, &shown)
     } else {
         examples_text(seed, &shown)
@@ -1510,68 +775,83 @@ fn show_examples_scoped(
     true
 }
 
-/// Run `modules` with `settings`; whether every module holds.
-fn run(modules: &[Module], settings: &Settings) -> bool {
-    let painter = Painter::detect(settings.color);
-    run_to(modules, settings, painter, &mut Out::Stdout)
+/// Run `modules` with `config`; whether every module holds.
+fn run(modules: &[Module], config: &RunConfig) -> bool {
+    let painter = Painter::detect(config.color);
+    run_to(modules, config, painter, &mut Out::Stdout)
 }
 
-/// Run `modules` with `settings`, drawing the rich report with `painter`
+/// Run `modules` with `config`, drawing the rich report with `painter`
 /// and writing stdout's report to `out`; whether every module holds.
 fn run_to(
     modules: &[Module],
-    settings: &Settings,
+    config: &RunConfig,
     painter: Painter,
     out: &mut Out,
 ) -> bool {
-    fixture::scope(|| run_to_scoped(modules, settings, painter, out))
+    fixture::scope(|| run_to_scoped(modules, config, painter, out))
 }
 
-#[allow(clippy::too_many_lines)]
-fn run_to_scoped(
-    modules: &[Module],
-    settings: &Settings,
+fn emit_broken_modules(
+    broken: &[(&str, &String)],
+    output: Output,
     painter: Painter,
     out: &mut Out,
-) -> bool {
-    let started = Instant::now();
-    let seed = settings.seed.unwrap_or_else(fresh_seed);
-    let output = settings.output;
+) {
+    // On stderr under quiet and JSON, so stdout holds their report.
+    for (name, message) in broken {
+        let line = format!("BROKEN [{name}] its spec() panicked: {message}");
+        if output == Output::Rich {
+            out.line(&painter.broken(&line));
+        } else {
+            eprintln!("{line}");
+        }
+    }
+}
+
+struct PreparedRun<'a> {
+    modules: Vec<Module>,
+    built: Vec<(&'static str, Result<Spec, String>)>,
+    specs: Vec<(&'a str, Spec)>,
+    all_module_props: BTreeMap<String, BTreeSet<String>>,
+    regressions: Option<Regressions>,
+    fp_state: FootprintState,
+}
+
+fn prepare_run(
+    modules: &[Module],
+    config: &RunConfig,
+    seed: u64,
+    painter: Painter,
+    out: &mut Out,
+) -> Option<PreparedRun<'static>> {
     // Every module defined, run or not, owns its regressions file.
     let defined: Vec<&str> = modules.iter().map(|(name, _)| *name).collect();
-    let modules = match select_modules(modules, &settings.modules) {
+    let selected = match select_modules(modules, &config.filter.modules) {
         Ok(modules) => modules,
-        Err(refusal) => return refuse(refusal, out),
+        Err(refusal) => {
+            refuse(refusal, out);
+            return None;
+        }
     };
-    let built = build(&modules);
+    let built = build(&selected);
     let broken: Vec<(&str, &String)> = built
         .iter()
         .filter_map(|(name, spec)| Some((*name, spec.as_ref().err()?)))
         .collect();
-    let specs: Vec<(&str, Spec)> = built
+    let specs: Vec<(&'static str, Spec)> = built
         .iter()
         .filter_map(|(name, spec)| Some((*name, spec.as_ref().ok()?.clone())))
         .collect();
-    // On stderr under quiet and JSON, so stdout holds their report.
-    let report_broken = |out: &mut Out| {
-        for (name, message) in &broken {
-            let line =
-                format!("BROKEN [{name}] its spec() panicked: {message}");
-            if output == Output::Rich {
-                out.line(&painter.broken(&line));
-            } else {
-                eprintln!("{line}");
-            }
-        }
-    };
     let all: Vec<Spec> = specs.iter().map(|(_, spec)| spec.clone()).collect();
     if let Err(error) = check_run_unique(&all) {
-        report_broken(out);
-        return refuse((vec![error.to_string()], None), out);
+        emit_broken_modules(&broken, config.output, painter, out);
+        refuse((vec![error.to_string()], None), out);
+        return None;
     }
     // Every module's file is read and checked against all its
     // properties, selected or not, before any property runs.
-    let loaded = settings.regressions.as_deref().map(|directory: &Path| {
+    let loaded = config.regressions.as_deref().map(|directory: &Path| {
         regressions::check_modules(directory, defined.iter().copied())?;
         let files = specs.iter().map(|(name, spec)| {
             (spec, regressions::module_file(directory, name))
@@ -1581,11 +861,12 @@ fn run_to_scoped(
     let regressions = match loaded.transpose() {
         Ok(regressions) => regressions,
         Err(error) => {
-            report_broken(out);
-            return refuse((vec![error.message().to_string()], None), out);
+            emit_broken_modules(&broken, config.output, painter, out);
+            refuse((vec![error.message().to_string()], None), out);
+            return None;
         }
     };
-    let all_module_props: BTreeMap<String, BTreeSet<String>> = specs
+    let all_module_props = specs
         .iter()
         .map(|(name, spec)| {
             let descs = specify::collect(spec)
@@ -1595,66 +876,113 @@ fn run_to_scoped(
             ((*name).to_string(), descs)
         })
         .collect();
-    let specs = match select_properties(specs, settings) {
+    let specs = match select_properties(specs, &config.filter) {
         Ok(specs) => specs,
         Err(errors) => {
-            report_broken(out);
-            return refuse((errors, None), out);
+            emit_broken_modules(&broken, config.output, painter, out);
+            refuse((errors, None), out);
+            return None;
         }
     };
-    let (specs, mut fp_state) = match prepare_footprints(specs, settings) {
+    let (specs, fp_state) = match prepare_footprints(specs, &config.execution) {
         Ok(pair) => pair,
         Err(error) => {
-            report_broken(out);
-            return refuse((vec![error], None), out);
+            emit_broken_modules(&broken, config.output, painter, out);
+            refuse((vec![error], None), out);
+            return None;
         }
     };
-    let report =
-        |modules, plans, regressions, captured, changes, extra_errors| {
-            let mut built_report = Report {
-                seed,
-                time_budget: settings.time_budget,
-                plans,
-                verbose: settings.verbose,
-                started,
-                captured,
-                changes,
-                ..assemble(&built, modules, regressions)
-            };
-            built_report.errors.extend(extra_errors);
-            built_report
+    Some(PreparedRun {
+        modules: selected,
+        built,
+        specs,
+        all_module_props,
+        regressions,
+        fp_state,
+    })
+}
+
+struct RunContext<'a> {
+    built: &'a [(&'static str, Result<Spec, String>)],
+    seed: u64,
+    config: &'a RunConfig,
+    started: Instant,
+    painter: Painter,
+}
+
+impl RunContext<'_> {
+    fn finish(
+        &self,
+        plans: Vec<PropertyPlan>,
+        eval: EvalSummary,
+        changes: Option<crate::report::ChangesReport>,
+        extra_errors: Vec<String>,
+        out: &mut Out,
+    ) -> bool {
+        let mut report = Report {
+            seed: self.seed,
+            time_budget: self.config.time_budget,
+            plans,
+            verbose: self.config.verbose,
+            started: self.started,
+            captured: eval.captured,
+            changes,
+            ..assemble(self.built, eval.modules, eval.regressions)
         };
-    if settings.ignored {
+        report.errors.extend(extra_errors);
+        finish(&report, self.config.output, self.painter, out)
+    }
+}
+
+fn run_to_scoped(
+    modules: &[Module],
+    config: &RunConfig,
+    painter: Painter,
+    out: &mut Out,
+) -> bool {
+    let started = Instant::now();
+    let seed = config.seed.unwrap_or_else(fresh_seed);
+    let output = config.output;
+    let Some(mut prepared) = prepare_run(modules, config, seed, painter, out)
+    else {
+        return false;
+    };
+    let ctx = RunContext {
+        built: &prepared.built,
+        seed,
+        config,
+        started,
+        painter,
+    };
+    let broken: Vec<(&str, &String)> = prepared
+        .built
+        .iter()
+        .filter_map(|(name, spec)| Some((*name, spec.as_ref().err()?)))
+        .collect();
+    if config.filter.ignored {
         // A broken module fails the run whatever runs.
-        report_broken(out);
+        emit_broken_modules(&broken, output, painter, out);
         if output == Output::Rich {
             out.line("minigun: no property is ignored, so --ignored runs none");
         }
-        return finish(
-            &report(
-                Vec::new(),
-                Vec::new(),
-                None,
-                BTreeMap::new(),
-                None,
-                Vec::new(),
-            ),
-            output,
-            painter,
+        return ctx.finish(
+            Vec::new(),
+            EvalSummary::default(),
+            None,
+            Vec::new(),
             out,
         );
     }
-    let props: Vec<Prop> = specs
+    let props: Vec<Prop> = prepared
+        .specs
         .iter()
         .flat_map(|(_, spec)| specify::collect(spec).into_iter().cloned())
         .collect();
     let prop_refs: Vec<&Prop> = props.iter().collect();
     let plans = plan(&prop_refs);
     if output == Output::Rich {
-        out.line(&painter.header(seed, settings.time_budget, &plans));
-        if let Some(cr) =
-            fp_state.as_ref().and_then(|s| s.changes_report.as_ref())
-        {
+        out.line(&painter.header(seed, config.time_budget, &plans));
+        if let Some(cr) = prepared.fp_state.changes_report() {
             out.line(&describe_changes(
                 &cr.changes,
                 &cr.selection,
@@ -1662,37 +990,34 @@ fn run_to_scoped(
             ));
         }
     }
-    report_broken(out);
-    if specs.is_empty()
-        && fp_state
-            .as_ref()
-            .is_some_and(|s| s.changes_report.is_some())
+    emit_broken_modules(&broken, output, painter, out);
+    if prepared.specs.is_empty() && prepared.fp_state.changes_report().is_some()
     {
-        let changes_rep = fp_state.and_then(|s| s.changes_report);
-        let final_report = report(
-            Vec::new(),
-            plans,
-            regressions,
-            BTreeMap::new(),
-            changes_rep,
-            Vec::new(),
-        );
-        return finish(&final_report, output, painter, out);
+        let changes_rep = prepared.fp_state.into_changes_report();
+        let empty = EvalSummary {
+            regressions: prepared.regressions.take(),
+            ..EvalSummary::default()
+        };
+        return ctx.finish(plans, empty, changes_rep, Vec::new(), out);
     }
-    let recorder = fp_state.as_mut().and_then(FootprintState::take_recorder);
-    let (modules, regressions, captured, process_summary) = evaluate_modules(
-        &modules,
-        (&specs, &props),
-        seed,
-        settings,
-        &plans,
-        painter,
+    let recorder = prepared.fp_state.take_recorder();
+    let eval = evaluate_modules(
+        EvalRun {
+            modules: &prepared.modules,
+            specs: &prepared.specs,
+            props: &props,
+            seed,
+            config,
+            plans: &plans,
+            painter,
+            regressions: prepared.regressions.take(),
+            footprints: recorder,
+        },
         out,
-        regressions,
-        recorder,
     );
     let mut fp_errors = Vec::new();
-    let prop_modules: BTreeMap<String, String> = specs
+    let prop_modules: BTreeMap<String, String> = prepared
+        .specs
         .iter()
         .flat_map(|(name, spec)| {
             specify::collect(spec)
@@ -1701,10 +1026,10 @@ fn run_to_scoped(
         })
         .collect();
     let changes_rep = finalize_footprints(
-        fp_state,
-        &process_summary,
+        std::mem::replace(&mut prepared.fp_state, FootprintState::Inactive),
+        &eval.process_summary,
         &prop_modules,
-        &all_module_props,
+        &prepared.all_module_props,
         !props.is_empty(),
         &mut fp_errors,
     );
@@ -1714,211 +1039,7 @@ fn run_to_scoped(
     {
         out.line(note);
     }
-    let final_report = report(
-        modules,
-        plans,
-        regressions,
-        captured,
-        changes_rep,
-        fp_errors,
-    );
-    finish(&final_report, output, painter, out)
-}
-
-struct FootprintState {
-    path: PathBuf,
-    root: PathBuf,
-    existing: BTreeMap<String, Footprint>,
-    explicit_record: bool,
-    recorder: Option<FootprintRecorder>,
-    changes_report: Option<ChangesReport>,
-}
-
-impl FootprintState {
-    fn take_recorder(&mut self) -> Option<FootprintRecorder> {
-        self.recorder.take()
-    }
-}
-
-fn expand_changed_paths(raw: &[String]) -> Result<Vec<PathBuf>, String> {
-    let mut paths = Vec::new();
-    for item in raw {
-        if item == "-" {
-            let stdin = std::io::stdin();
-            for line in stdin.lock().lines() {
-                let line = line.map_err(|error| {
-                    format!(
-                        "Could not read --changed paths from stdin: {error}"
-                    )
-                })?;
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    paths.push(PathBuf::from(trimmed));
-                }
-            }
-        } else {
-            paths.push(PathBuf::from(item));
-        }
-    }
-    Ok(paths)
-}
-
-type PreparedFootprints<'a> = (Vec<(&'a str, Spec)>, Option<FootprintState>);
-
-fn prepare_footprints<'a>(
-    specs: Vec<(&'a str, Spec)>,
-    settings: &Settings,
-) -> Result<PreparedFootprints<'a>, String> {
-    let Some(fp_path) = settings.footprints.clone() else {
-        return Ok((specs, None));
-    };
-    let root = std::env::current_dir().map_err(|error| {
-        format!(
-            "Could not determine current directory for --footprints: {error}"
-        )
-    })?;
-    let existing =
-        footprint::load(&fp_path).map_err(|error| error.to_string())?;
-    let explicit_record =
-        settings.since.is_none() && settings.changed.is_none();
-    let mode = settings.worker_mode.unwrap_or_default();
-    let tools = if explicit_record {
-        Some(footprint::find_llvm_tools().map_err(|error| error.to_string())?)
-    } else if mode == WorkerMode::Processes {
-        footprint::find_llvm_tools().ok()
-    } else {
-        None
-    };
-    let recorder = tools.map(|tools| FootprintRecorder {
-        tools,
-        project_root: root.clone(),
-    });
-
-    if explicit_record {
-        return Ok((
-            specs,
-            Some(FootprintState {
-                path: fp_path,
-                root,
-                existing,
-                explicit_record: true,
-                recorder,
-                changes_report: None,
-            }),
-        ));
-    }
-
-    let changes = if let Some(reference) = &settings.since {
-        changes::since(&root, reference).map_err(|error| error.to_string())?
-    } else {
-        let raw = settings.changed.as_deref().unwrap_or(&[]);
-        let paths = expand_changed_paths(raw)?;
-        changes::listed(&root, paths).map_err(|error| error.to_string())?
-    };
-    let descs: Vec<String> = specs
-        .iter()
-        .flat_map(|(_, spec)| specify::collect(spec))
-        .map(|p| p.desc().to_string())
-        .collect();
-    let considered = descs.len();
-    let selection = footprint::affected(
-        &existing,
-        &root,
-        &changes,
-        descs.iter().map(String::as_str),
-    );
-    let pruned: Vec<(&'a str, Spec)> = specs
-        .into_iter()
-        .filter_map(|(name, spec)| {
-            Some((
-                name,
-                specify::select(&spec, |prop| {
-                    selection.selected.contains(prop.desc())
-                })?,
-            ))
-        })
-        .collect();
-    let changes_report = Some(ChangesReport {
-        changes,
-        selection,
-        considered,
-        note: None,
-    });
-    Ok((
-        pruned,
-        Some(FootprintState {
-            path: fp_path,
-            root,
-            existing,
-            explicit_record: false,
-            recorder,
-            changes_report,
-        }),
-    ))
-}
-
-fn finalize_footprints(
-    state: Option<FootprintState>,
-    summary: &ProcessSummary,
-    prop_modules: &BTreeMap<String, String>,
-    all_module_props: &BTreeMap<String, BTreeSet<String>>,
-    ran_any: bool,
-    errors: &mut Vec<String>,
-) -> Option<ChangesReport> {
-    let mut state = state?;
-    let recorded: BTreeMap<String, (String, Vec<String>)> = summary
-        .recorded_files
-        .iter()
-        .filter_map(|(desc, files)| {
-            let module = prop_modules.get(desc)?.clone();
-            Some((desc.clone(), (module, files.clone())))
-        })
-        .collect();
-    if state.explicit_record {
-        errors.extend(summary.footprint_errors.iter().cloned());
-        if ran_any && !summary.any_profraw && summary.any_no_profraw {
-            errors.push(
-                "No coverage profiles were written: build with \
-                 LLVM_PROFILE_FILE=/dev/null RUSTFLAGS=\"-C \
-                 instrument-coverage\" to record footprints"
-                    .to_string(),
-            );
-        }
-        if errors.is_empty() {
-            let updated = footprint::update(
-                &state.existing,
-                &state.root,
-                &recorded,
-                all_module_props,
-            );
-            if let Err(error) = footprint::save(&state.path, &updated) {
-                errors.push(error.to_string());
-            }
-        }
-        return state.changes_report;
-    }
-
-    if summary.any_profraw {
-        errors.extend(summary.footprint_errors.iter().cloned());
-        if summary.footprint_errors.is_empty() {
-            let updated = footprint::update(
-                &state.existing,
-                &state.root,
-                &recorded,
-                all_module_props,
-            );
-            if let Err(error) = footprint::save(&state.path, &updated) {
-                errors.push(error.to_string());
-            }
-        }
-    } else if ran_any && let Some(ref mut cr) = state.changes_report {
-        cr.note = Some(
-            "Footprints not updated (build with -C instrument-coverage and \
-             llvm-tools to refresh)"
-                .to_string(),
-        );
-    }
-    state.changes_report
+    ctx.finish(plans, eval, changes_rep, fp_errors, out)
 }
 
 /// The report of a run's `modules` and `regressions`, broken modules
@@ -1987,42 +1108,47 @@ fn finish(
             let elapsed = report.started.elapsed();
             out.line(&report.json(SystemTime::now(), elapsed));
         }
-        Output::Plain => unreachable!("a check reports as it goes"),
     }
     report.holds()
 }
 
-/// Evaluate the properties of `specs`, built by `modules`, within the
-/// run's budget, `settings.jobs` at once, reporting as `settings.output`
-/// asks.
-#[allow(clippy::too_many_arguments)]
-fn evaluate_modules(
-    modules: &[Module],
-    (specs, props): (&[(&'static str, Spec)], &[Prop]),
+struct EvalRun<'a> {
+    modules: &'a [Module],
+    specs: &'a [(&'static str, Spec)],
+    props: &'a [Prop],
     seed: u64,
-    settings: &Settings,
-    plans: &[PropertyPlan],
+    config: &'a RunConfig,
+    plans: &'a [PropertyPlan],
     painter: Painter,
-    out: &mut Out,
     regressions: Option<Regressions>,
     footprints: Option<FootprintRecorder>,
-) -> (
-    Vec<ModuleReport>,
-    Option<Regressions>,
-    BTreeMap<String, String>,
-    ProcessSummary,
-) {
-    let jobs = settings.jobs.unwrap_or(1);
+}
+
+#[derive(Default)]
+struct EvalSummary {
+    modules: Vec<ModuleReport>,
+    regressions: Option<Regressions>,
+    captured: BTreeMap<String, String>,
+    process_summary: ProcessSummary,
+}
+
+/// Evaluate the properties of `run.specs`, built by `run.modules`, within the
+/// run's budget, `run.config.jobs` at once, reporting as `run.config.output`
+/// asks.
+fn evaluate_modules(run: EvalRun<'_>, out: &mut Out) -> EvalSummary {
+    let jobs = run.config.jobs;
     let mut entries = Vec::new();
     let mut owners = Vec::new();
-    for (index, (name, spec)) in specs.iter().enumerate() {
-        let build = modules
+    for (index, (name, spec)) in run.specs.iter().enumerate() {
+        let build = run
+            .modules
             .iter()
             .find(|(module, _)| module == name)
             .expect("each specification was built by a module")
             .1;
         for (prop, negated) in specify::leaves(spec) {
-            let recorded = regressions
+            let recorded = run
+                .regressions
                 .as_ref()
                 .and_then(|kept| kept.recorded.get(prop.desc()))
                 .cloned()
@@ -2038,17 +1164,17 @@ fn evaluate_modules(
         }
     }
     let module_names: Vec<&'static str> =
-        specs.iter().map(|(name, _)| *name).collect();
+        run.specs.iter().map(|(name, _)| *name).collect();
     let budget =
-        RefCell::new(TimeBudget::new(settings.time_budget, plans, jobs));
+        RefCell::new(TimeBudget::new(run.config.time_budget, run.plans, jobs));
     let mut sink = RunSink {
-        reporter: Reporter {
+        reporter: RunReporter {
             module: "",
-            seed,
-            output: settings.output,
-            painter,
-            verbose: settings.verbose,
-            plans,
+            seed: run.seed,
+            output: run.config.output,
+            painter: run.painter,
+            verbose: run.config.verbose,
+            plans: run.plans,
             out,
             outcomes: Vec::new(),
         },
@@ -2056,15 +1182,15 @@ fn evaluate_modules(
         entries: owners,
         opened: 0,
         modules: Vec::new(),
-        props: props.iter().map(|prop| (prop.desc(), prop)).collect(),
-        regressions,
+        props: run.props.iter().map(|prop| (prop.desc(), prop)).collect(),
+        regressions: run.regressions,
         pending_captured: None,
         captured: BTreeMap::new(),
     };
-    let summary = match settings.worker_mode.unwrap_or_default() {
-        WorkerMode::Threads => {
+    let process_summary = match run.config.execution {
+        ExecutionPlan::Threads { .. } => {
             parallel::evaluate(
-                seed,
+                run.seed,
                 &entries,
                 jobs,
                 &mut |desc| budget.borrow_mut().allowance(desc),
@@ -2073,429 +1199,42 @@ fn evaluate_modules(
             );
             ProcessSummary::default()
         }
-        WorkerMode::Processes => process::evaluate(
+        ExecutionPlan::Processes {
+            attempt_timeout, ..
+        } => process::evaluate(
             process::ProcessConfig {
-                seed,
+                seed: run.seed,
                 module_names: &module_names,
                 entries: &entries,
                 jobs,
-                attempt_timeout: settings.attempt_timeout,
-                footprints,
+                attempt_timeout,
+                footprints: run.footprints,
             },
             &mut |desc| budget.borrow_mut().allowance(desc),
             &mut |desc| budget.borrow_mut().finished(desc),
             &mut sink,
         ),
     };
-    if !specs.is_empty() {
-        sink.enter(specs.len() - 1);
+    if !run.specs.is_empty() {
+        sink.enter(run.specs.len() - 1);
     }
     sink.close();
-    (sink.modules, sink.regressions, sink.captured, summary)
-}
-
-/// Check a specification inside an ordinary `#[test]`, with a fresh seed.
-///
-/// Every property makes the attempts it declares, or else a baseline
-/// number derived from the size of its argument domain, with no time
-/// budget. Failures are printed; on failure `check` panics, naming the
-/// seed, so the test fails. Use it in an ordinary test target or a
-/// `#[cfg(test)]` module: in a `harness = false` target, `#[test]`
-/// functions are never run.
-///
-/// ```
-/// use minigun::generate::{int_range, vecs};
-///
-/// minigun::check(minigun::prop("reverse twice is identity", vecs(int_range(0, 9)), |xs: Vec<u8>| {
-///     let mut ys = xs.clone();
-///     ys.reverse();
-///     ys.reverse();
-///     ys == xs
-/// }));
-/// ```
-///
-/// # Panics
-///
-/// When the specification does not hold, or two of its properties share
-/// a description.
-#[track_caller]
-pub fn check(spec: impl Into<Spec>) {
-    check_with_seed(spec, fresh_seed());
-}
-
-/// [`check`] with a given seed, to repeat a failing check.
-///
-/// # Panics
-///
-/// When the specification does not hold, or two of its properties share
-/// a description, and when a generator panics, after printing the seed.
-#[track_caller]
-pub fn check_with_seed(spec: impl Into<Spec>, seed: u64) {
-    check_with(spec, &CheckOptions::new().seed(seed));
-}
-
-/// Why an empty regressions file is refused.
-const EMPTY_REGRESSIONS: &str =
-    "CheckOptions::regressions requires a file, got an empty path";
-
-/// The options of [`check_with`], as minigun-py's `check` takes them.
-///
-/// ```
-/// use minigun::CheckOptions;
-///
-/// let options = CheckOptions::new().seed(42).verbose(true);
-/// assert_eq!(options.seed, Some(42));
-/// ```
-///
-/// Fields may be added in future minor releases: build one with
-/// [`CheckOptions::new`] and its setters.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct CheckOptions {
-    /// The seed; a fresh one, printed on failure, when `None`.
-    pub seed: Option<u64>,
-    /// Whether each failure shows its shrink path.
-    pub verbose: bool,
-    /// A regressions file (see [`regressions`]): its
-    /// counterexamples are replayed before each property's own attempts,
-    /// and the counterexample of every new failure is recorded in it. It
-    /// is created when missing.
-    pub regressions: Option<PathBuf>,
-}
-
-impl CheckOptions {
-    /// No seed (a fresh one), no shrink paths and no regressions file.
-    #[must_use]
-    pub fn new() -> CheckOptions {
-        CheckOptions::default()
-    }
-
-    /// Check with `seed`, to repeat a failing check.
-    #[must_use]
-    pub fn seed(mut self, seed: u64) -> CheckOptions {
-        self.seed = Some(seed);
-        self
-    }
-
-    /// Whether each failure shows its shrink path.
-    #[must_use]
-    pub fn verbose(mut self, verbose: bool) -> CheckOptions {
-        self.verbose = verbose;
-        self
-    }
-
-    /// Replay and record counterexamples in the regressions file `file`,
-    /// one file per specification: a file recording another
-    /// specification's properties is refused. Keep it out of a test
-    /// target's regressions directory, where the target's runs refuse
-    /// it as the file of no module.
-    ///
-    /// # Panics
-    ///
-    /// When `file` is empty.
-    #[must_use]
-    pub fn regressions(mut self, file: impl AsRef<Path>) -> CheckOptions {
-        let file = file.as_ref();
-        assert!(!file.as_os_str().is_empty(), "{EMPTY_REGRESSIONS}");
-        self.regressions = Some(file.to_path_buf());
-        self
-    }
-}
-
-/// [`check`] with `options`: a seed, shrink paths, and a regressions
-/// file whose counterexamples are replayed first and in which new
-/// failures are recorded.
-///
-/// ```no_run
-/// use minigun::CheckOptions;
-/// use minigun::generate::int_range;
-///
-/// let spec = minigun::prop("small", int_range(0, 99), |x: u8| x < 100);
-/// minigun::check_with(
-///     spec,
-///     &CheckOptions::new().regressions("tests/small_regressions.json"),
-/// );
-/// ```
-///
-/// # Panics
-///
-/// When the specification does not hold, two of its properties share a
-/// description, or the regressions file cannot be read or records a
-/// property the specification does not define; and when a generator
-/// panics, after printing the seed.
-#[track_caller]
-pub fn check_with(spec: impl Into<Spec>, options: &CheckOptions) {
-    let mut out = Out::Stdout;
-    if let Err(message) = check_to(&spec.into(), options, &mut out) {
-        panic!("{message}");
-    }
-}
-
-/// The call that repeats a failed check seeded with `seed`: with its
-/// regressions file, when it has one, since a replay may be the failure.
-fn reproduce_check(seed: u64, regressions: Option<&Path>) -> String {
-    match regressions {
-        None => format!("minigun::check_with_seed(spec, {seed})"),
-        Some(file) => format!(
-            "minigun::check_with(spec, &CheckOptions::new().seed({seed})\
-             .regressions({:?}))",
-            file.display().to_string()
-        ),
-    }
-}
-
-/// [`check_with`], writing its report to `out`; why it fails.
-fn check_to(
-    spec: &Spec,
-    options: &CheckOptions,
-    out: &mut Out,
-) -> Result<(), String> {
-    let seed = options.seed.unwrap_or_else(fresh_seed);
-    specify::check_unique(spec).map_err(|error| error.to_string())?;
-    let regressions = match &options.regressions {
-        Some(file) if file.as_os_str().is_empty() => {
-            return Err(EMPTY_REGRESSIONS.to_string());
-        }
-        Some(file) => {
-            let kept = Regressions::load(seed, [(spec, file.clone())])
-                .map_err(|error| error.message().to_string())?;
-            let props = specify::collect(spec)
-                .into_iter()
-                .map(|prop| (prop.desc().to_string(), prop.clone()))
-                .collect();
-            Some((kept, props))
-        }
-        None => None,
-    };
-    let mut allowance = |prop: &Prop| Allowance {
-        max_attempts: prop
-            .declared_attempts()
-            .unwrap_or_else(|| baseline_attempts(prop.cardinality())),
-        deadline: None,
-        shrink_deadline: None,
-    };
-    let mut checker = Checker {
-        allowance: &mut allowance,
-        reporter: Reporter {
-            module: "check",
-            seed,
-            output: Output::Plain,
-            painter: Painter {
-                styled: false,
-                width: 80,
-            },
-            verbose: options.verbose,
-            plans: &[],
-            out,
-            outcomes: Vec::new(),
-        },
-        regressions,
-    };
-    // A law's panic is a failure, caught by the search; any other panic
-    // (a generator's, say) ends the check, so name the seed first.
-    let evaluated = panic::catch_unwind(AssertUnwindSafe(|| {
-        fixture::scope(|| specify::evaluate(seed, spec, &mut checker))
-    }));
-    let evaluated = evaluated.unwrap_or_else(|payload| {
-        eprintln!(
-            "minigun: a check panicked outside its laws; reproduce with \
-             minigun::check_with_seed(spec, {seed})"
-        );
-        panic::resume_unwind(payload)
-    });
-    let errors = checker
-        .regressions
-        .map(|(kept, _)| kept.errors)
-        .unwrap_or_default();
-    for error in &errors {
-        checker.reporter.out.line(&format!("ERROR {error}"));
-    }
-    // Only failures are recorded, so a check with errors has failed.
-    match evaluated {
-        Err(error) => Err(error.to_string()),
-        Ok(false) => Err(format!(
-            "{} of the specification's properties failed; reproduce with \
-             {}",
-            checker
-                .reporter
-                .outcomes
-                .iter()
-                .filter(|o| !o.holds)
-                .count(),
-            reproduce_check(seed, options.regressions.as_deref())
-        )),
-        Ok(true) => Ok(()),
-    }
-}
-
-#[cfg(test)]
-mod check_tests {
-    use super::{CheckOptions, Out, check_to, check_with_seed};
-    use crate::generate::int_range;
-    use crate::prop;
-    use crate::regressions::{Regression, load, record};
-    use crate::specify::Spec;
-
-    /// The verdict and report of a check of `spec` with `options`.
-    fn checked(
-        spec: &Spec,
-        options: &CheckOptions,
-    ) -> (Result<(), String>, String) {
-        let mut out = Out::Captured(String::new());
-        let verdict = check_to(spec, options, &mut out);
-        let Out::Captured(text) = out else {
-            unreachable!()
-        };
-        (verdict, text)
-    }
-
-    /// A fresh regressions file for a test.
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir()
-            .join("minigun-unit")
-            .join(format!("check-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir.join("spec.json")
-    }
-
-    fn small() -> Spec {
-        prop("small", int_range(0, 99), |x: i32| x < 50).into()
-    }
-
-    #[test]
-    fn options_are_built_with_setters() {
-        let options = CheckOptions::new()
-            .seed(3)
-            .verbose(true)
-            .regressions("f.json");
-        assert_eq!(options.seed, Some(3));
-        assert!(options.verbose);
-        assert_eq!(options.regressions, Some("f.json".into()));
-        assert_eq!(CheckOptions::new(), CheckOptions::default());
-    }
-
-    #[test]
-    fn a_check_records_then_replays_failures() {
-        let file = scratch("replays");
-        let options = CheckOptions::new().seed(1).regressions(&file);
-        let (verdict, text) = checked(&small(), &options);
-        assert!(verdict.is_err());
-        let recorded = format!("RECORDED [check] small in {}", file.display());
-        assert!(text.contains(&recorded), "{text}");
-        let entries = load(&file).unwrap();
-        assert_eq!(entries.len(), 1);
-        let (verdict, text) = checked(&small(), &options.clone().seed(2));
-        assert!(verdict.is_err());
-        assert!(
-            text.contains("It replays a recorded failure: attempt"),
-            "{text}"
-        );
-        assert!(!text.contains("RECORDED"), "{text}");
-        assert_eq!(load(&file).unwrap(), entries);
-        let _ = std::fs::remove_dir_all(file.parent().unwrap());
-    }
-
-    #[test]
-    fn a_check_reports_a_file_it_cannot_write() {
-        let file = scratch("unwritable");
-        let temporary = format!("spec.json.{}.tmp", std::process::id());
-        std::fs::create_dir_all(file.with_file_name(temporary)).unwrap();
-        let options = CheckOptions::new().seed(1).regressions(&file);
-        let (verdict, text) = checked(&small(), &options);
-        let error = format!(
-            "ERROR Cannot write the regressions file {}: ",
-            file.display()
-        );
-        assert!(text.contains(&error), "{text}");
-        assert!(!text.contains("RECORDED"), "{text}");
-        let reproduce = format!(
-            "reproduce with minigun::check_with(spec, \
-             &CheckOptions::new().seed(1).regressions({:?}))",
-            file.display().to_string()
-        );
-        assert!(verdict.is_err_and(|message| message.ends_with(&reproduce)));
-        let _ = std::fs::remove_dir_all(file.parent().unwrap());
-    }
-
-    #[test]
-    fn a_check_refuses_duplicates_before_reading_its_file() {
-        let file = scratch("duplicates");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, "not json").unwrap();
-        let twice: Spec = crate::conj![small(), small()];
-        let (verdict, text) =
-            checked(&twice, &CheckOptions::new().regressions(&file));
-        assert!(
-            verdict
-                .as_ref()
-                .is_err_and(|message| message.contains("small")
-                    && !message.contains("regressions file")),
-            "{verdict:?}"
-        );
-        assert_eq!(text, "");
-        let _ = std::fs::remove_dir_all(file.parent().unwrap());
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "CheckOptions::regressions requires a file, got an empty path"
-    )]
-    fn an_empty_regressions_file_is_refused() {
-        let _ = CheckOptions::new().regressions("");
-    }
-
-    #[test]
-    fn a_verbose_check_shows_shrink_paths() {
-        let (_, text) = checked(&small(), &CheckOptions::new().seed(1));
-        assert!(!text.contains("Shrink path"), "{text}");
-        let (_, text) =
-            checked(&small(), &CheckOptions::new().seed(1).verbose(true));
-        assert!(text.contains("\n  Shrink path, "), "{text}");
-    }
-
-    #[test]
-    fn a_check_refuses_a_file_of_other_properties() {
-        let file = scratch("undefined");
-        let gone = Regression::new("gone", 1, 0, Vec::new(), Vec::new(), None);
-        assert_eq!(record(&file, &gone), Ok(true));
-        let (verdict, text) =
-            checked(&small(), &CheckOptions::new().regressions(&file));
-        assert_eq!(
-            verdict,
-            Err(format!(
-                "The regressions file {} records counterexamples of \
-                 properties the specification does not define: \"gone\"; \
-                 rename or remove their entries",
-                file.display()
-            ))
-        );
-        assert_eq!(text, "");
-        let _ = std::fs::remove_dir_all(file.parent().unwrap());
-    }
-
-    #[test]
-    fn a_generator_panic_passes_through_check() {
-        // Its own payload, after the seed is printed to stderr.
-        let generator = int_range(0, 9).map(|x: u8| -> u8 {
-            panic!("a generator broke on {x}");
-        });
-        let spec = prop("never reached", generator, |_: u8| true);
-        let payload =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                check_with_seed(spec, 3);
-            }))
-            .expect_err("the generator panics");
-        let message = payload.downcast_ref::<String>().expect("a message");
-        assert!(message.starts_with("a generator broke on"), "{message}");
+    EvalSummary {
+        modules: sink.modules,
+        regressions: sink.regressions,
+        captured: sink.captured,
+        process_summary,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Module, Output, Parsed, Settings, parse, select_modules,
-        select_properties,
+    use super::cli::{
+        Action, CliRun, ExamplesConfig, ExecutionPlan, Parsed, apply_defaults,
+        parse,
     };
+    use super::footprints::FootprintState;
+    use super::{Module, Output, select_modules, select_properties};
     use crate::report::Color;
     use crate::specify::{self, Spec};
     use std::time::Duration;
@@ -2508,42 +1247,38 @@ mod tests {
     fn main_gives_a_default_regressions_directory() {
         let with_dir =
             super::MainOptions::new().regressions("tests/regressions");
-        let directory = |args: &[&str]| match super::apply_defaults(
-            parsed(args),
-            &with_dir,
-            None,
-        ) {
-            Ok(Parsed::Run(settings)) => settings.regressions,
-            other => panic!("{args:?} gave {other:?}"),
-        };
+        let directory =
+            |args: &[&str]| match apply_defaults(parsed(args), &with_dir, None)
+            {
+                Ok(Action::Run(config)) => config.regressions,
+                other => panic!("{args:?} gave {other:?}"),
+            };
         assert_eq!(directory(&[]), Some("tests/regressions".into()));
         assert_eq!(directory(&["-r", "other"]), Some("other".into()));
         // --examples refuses only a command line's --regressions, and
         // gets no directory.
         assert!(matches!(
-            super::apply_defaults(
+            apply_defaults(
                 parsed(&["-e", "1"]),
                 &super::MainOptions::new().regressions("dir"),
                 None,
             ),
-            Ok(Parsed::Examples { settings, .. }) if settings.regressions.is_none()
+            Ok(Action::Examples(ExamplesConfig { count: 1, .. }))
         ));
         assert!(matches!(
-            super::apply_defaults(
-                parsed(&[]),
-                &super::MainOptions::new(),
-                None,
-            ),
-            Ok(Parsed::Run(settings))
-                if settings.regressions.is_none()
-                    && settings.worker_mode == Some(super::WorkerMode::Threads)
-                    && settings.attempt_timeout.is_none()
+            apply_defaults(parsed(&[]), &super::MainOptions::new(), None),
+            Ok(Action::Run(config))
+                if config.regressions.is_none()
+                    && matches!(
+                        config.execution,
+                        ExecutionPlan::Threads { footprints: None }
+                    )
         ));
     }
 
     #[test]
     fn worker_mode_and_attempt_timeout_flags_and_defaults() {
-        use super::{MainOptions, WorkerMode, apply_defaults};
+        use super::MainOptions;
 
         let proc_opts = MainOptions::new().processes(true).attempt_timeout(2.0);
         let default_to = Some(Duration::from_secs(2));
@@ -2566,18 +1301,28 @@ mod tests {
                 &MainOptions::new(),
                 None,
             ),
-            Ok(Parsed::Run(s))
-                if s.worker_mode == Some(WorkerMode::Processes)
-                    && s.attempt_timeout == Some(Duration::from_millis(500))
+            Ok(Action::Run(config))
+                if matches!(
+                    config.execution,
+                    ExecutionPlan::Processes {
+                        attempt_timeout: Some(d),
+                        ..
+                    } if d == Duration::from_millis(500)
+                )
         ));
 
         // processes = true target uses process mode + default timeout, and
         // allows --attempt-timeout without repeating --worker-mode.
         assert!(matches!(
             apply_defaults(parsed(&[]), &proc_opts, default_to),
-            Ok(Parsed::Run(s))
-                if s.worker_mode == Some(WorkerMode::Processes)
-                    && s.attempt_timeout == default_to
+            Ok(Action::Run(config))
+                if matches!(
+                    config.execution,
+                    ExecutionPlan::Processes {
+                        attempt_timeout,
+                        ..
+                    } if attempt_timeout == default_to
+                )
         ));
         assert!(matches!(
             apply_defaults(
@@ -2585,9 +1330,14 @@ mod tests {
                 &proc_opts,
                 default_to,
             ),
-            Ok(Parsed::Run(s))
-                if s.worker_mode == Some(WorkerMode::Processes)
-                    && s.attempt_timeout == Some(Duration::from_millis(250))
+            Ok(Action::Run(config))
+                if matches!(
+                    config.execution,
+                    ExecutionPlan::Processes {
+                        attempt_timeout: Some(d),
+                        ..
+                    } if d == Duration::from_millis(250)
+                )
         ));
 
         // --worker-mode threads overrides processes = true and drops default
@@ -2598,9 +1348,8 @@ mod tests {
                 &proc_opts,
                 default_to,
             ),
-            Ok(Parsed::Run(s))
-                if s.worker_mode == Some(WorkerMode::Threads)
-                    && s.attempt_timeout.is_none()
+            Ok(Action::Run(config))
+                if matches!(config.execution, ExecutionPlan::Threads { .. })
         ));
 
         // Explicit --worker-mode threads with --attempt-timeout is refused.
@@ -2615,6 +1364,13 @@ mod tests {
             .unwrap_err()
             .contains("--attempt-timeout requires --worker-mode processes")
         );
+    }
+
+    #[test]
+    fn worker_mode_and_attempt_timeout_reject_invalid_and_examples() {
+        use super::MainOptions;
+        let proc_opts = MainOptions::new().processes(true).attempt_timeout(2.0);
+        let default_to = Some(Duration::from_secs(2));
 
         // Invalid values are refused.
         assert!(
@@ -2661,13 +1417,13 @@ mod tests {
         );
         assert!(matches!(
             apply_defaults(parsed(&["-e", "1"]), &proc_opts, default_to),
-            Ok(Parsed::Examples { count: 1, .. })
+            Ok(Action::Examples(ExamplesConfig { count: 1, .. }))
         ));
     }
 
     #[test]
     fn footprints_flags_and_change_selection() {
-        use super::{MainOptions, WorkerMode, apply_defaults};
+        use super::MainOptions;
         let parsed =
             |args: &[&str]| parse(args.iter().map(|s| (*s).to_string()), 30.0);
         assert!(
@@ -2709,7 +1465,8 @@ mod tests {
                 &MainOptions::new(),
                 None
             ),
-            Ok(Parsed::Run(s)) if s.worker_mode == Some(WorkerMode::Processes)
+            Ok(Action::Run(config))
+                if matches!(config.execution, ExecutionPlan::Processes { .. })
         ));
         assert!(
             apply_defaults(
@@ -2736,13 +1493,19 @@ mod tests {
                 &MainOptions::new(),
                 None,
             ),
-            Ok(Parsed::Run(s)) if s.worker_mode == Some(WorkerMode::Threads)
+            Ok(Action::Run(config))
+                if matches!(
+                    config.execution,
+                    ExecutionPlan::Threads {
+                        footprints: Some(_)
+                    }
+                )
         ));
     }
 
     #[test]
     fn change_selection_runs_selected_properties_and_reports_json() {
-        use super::{MainOptions, Out, Painter, apply_defaults, run_to};
+        use super::{MainOptions, Out, Painter, run_to};
         use std::collections::BTreeMap;
 
         fn m_spec() -> Spec {
@@ -2772,7 +1535,7 @@ mod tests {
         crate::footprint::save(&fp_file, &fps).unwrap();
 
         let modules: &[Module] = &[("m", m_spec)];
-        let Ok(Parsed::Run(settings)) = apply_defaults(
+        let Ok(Action::Run(config)) = apply_defaults(
             parsed(&[
                 "--footprints",
                 fp_file.to_str().unwrap(),
@@ -2792,7 +1555,7 @@ mod tests {
         };
         let mut out = Out::Captured(String::new());
         let ok =
-            run_to(modules, &settings, Painter::detect(Color::Never), &mut out);
+            run_to(modules, &config, Painter::detect(Color::Never), &mut out);
         let Out::Captured(joined) = out else {
             unreachable!();
         };
@@ -2866,32 +1629,32 @@ mod tests {
 
     #[test]
     fn flags_take_values_in_every_form() {
-        let expected = Parsed::Run(Settings {
+        let expected = Parsed::Run(CliRun {
             time_budget: Duration::from_secs(5),
             seed: Some(42),
-            ..Settings::default()
+            ..CliRun::default()
         });
         assert_eq!(
             parsed(&["--time-budget", "5", "--seed", "42"]),
             Ok(expected)
         );
-        let expected = Parsed::Run(Settings {
+        let expected = Parsed::Run(CliRun {
             time_budget: Duration::from_millis(2500),
             seed: Some(7),
-            ..Settings::default()
+            ..CliRun::default()
         });
         assert_eq!(parsed(&["-t", "2.5", "-s", "7"]), Ok(expected));
-        let expected = Parsed::Run(Settings {
+        let expected = Parsed::Run(CliRun {
             time_budget: Duration::from_secs(1),
             seed: None,
-            ..Settings::default()
+            ..CliRun::default()
         });
         assert_eq!(parsed(&["--time-budget=1"]), Ok(expected));
         assert_eq!(
             parsed(&[]),
-            Ok(Parsed::Run(Settings {
+            Ok(Parsed::Run(CliRun {
                 time_budget: Duration::from_secs(30),
-                ..Settings::default()
+                ..CliRun::default()
             }))
         );
         assert_eq!(parsed(&["--help"]), Ok(Parsed::Help));
@@ -2941,12 +1704,12 @@ mod tests {
             "--select",
             "y",
         ]);
-        assert_eq!(settings.modules, ["a", "b"]);
-        assert_eq!(settings.select, ["x", "y", "sort"]);
-        assert_eq!(settings.exact, Vec::<String>::new());
+        assert_eq!(settings.filter.modules, ["a", "b"]);
+        assert_eq!(settings.filter.select, ["x", "y", "sort"]);
+        assert_eq!(settings.filter.exact, Vec::<String>::new());
         let settings = run(&["minigun", "--nocapture", "--exact", "-k", "x"]);
-        assert_eq!(settings.select, ["x"]);
-        assert_eq!(settings.exact, ["minigun"]);
+        assert_eq!(settings.filter.select, ["x"]);
+        assert_eq!(settings.filter.exact, ["minigun"]);
         // The libtest flags that change nothing.
         let settings = run(&[
             "--nocapture",
@@ -2962,9 +1725,9 @@ mod tests {
         ]);
         assert_eq!(
             settings,
-            Settings {
+            CliRun {
                 time_budget: Duration::from_secs(30),
-                ..Settings::default()
+                ..CliRun::default()
             }
         );
         // --jobs takes a positive count or auto.
@@ -2983,11 +1746,11 @@ mod tests {
         assert_eq!(run(&["--color=never"]).color, Color::Never);
         assert_eq!(run(&["--color", "always"]).color, Color::Always);
         assert_eq!(run(&[]).color, Color::Auto);
-        assert!(run(&["--ignored"]).ignored);
+        assert!(run(&["--ignored"]).filter.ignored);
         // Options end at --; a lone - is a filter.
         let settings = run(&["-k", "a", "--", "-m", "--seed", "-"]);
-        assert_eq!(settings.select, ["a", "-m", "--seed", "-"]);
-        assert_eq!(run(&["-"]).select, ["-"]);
+        assert_eq!(settings.filter.select, ["a", "-m", "--seed", "-"]);
+        assert_eq!(run(&["-"]).filter.select, ["-"]);
         // -q is libtest's alias of the terse format.
         assert_eq!(
             parsed(&["--list", "-q"]),
@@ -3068,11 +1831,11 @@ mod tests {
         let Ok(Parsed::Run(settings)) = parsed(args) else {
             panic!("expected a run from {args:?}");
         };
-        let modules = select_modules(&MODULES, &settings.modules)
+        let modules = select_modules(&MODULES, &settings.filter.modules)
             .map_err(|(errors, _)| errors)?;
         let specs =
             modules.iter().map(|&(name, spec)| (name, spec())).collect();
-        select_properties(specs, &settings).map(|specs| {
+        select_properties(specs, &settings.filter).map(|specs| {
             specs
                 .iter()
                 .map(|(name, spec)| {
@@ -3297,7 +2060,9 @@ mod tests {
 
     /// The rich report of running `modules` with `args`, uncoloured.
     fn rich_run(modules: &[Module], args: &[&str]) -> (bool, String) {
-        let Ok(Parsed::Run(settings)) = parsed(args) else {
+        let Ok(Action::Run(config)) =
+            apply_defaults(parsed(args), &super::MainOptions::new(), None)
+        else {
             panic!("{args:?} parse as a run");
         };
         let painter = crate::report::Painter {
@@ -3305,7 +2070,7 @@ mod tests {
             width: 80,
         };
         let mut out = super::Out::Captured(String::new());
-        let holds = super::run_to(modules, &settings, painter, &mut out);
+        let holds = super::run_to(modules, &config, painter, &mut out);
         let super::Out::Captured(text) = out else {
             unreachable!()
         };
@@ -3696,11 +2461,11 @@ mod tests {
 
     /// The output and verdict of `--examples` with `args`.
     fn examples_run(modules: &[Module], args: &[&str]) -> (bool, String) {
-        let Ok(Parsed::Examples { count, settings }) = parsed(args) else {
+        let Ok(Parsed::Examples(config)) = parsed(args) else {
             panic!("{args:?} parse as --examples");
         };
         let mut out = super::Out::Captured(String::new());
-        let shown = super::show_examples(modules, &settings, count, &mut out);
+        let shown = super::show_examples(modules, &config, &mut out);
         let super::Out::Captured(text) = out else {
             unreachable!()
         };
@@ -3710,9 +2475,7 @@ mod tests {
     #[test]
     fn examples_take_a_positive_count_and_refuse_running_flags() {
         let examples = |args: &[&str]| match parsed(args) {
-            Ok(Parsed::Examples { count, settings }) => {
-                Ok((count, settings.seed))
-            }
+            Ok(Parsed::Examples(config)) => Ok((config.count, config.seed)),
             Ok(other) => panic!("expected --examples, got {other:?}"),
             Err(error) => Err(error),
         };
@@ -3921,7 +2684,7 @@ mod tests {
                 .into();
                 let mut out = super::Out::Captured(String::new());
                 assert!(
-                    super::check_to(
+                    super::check::check_to(
                         &pass_spec,
                         &super::CheckOptions::new().seed(1),
                         &mut out,
@@ -3952,7 +2715,8 @@ mod tests {
                         .seed(seed)
                         .regressions(&reg_file);
                     assert!(
-                        super::check_to(&fail_spec, &opts, &mut out).is_err()
+                        super::check::check_to(&fail_spec, &opts, &mut out)
+                            .is_err()
                     );
                     assert_ne!(seen.lock().unwrap().len(), 0);
                     assert!(seen.lock().unwrap().iter().all(|p| !p.exists()));
@@ -3975,7 +2739,7 @@ mod tests {
                 .into();
                 let caught = std::panic::catch_unwind(
                     std::panic::AssertUnwindSafe(|| {
-                        let _ = super::check_to(
+                        let _ = super::check::check_to(
                             &panic_spec,
                             &super::CheckOptions::new().seed(1),
                             &mut out,
@@ -4031,13 +2795,11 @@ mod tests {
             BTreeSet::from(["p".to_string()]),
         )]);
 
-        let make_state = || super::FootprintState {
+        let make_state = || FootprintState::Record {
             path: fp_path.clone(),
             root: dir.clone(),
             existing: BTreeMap::new(),
-            explicit_record: true,
             recorder: None,
-            changes_report: None,
         };
 
         let mut errors = Vec::new();
@@ -4046,7 +2808,7 @@ mod tests {
             ..super::ProcessSummary::default()
         };
         let cr = super::finalize_footprints(
-            Some(make_state()),
+            make_state(),
             &no_profraw,
             &prop_modules,
             &all_props,
@@ -4069,7 +2831,7 @@ mod tests {
             ..super::ProcessSummary::default()
         };
         super::finalize_footprints(
-            Some(make_state()),
+            make_state(),
             &recorded,
             &prop_modules,
             &all_props,
@@ -4096,13 +2858,12 @@ mod tests {
             "m".to_string(),
             BTreeSet::from(["p".to_string()]),
         )]);
-        let make_state = || super::FootprintState {
+        let make_state = || FootprintState::Select {
             path: fp_path.clone(),
             root: dir.clone(),
             existing: BTreeMap::new(),
-            explicit_record: false,
             recorder: None,
-            changes_report: Some(super::ChangesReport {
+            changes_report: Box::new(crate::report::ChangesReport {
                 changes: crate::footprint::Changes::new(
                     BTreeSet::from(["src/a.rs".into()]),
                     BTreeSet::new(),
@@ -4122,7 +2883,7 @@ mod tests {
 
         let mut errors = Vec::new();
         let cr = super::finalize_footprints(
-            Some(make_state()),
+            make_state(),
             &super::ProcessSummary::default(),
             &prop_modules,
             &all_props,
@@ -4148,7 +2909,7 @@ mod tests {
             ..super::ProcessSummary::default()
         };
         let cr = super::finalize_footprints(
-            Some(make_state()),
+            make_state(),
             &recorded,
             &prop_modules,
             &all_props,
