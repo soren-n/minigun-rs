@@ -7,11 +7,10 @@ from a seed.
 
 This is the Rust counterpart of
 [minigun for Python](https://github.com/soren-n/minigun-py), with the
-same model and runner: the same flags, reports and JSON report fields. 0.7.1
+same model and runner: the same flags, reports and JSON report fields. 1.0.0
 has the core, the runner, the docs, regressions files, stateful testing,
 filesystem fixtures, opt-in process mode, change-based selection, async laws
-and optional ecosystem features; the API may still change before 1.0.
-[PLAN.md](PLAN.md) holds the plan.
+and optional ecosystem features. [PLAN.md](PLAN.md) holds the plan.
 
 ## Getting started
 
@@ -20,7 +19,7 @@ libtest harness:
 
 ```toml
 [dev-dependencies]
-minigun = "0.7"
+minigun = "1.0"
 
 [[test]]
 name = "props"

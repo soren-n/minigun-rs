@@ -1,8 +1,16 @@
 # Changelog
 
-## Unreleased
+## 1.0.0 (2026-12-09)
 
-Pre-1.0.0 API freeze polish (breaking 0.x changes ahead of 1.0.0):
+First stable `1.0.0` release of `minigun` and `minigun-macros`: finalized
+public API, internal subsystem cleanup with expanded property-based
+regression coverage, and a full runtime and memory optimization pass
+(2.20x geometric mean across `tools/bench` — up to 9.5x on integer draws,
+6.7x on integer attempts, 5.5x on vector attempts, and 3.68x on held-out
+composite workloads — with all pinned draw transcripts, shrink orders, and
+external formats preserved).
+
+### API freeze (breaking changes from 0.7.x)
 
 - Aligned `specify::first_arguments(prop, count, seed)` parameter order with
   `generate::examples(generator, count, seed)`.
@@ -15,6 +23,42 @@ Pre-1.0.0 API freeze polish (breaking 0.x changes ahead of 1.0.0):
 - Stabilized the low-level runner/tooling API docs (removing `"may change in
   any 0.x release"` notices) and documented optional feature crate SemVer
   policy (`rand_core`, `arbitrary`, `jiff`, `chrono`).
+
+### Performance and memory
+
+- Inline zero-allocation `Stream` dissections for `<= 64-bit` integers,
+  `f32`/`f64`, booleans, and short strings (`<= 22` UTF-8 bytes), eliminating
+  per-draw heap allocations on scalar generators (`1.00 -> 0.00` allocs/op).
+- Single-`Rc` `Source<T>` combinator streams, lazy sequence and tuple shrink
+  children, and exact-capacity UTF-8 string shrinking (eliminating all
+  reallocations in `shrink::string`).
+- Specialized `Rng::draw_int` for `<= 64-bit` integer widths (`2.20x` faster
+  small integer draws, `1.63x` faster `u128` draws), precomputed range bounds
+  and `weighted_choice` totals, stack-allocated `draw_tiny`, and zero-realloc
+  UTF-8 `draw_string`.
+- Pure head-only `Generator` fast path in `search_with_progress` for built-in
+  deterministic generators, skipping `Dissection`/`Stream`/`head.clone()` on
+  passing attempts (`5.51x` faster `attempts/vecs` with `11.69 -> 0.79`
+  allocs/op, `1.94x` faster `attempts/btree_maps` with `1.20` allocs/op) and
+  redrawing from saved RNG state only on failure.
+- Cached step wrappers and `()` singleton steps in `stateful`, precondition
+  checks before step wrapping, preallocated program buffers, and single-`Rc`
+  lazy `ProgramSource` shrinking validating slice views without allocating
+  invalid candidates (`1.86x` faster `stateful/stack_programs` with `45.78 ->
+  17.46` allocs/op).
+- Consolidated thread-local search state (`SEARCH_TLS`) hoisted outside the
+  attempt loop with cold-split panic/label helpers and pooled label strings
+  (`6.67x` cumulative on `attempts/int_range` to `3.9 ns/op`, `3.50x` faster
+  and `99.97%` fewer allocations on `attempts/labeled`).
+
+### Correctness and internal cleanup
+
+- Fixed bare-filename saves in `regressions::save` and `footprint::save` and
+  unified atomic temp-file writes.
+- Decomposed `run`, `process`, `report/json`, `changes`, and `footprint` into
+  focused submodules, unified ordered worker-pool dispatch and shrink
+  descent, and added property-based regression tests covering refactored
+  subsystems and every optimization invariant.
 
 ## 0.7.1 (2026-12-09)
 

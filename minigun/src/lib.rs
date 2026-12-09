@@ -4,9 +4,8 @@
 //! This is the Rust counterpart of
 //! [minigun for Python](https://github.com/soren-n/minigun-py), with the
 //! same model, flags and reports; `PLAN.md` in the repository holds the
-//! plan, and the API may still change before 1.0. The
-//! [`tutorial`] introduces property-based testing and walks through
-//! minigun with complete examples.
+//! plan. The [`tutorial`] introduces property-based testing and walks
+//! through minigun with complete examples.
 //!
 //! - [`rng`]: the random source, [`Rng`], whose draws are pinned.
 //! - [`integer`]: the sealed [`Integer`] trait over primitive integer types.
