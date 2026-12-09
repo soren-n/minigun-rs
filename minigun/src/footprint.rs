@@ -537,16 +537,6 @@ pub fn save(
     path: &Path,
     footprints: &BTreeMap<String, Footprint>,
 ) -> Result<(), FootprintError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|error| {
-            FootprintError::new(format!(
-                "Could not create directory {}: {error}",
-                parent.display()
-            ))
-        })?;
-    }
     let items: Vec<Json> = footprints
         .iter()
         .map(|(desc, fp)| {
@@ -578,28 +568,28 @@ pub fn save(
     );
     let tmp = path
         .with_file_name(format!(".{file_name}.{}.{n}.tmp", std::process::id()));
-    if let Err(error) = fs::write(&tmp, doc.as_bytes()) {
-        let _ = fs::remove_file(&tmp);
-        return Err(FootprintError::new(format!(
-            "Could not write footprints file {}: {error}",
-            path.display()
-        )));
-    }
-    if let Err(error) = fs::rename(&tmp, path) {
-        #[cfg(windows)]
-        {
-            let _ = fs::remove_file(path);
-            if fs::rename(&tmp, path).is_ok() {
-                return Ok(());
+    crate::atomic::write(path, &tmp, doc.as_bytes()).map_err(
+        |error| match error {
+            crate::atomic::WriteError::CreateDir { dir, source } => {
+                FootprintError::new(format!(
+                    "Could not create directory {}: {source}",
+                    dir.display()
+                ))
             }
-        }
-        let _ = fs::remove_file(&tmp);
-        return Err(FootprintError::new(format!(
-            "Could not replace footprints file {}: {error}",
-            path.display()
-        )));
-    }
-    Ok(())
+            crate::atomic::WriteError::Write(source) => {
+                FootprintError::new(format!(
+                    "Could not write footprints file {}: {source}",
+                    path.display()
+                ))
+            }
+            crate::atomic::WriteError::Rename(source) => {
+                FootprintError::new(format!(
+                    "Could not replace footprints file {}: {source}",
+                    path.display()
+                ))
+            }
+        },
+    )
 }
 
 /// Merge newly recorded footprints into `footprints`.

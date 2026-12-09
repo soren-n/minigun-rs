@@ -106,6 +106,7 @@ compile_error!(
 // inside the crate too.
 extern crate self as minigun;
 
+mod atomic;
 pub mod budget;
 pub mod cardinality;
 pub mod changes;

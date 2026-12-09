@@ -476,21 +476,17 @@ fn save(
             path.display()
         ))
     };
-    if let Some(directory) = path.parent() {
-        fs::create_dir_all(directory).map_err(failed)?;
-    }
     // Named for the process, so that runs in two processes do not write
     // one temporary file; within a process, `record` holds a lock.
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}.tmp", std::process::id()));
     let temporary = path.with_file_name(name);
-    let written = fs::write(&temporary, document.document())
-        .and_then(|()| fs::rename(&temporary, path));
-    if let Err(error) = written {
-        let _ = fs::remove_file(&temporary);
-        return Err(failed(error));
-    }
-    Ok(())
+    crate::atomic::write(path, &temporary, document.document().as_bytes())
+        .map_err(|error| match error {
+            crate::atomic::WriteError::CreateDir { source, .. }
+            | crate::atomic::WriteError::Write(source)
+            | crate::atomic::WriteError::Rename(source) => failed(source),
+        })
 }
 
 /// Add `regression` to the file at `path`, creating the file and its
@@ -822,6 +818,59 @@ mod tests {
             .collect();
         assert_eq!(remaining, vec!["spec.json"]);
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn save_and_record_accept_bare_filename_in_working_directory() {
+        if std::env::var_os("MINIGUN_TEST_REGRESSIONS_BARE_SAVE").is_some() {
+            let bare = std::path::Path::new("spec.json");
+            let entry = Regression::new(
+                "p",
+                7,
+                0,
+                texts(&[("x", "1")]),
+                texts(&[("x", "1")]),
+                None,
+            );
+            save(bare, std::slice::from_ref(&entry)).expect("bare save");
+            assert_eq!(super::load(bare).unwrap(), vec![entry.clone()]);
+            let second = Regression::new(
+                "p",
+                8,
+                1,
+                texts(&[("x", "2")]),
+                texts(&[("x", "2")]),
+                None,
+            );
+            assert_eq!(super::record(bare, &second), Ok(true));
+            assert_eq!(super::load(bare).unwrap(), vec![entry, second]);
+            return;
+        }
+
+        let base = std::env::temp_dir()
+            .join("minigun-unit")
+            .join(format!("regressions-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+        let status = std::process::Command::new(
+            std::env::current_exe().expect("test binary"),
+        )
+        .current_dir(&base)
+        .env("MINIGUN_TEST_REGRESSIONS_BARE_SAVE", "1")
+        .args([
+            "--exact",
+            "regressions::tests::save_and_record_accept_bare_filename_in_working_directory",
+            "--nocapture",
+        ])
+        .status()
+        .expect("spawn child");
+        assert!(status.success(), "bare regressions child test failed");
+        let entries: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["spec.json"]);
         let _ = std::fs::remove_dir_all(&base);
     }
 }
