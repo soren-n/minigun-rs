@@ -542,6 +542,47 @@ mod tests {
     }
 
     #[test]
+    fn pretty_document_indents_nested_containers_and_keeps_empty_compact() {
+        let nested = Json::Object(vec![(
+            "outer".into(),
+            Json::Array(vec![
+                Json::Object(vec![(
+                    "k".into(),
+                    Json::Array(vec![Json::Int(1)]),
+                )]),
+                Json::Array(Vec::new()),
+                Json::Object(Vec::new()),
+            ]),
+        )]);
+        assert_eq!(
+            nested.document(),
+            "{\n  \"outer\": [\n    {\n      \"k\": [\n        1\n      ]\n    },\n    [],\n    {}\n  ]\n}\n"
+        );
+    }
+
+    #[test]
+    fn compact_and_pretty_agree_on_scalars() {
+        let scalars = choice(vec![
+            constant(Json::Null),
+            bools().map(Json::Bool),
+            ints::<u64>().map(Json::Int),
+            ints::<i64>().map(Json::signed),
+            floats::<f64>().map(Json::Float),
+            texts().map(Json::Str),
+        ]);
+        check(prop(
+            "compact and pretty writers format scalars identically",
+            scalars,
+            |value: Json| {
+                let compact = value.compact();
+                let mut pretty = String::new();
+                value.write(&mut pretty, 2);
+                compact == pretty && value.document() == format!("{compact}\n")
+            },
+        ));
+    }
+
+    #[test]
     fn errors_name_the_place() {
         let cases = [
             ("", "unexpected end of the text at line 1, column 1"),
