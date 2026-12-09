@@ -1836,10 +1836,13 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        attempt_timed_out_first, failed_outcome, read_tail_capped,
-        transport::short_hex,
+        AcceptError, ShrinkResume, accept_authenticated,
+        attempt_timed_out_first, failed_outcome, finish_shrunk,
+        read_tail_capped,
+        transport::{Listener, Stream, short_hex},
     };
     use crate::parallel::Entry;
+    use crate::search::{Argument, Failure};
     use crate::specify::{Recorded, Spec};
 
     fn temp_file(name: &str) -> PathBuf {
@@ -1932,5 +1935,154 @@ mod tests {
         assert!(err.contains("no longer draw"), "{err}");
         assert!(err.contains("could not be evaluated"), "{err}");
         assert!(!err.contains("was not tested"), "{err}");
+    }
+
+    #[test]
+    fn finish_shrunk_assembles_counter_example_and_drops_capture_when_holding()
+    {
+        fn empty_spec() -> Spec {
+            crate::conj![]
+        }
+        let make_entry = |negated| Entry {
+            module: 0,
+            build: empty_spec,
+            desc: "p".into(),
+            negated,
+            recorded: Vec::new(),
+        };
+        let make_resume = |named: bool| ShrinkResume {
+            rng_state: [1, 2, 3, 4],
+            attempt: 4,
+            attempts: 5,
+            discards: 1,
+            replayed: 0,
+            seed: None,
+            current_failure: Failure::Crash {
+                signal: Some(6),
+                code: None,
+            },
+            accepted_path: vec![0],
+            start_index: 0,
+            path_texts: vec!["10".into(), "5".into()],
+            path_arguments: if named {
+                vec![
+                    vec![Argument::new("x", &10)],
+                    vec![Argument::new("x", &5)],
+                ]
+            } else {
+                vec![Vec::new(), Vec::new()]
+            },
+            announced: true,
+            running_shrink: None,
+            last_captured: Some("stderr boom\n".into()),
+        };
+
+        let (outcome, captured) = finish_shrunk(
+            &make_entry(false),
+            Instant::now(),
+            make_resume(true),
+            true,
+            Vec::new(),
+        );
+        assert!(!outcome.holds);
+        assert_eq!(captured.as_deref(), Some("stderr boom\n"));
+        let ce = outcome.counter_example.expect("counter example");
+        assert_eq!(ce.args, "5");
+        assert_eq!(ce.shrinks, 1);
+        assert!(ce.minimal);
+        assert_eq!(ce.path, vec!["10", "5"]);
+        assert_eq!(ce.path_arguments.len(), 2);
+
+        // Negated property holds on counterexample, so captured output is
+        // suppressed and unnamed path_arguments collapse to empty.
+        let (neg_outcome, neg_captured) = finish_shrunk(
+            &make_entry(true),
+            Instant::now(),
+            make_resume(false),
+            false,
+            Vec::new(),
+        );
+        assert!(neg_outcome.holds);
+        assert_eq!(neg_captured, None);
+        let neg_ce = neg_outcome.counter_example.expect("negated ce");
+        assert!(!neg_ce.minimal);
+        assert_eq!(neg_ce.path_arguments, Vec::<Vec<Argument>>::new());
+    }
+
+    #[test]
+    fn accept_authenticated_handles_cancel_early_exit_and_stray_peers() {
+        use std::io::Read as _;
+        use std::process::{Command as ProcessCommand, Stdio};
+        use std::sync::atomic::AtomicBool;
+
+        if std::env::var_os("MINIGUN_TEST_WAIT_STDIN").is_some() {
+            let mut buf = [0u8; 1];
+            let _ = std::io::stdin().read(&mut buf);
+            return;
+        }
+
+        let listener = Listener::bind().expect("listener");
+        let exe = std::env::current_exe().expect("test binary");
+        let spawn_quick_exit = || {
+            ProcessCommand::new(&exe)
+                .args(["--exact", "__minigun_no_such_unit_test__", "--quiet"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn quick exit")
+        };
+
+        // 1. Pre-cancelled returns Cancelled immediately.
+        let mut child = spawn_quick_exit();
+        let cancelled = AtomicBool::new(true);
+        assert!(matches!(
+            accept_authenticated(&listener, &mut child, "tok", &cancelled),
+            Err(AcceptError::Cancelled)
+        ));
+        let _ = child.wait();
+
+        // 2. Child exiting before connecting returns Exited.
+        let mut child = spawn_quick_exit();
+        let cancelled = AtomicBool::new(false);
+        assert!(matches!(
+            accept_authenticated(&listener, &mut child, "tok", &cancelled),
+            Err(AcceptError::Exited(_))
+        ));
+
+        // 3. Stray wrong-token peer is ignored; valid token succeeds.
+        let addr = listener.addr().to_string();
+        let expected = "expected-auth-token";
+        let peer = std::thread::spawn(move || {
+            let mut bad = Stream::connect(&addr).expect("connect bad");
+            let _ = bad.send_all(b"wrong-token\n");
+            drop(bad);
+            let mut good = Stream::connect(&addr).expect("connect good");
+            good.send_all(format!("{expected}\n").as_bytes())
+                .expect("send good");
+            good
+        });
+        let mut live_child = ProcessCommand::new(&exe)
+            .env("MINIGUN_TEST_WAIT_STDIN", "1")
+            .args([
+                "--exact",
+                "process::tests::accept_authenticated_handles_cancel_early_exit_and_stray_peers",
+                "--nocapture",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn waiting child");
+        let reader = accept_authenticated(
+            &listener,
+            &mut live_child,
+            expected,
+            &cancelled,
+        );
+        assert!(reader.is_ok(), "expected valid auth after stray peer");
+        let _good_peer = peer.join().expect("peer thread");
+        let _ = live_child.kill();
+        let _ = live_child.wait();
     }
 }
