@@ -2069,4 +2069,135 @@ mod tests {
         let other: Box<dyn std::any::Any + Send> = Box::new(42_u32);
         assert_eq!(super::payload_message(&*other), "Box<dyn Any>");
     }
+
+    #[test]
+    fn trim_and_shrink_from_emit_identical_events_and_paths() {
+        let generator = tuples((int_range(0i32, 80), int_range(0i32, 80)));
+        let law = |(a, b): (i32, i32)| a + b < 60;
+        let render = |(a, b): &(i32, i32)| {
+            vec![super::Argument::new("a", a), super::Argument::new("b", b)]
+        };
+
+        let mut fail_state = None;
+        let mut trim_events = Vec::new();
+        let result = super::search_with_progress(
+            &mut Rng::seed(19),
+            law,
+            &generator,
+            200,
+            (None, None),
+            None,
+            (Some(&render), Vec::new()),
+            Some(&mut |ev| match ev {
+                super::SearchEvent::TryingDraw { rng_state, .. } => {
+                    fail_state = Some(rng_state);
+                }
+                super::SearchEvent::PreparingShrink => {
+                    trim_events.push("P".to_string());
+                }
+                super::SearchEvent::RunningShrink { index } => {
+                    trim_events.push(format!("S:{index}"));
+                }
+                super::SearchEvent::AcceptedShrink {
+                    index,
+                    args,
+                    arguments,
+                    failure,
+                } => {
+                    trim_events.push(format!(
+                        "A:{index}:{args}:{}:{failure}",
+                        arguments.len()
+                    ));
+                }
+                _ => {}
+            }),
+        );
+        let ce = result.counter_example.expect("failing draw");
+        let state = fail_state.expect("captured rng state");
+
+        let mut shrink_events = Vec::new();
+        let mut node_seen = None;
+        let out = super::shrink_from(
+            &law,
+            &generator,
+            Some(&render),
+            state,
+            &[],
+            0,
+            &Failure::False,
+            None,
+            &mut |args, arguments| {
+                node_seen = Some((args.to_string(), arguments.to_vec()));
+            },
+            Some(&mut |ev| match ev {
+                super::SearchEvent::PreparingShrink => {
+                    shrink_events.push("P".to_string());
+                }
+                super::SearchEvent::RunningShrink { index } => {
+                    shrink_events.push(format!("S:{index}"));
+                }
+                super::SearchEvent::AcceptedShrink {
+                    index,
+                    args,
+                    arguments,
+                    failure,
+                } => {
+                    shrink_events.push(format!(
+                        "A:{index}:{args}:{}:{failure}",
+                        arguments.len()
+                    ));
+                }
+                _ => {}
+            }),
+        );
+        let super::ShrinkOutcome::Finished {
+            node_args,
+            node_arguments,
+            minimal,
+            steps,
+        } = out
+        else {
+            panic!("expected Finished");
+        };
+        assert_eq!(
+            node_seen,
+            Some((node_args.clone(), node_arguments.clone()))
+        );
+        assert_eq!(shrink_events, trim_events);
+        assert_eq!(minimal, ce.minimal);
+        assert_eq!(steps.len(), ce.shrinks);
+
+        let mut expected_path = vec![node_args];
+        let mut expected_path_args = vec![node_arguments];
+        for (_, args, named, _) in &steps {
+            expected_path.push(args.clone());
+            expected_path_args.push(named.clone());
+        }
+        assert_eq!(expected_path, ce.path);
+        assert_eq!(expected_path_args, ce.path_arguments);
+        assert_eq!(expected_path.last().unwrap(), &ce.args);
+        assert_eq!(expected_path_args.last().unwrap(), &ce.arguments);
+
+        // Skipping past all immediate children finishes minimally with no steps.
+        let past_end = super::shrink_from(
+            &law,
+            &generator,
+            Some(&render),
+            state,
+            &[],
+            10_000,
+            &Failure::False,
+            None,
+            &mut |_, _| {},
+            None,
+        );
+        assert!(matches!(
+            past_end,
+            super::ShrinkOutcome::Finished {
+                minimal: true,
+                ref steps,
+                ..
+            } if steps.is_empty()
+        ));
+    }
 }
