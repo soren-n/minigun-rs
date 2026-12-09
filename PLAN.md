@@ -20,6 +20,7 @@ as work lands, and record a decision here when it changes.
 | 8     | Module files, fixtures   | 0.4.0   | Done (2026-12-08) |
 | 9     | Process mode             | 0.5.0   | Done (2026-12-08) |
 | 10    | Change selection, features, tools | 0.6.0   | Done (2026-12-08) |
+| 11    | Async #[prop], API polish, perf, mutants | 0.7.0 | Done (2026-12-09) |
 
 ## Goals
 
@@ -992,7 +993,7 @@ PLAN.md  CLAUDE.md  CHANGELOG.md  README.md  LICENSE-MIT  LICENSE-APACHE
 
 ## 1.0 Readiness Notes
 
-Completed pre-1.0 API polish (post-0.6.0): encapsulated `SpecificationError`,
+Completed pre-1.0 API polish (0.7.0): encapsulated `SpecificationError`,
 sealed `shrink::Product` and `generate::Tuple`, marked `Failure`'s struct
 variants `#[non_exhaustive]` and added `Display`, made `Coverage`'s `Eq`
 NaN-safe, added `Eq`/`Ord` on `Cardinality` and `Default`/owned `IntoIterator`

@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 (2026-12-09)
+
+`#[prop]` support for `async fn` laws (including borrowed parameters and
+`runner = expr`), pre-1.0 public API audit polish, generator and shrink-tree
+allocation optimizations (1.15x–1.62x speedups with all pinned draws and
+shrink orders preserved), expanded tutorial and consumer smoke coverage, and
+mutation-testing hardening. This is a minor bump with small breaking 0.x API
+cleanups: `specify::SpecificationError` is now encapsulated behind
+`.message()`, `footprint::FootprintsError` is renamed to `FootprintError`,
+`generate::DEFAULT_MAX_BYTES` is renamed to `ARBITRARY_MAX_BYTES`,
+`shrink::Product` and `generate::Tuple` are sealed, and `search::Failure`'s
+struct variants (`Panic`, `Crash`, `Timeout`) are `#[non_exhaustive]`.
 
 - Mutation-testing hardening (`cargo-mutants` via `tools/mutate.py` across
   453 mutants in `budget`, `cardinality`, `stream`, `shrink`, and `search`):
