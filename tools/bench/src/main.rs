@@ -26,8 +26,8 @@ use std::process;
 use std::time::Instant;
 
 use minigun::generate::{
-    DEFAULT_ALPHABET, Generator, btree_maps, constant, floats, int_range, lazy,
-    options, results, strings, tuples, vecs, weighted_choice,
+    DEFAULT_ALPHABET, Generator, btree_maps, constant, float_range, floats,
+    int_range, lazy, options, results, strings, tuples, vecs, weighted_choice,
 };
 use minigun::specify::{Allowance, evaluate_property, prop};
 use minigun::stateful::{Machine, command, machine, programs};
@@ -407,6 +407,22 @@ fn bench_draw(cfg: &Config) -> Vec<BenchResult> {
             let mut rng = Rng::seed(12);
             for _ in 0..n {
                 black_box(float_gen.sample(&mut rng));
+            }
+        },
+    ));
+
+    let float_range_gen = float_range(-100.0f64, 100.0);
+    out.push(measure(
+        "draw",
+        "float_range",
+        "draws/s",
+        scale(50_000, cfg.quick),
+        cfg.repeat,
+        None,
+        |n| {
+            let mut rng = Rng::seed(18);
+            for _ in 0..n {
+                black_box(float_range_gen.sample(&mut rng));
             }
         },
     ));

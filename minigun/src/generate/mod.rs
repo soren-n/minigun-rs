@@ -733,4 +733,318 @@ mod tests {
             ]
         );
     }
+
+    mod precompute_equivalence {
+        use super::super::*;
+        use crate::check_with_seed;
+        use crate::specify::{conj, prop};
+
+        fn same_dissection<T: 'static>(
+            a: &Dissection<T>,
+            b: &Dissection<T>,
+            depth: usize,
+            eq: &impl Fn(&T, &T) -> bool,
+        ) -> bool {
+            if !eq(&a.head, &b.head) {
+                return false;
+            }
+            if depth == 0 {
+                return true;
+            }
+            let ac: Vec<_> = a.shrinks.iter().take(16).collect();
+            let bc: Vec<_> = b.shrinks.iter().take(16).collect();
+            ac.len() == bc.len()
+                && ac
+                    .iter()
+                    .zip(&bc)
+                    .all(|(x, y)| same_dissection(x, y, depth - 1, eq))
+        }
+
+        fn ref_int_range<T: Integer>(lo: T, hi: T) -> Generator<T> {
+            let target = lo.max(T::ZERO.min(hi));
+            Generator::new(Cardinality::INFINITE, move |rng| {
+                Some(shrink::integer(target, rng.draw_int(lo, hi)))
+            })
+        }
+
+        fn ref_nonzero_int_range<T: Integer>(lo: T, hi: T) -> Generator<T> {
+            let holds_zero = lo <= T::ZERO && T::ZERO <= hi;
+            let skipped = u128::from(holds_zero);
+            let one = T::from_offset(T::ZERO.to_offset() + 1);
+            let pos_target = lo.max(one);
+            let neg_target = (lo < T::ZERO)
+                .then(|| hi.min(T::from_offset(T::ZERO.to_offset() - 1)));
+            let drawn_upper = T::from_offset(hi.to_offset() - skipped);
+            Generator::new(Cardinality::INFINITE, move |rng| {
+                let mut value = rng.draw_int(lo, drawn_upper);
+                if holds_zero && value >= T::ZERO {
+                    value = T::from_offset(value.to_offset() + 1);
+                }
+                let target = match neg_target {
+                    Some(t) if value < T::ZERO => t,
+                    _ => pos_target,
+                };
+                Some(shrink::integer(target, value))
+            })
+        }
+
+        fn compare_gen<T: Clone + 'static>(
+            got: &Generator<T>,
+            expected: &Generator<T>,
+            seed: u64,
+            draws: usize,
+            depth: usize,
+            eq: &impl Fn(&T, &T) -> bool,
+        ) -> bool {
+            let mut r1 = Rng::seed(seed);
+            let mut r2 = Rng::seed(seed);
+            for _ in 0..draws {
+                let d1 = got.sample(&mut r1);
+                let d2 = expected.sample(&mut r2);
+                match (d1, d2) {
+                    (Some(a), Some(b)) => {
+                        if !same_dissection(&a, &b, depth, eq) {
+                            return false;
+                        }
+                    }
+                    (None, None) => {}
+                    _ => return false,
+                }
+            }
+            r1.state() == r2.state()
+        }
+
+        #[test]
+        fn int_range_and_nonzero_match_reference_including_high_u128() {
+            // High u128 offset with small span (must NOT truncate to 64-bit)
+            // and full u128::MIN..=u128::MAX.
+            let high_lo = 1u128 << 100;
+            let high_hi = high_lo + 10;
+            assert!(compare_gen(
+                &int_range(high_lo, high_hi),
+                &ref_int_range(high_lo, high_hi),
+                1,
+                32,
+                3,
+                &|a, b| a == b,
+            ));
+            assert!(compare_gen(
+                &int_range(u128::MIN, u128::MAX),
+                &ref_int_range(u128::MIN, u128::MAX),
+                2,
+                32,
+                2,
+                &|a, b| a == b,
+            ));
+            assert!(compare_gen(
+                &nonzero_int_range(high_lo, high_hi),
+                &ref_nonzero_int_range(high_lo, high_hi),
+                3,
+                32,
+                3,
+                &|a, b| a == b,
+            ));
+            assert!(compare_gen(
+                &nonzero_int_range(i128::MIN, i128::MAX),
+                &ref_nonzero_int_range(i128::MIN, i128::MAX),
+                4,
+                32,
+                2,
+                &|a, b| a == b,
+            ));
+
+            let spec = conj([
+                prop(
+                    "i64 int_range matches reference",
+                    tuples((ints::<u64>(), ints::<i64>(), ints::<i64>())),
+                    |(s, a, b)| {
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        compare_gen(
+                            &int_range(lo, hi),
+                            &ref_int_range(lo, hi),
+                            s,
+                            12,
+                            2,
+                            &|x, y| x == y,
+                        )
+                    },
+                )
+                .attempts(60)
+                .into(),
+                prop(
+                    "i64 nonzero_int_range matches reference",
+                    tuples((ints::<u64>(), ints::<i64>(), ints::<i64>())),
+                    |(s, a, b)| {
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        if lo == 0 && hi == 0 {
+                            return true;
+                        }
+                        compare_gen(
+                            &nonzero_int_range(lo, hi),
+                            &ref_nonzero_int_range(lo, hi),
+                            s,
+                            12,
+                            2,
+                            &|x, y| x == y,
+                        )
+                    },
+                )
+                .attempts(60)
+                .into(),
+            ]);
+            check_with_seed(spec, 0x4444_0001);
+        }
+
+        #[test]
+        fn weighted_choice_float_range_strings_and_chars_match_reference() {
+            // weighted_choice vs Rng::weighted_choice
+            let weights = [1u64, 0, 5, 3, 2];
+            let items: Vec<Generator<i32>> = (0..5).map(constant).collect();
+            let got_wc = weighted_choice(
+                weights.iter().copied().zip(items.clone()).collect(),
+            );
+            let ref_wc = Generator::new(Cardinality::INFINITE, move |rng| {
+                rng.weighted_choice(&weights, &items).sample(rng)
+            });
+            assert!(compare_gen(&got_wc, &ref_wc, 7, 100, 2, &|a, b| a == b));
+
+            // float_range with 1-sign (0.0..=1.0, -1.0..=0.0) and 2-sign (-10.0..=10.0)
+            // compared bit-for-bit against the reference Vec-based draw_tiny.
+            let ref_fr = |lo: f64, hi: f64| {
+                let nearest = if hi < 0.0 { hi } else { 0.0 };
+                let target = if nearest > lo { nearest } else { lo };
+                let holds_zero = lo <= 0.0 && 0.0 <= hi;
+                Generator::new(Cardinality::INFINITE, move |rng| {
+                    let roll = rng.probability();
+                    if roll < 0.05 {
+                        return Some(shrink::floating(target, lo));
+                    }
+                    if roll < 0.10 {
+                        return Some(shrink::floating(target, hi));
+                    }
+                    if holds_zero && roll < 0.20 {
+                        let mut signs = Vec::with_capacity(2);
+                        if lo < 0.0 {
+                            signs.push(-1.0);
+                        }
+                        if hi > 0.0 {
+                            signs.push(1.0);
+                        }
+                        let sign = *rng.choice(&signs);
+                        let tiny =
+                            match rng.draw_int(0u8, 2) {
+                                0 => sign * 0.0,
+                                1 => {
+                                    sign * f64::from_bits(1)
+                                        .min(if sign > 0.0 { hi } else { -lo })
+                                }
+                                _ => {
+                                    let mag = crate::float::exp2(
+                                        rng.draw_float(-1074.0, -20.0),
+                                    );
+                                    sign * mag.min(if sign > 0.0 {
+                                        hi
+                                    } else {
+                                        -lo
+                                    })
+                                }
+                            };
+                        return Some(shrink::floating(target, tiny));
+                    }
+                    Some(shrink::floating(target, rng.draw_float(lo, hi)))
+                })
+            };
+            for (lo, hi) in [(0.0, 1.0), (-1.0, 0.0), (-100.0, 100.0)] {
+                assert!(compare_gen(
+                    &float_range(lo, hi),
+                    &ref_fr(lo, hi),
+                    19,
+                    80,
+                    2,
+                    &|a, b| a.to_bits() == b.to_bits(),
+                ));
+            }
+        }
+
+        #[test]
+        fn strings_and_chars_match_reference() {
+            // strings / bounded_strings including >128 length and multi-byte alphabet.
+            let ref_bstr = |lo: usize, hi: usize, alpha: &str| {
+                let chars: Rc<[char]> = alpha.chars().collect();
+                Generator::new(Cardinality::INFINITE, move |rng| {
+                    let len = rng.draw_int(lo, hi);
+                    let mut s = String::with_capacity(len);
+                    for _ in 0..len {
+                        s.push(*rng.choice(&chars));
+                    }
+                    Some(shrink::string(s, lo))
+                })
+            };
+            for (lo, hi, alpha) in [
+                (0, 25, PRINTABLE),
+                (0, 40, DEFAULT_ALPHABET),
+                (130, 150, DEFAULT_ALPHABET),
+                (130, 150, PRINTABLE),
+            ] {
+                assert!(compare_gen(
+                    &bounded_strings(lo, hi, alpha),
+                    &ref_bstr(lo, hi, alpha),
+                    11,
+                    20,
+                    2,
+                    &|a, b| a == b,
+                ));
+            }
+
+            // chars with duplicate characters and char_range across surrogates.
+            let ref_chars = |alpha: &str| {
+                let chars: Rc<[char]> = alpha.chars().collect();
+                let first: Rc<[usize]> = chars
+                    .iter()
+                    .map(|c| chars.iter().position(|d| d == c).unwrap())
+                    .collect();
+                Generator::new(Cardinality::INFINITE, move |rng| {
+                    let index = first[rng.draw_int(0, chars.len() - 1)];
+                    let chars = Rc::clone(&chars);
+                    Some(shrink::integer(0, index).map(move |i| chars[i]))
+                })
+            };
+            assert!(compare_gen(
+                &chars("abacada\u{e9}a"),
+                &ref_chars("abacada\u{e9}a"),
+                13,
+                40,
+                3,
+                &|a, b| a == b,
+            ));
+
+            let ref_char_range = |lo: char, hi: char| {
+                let to_idx = |c: char| {
+                    let cp = u32::from(c);
+                    if cp >= 0xd800 { cp - 0x800 } else { cp }
+                };
+                let from_idx = |i: u32| {
+                    let cp = if i >= 0xd800 { i + 0x800 } else { i };
+                    char::from_u32(cp).unwrap()
+                };
+                let (l, h) = (to_idx(lo), to_idx(hi));
+                Generator::new(Cardinality::INFINITE, move |rng| {
+                    let idx = rng.draw_int(l, h);
+                    Some(shrink::integer(l, idx).map(from_idx))
+                })
+            };
+            for (lo, hi) in
+                [('a', 'z'), ('\u{d7f0}', '\u{e010}'), ('\0', char::MAX)]
+            {
+                assert!(compare_gen(
+                    &char_range(lo, hi),
+                    &ref_char_range(lo, hi),
+                    17,
+                    40,
+                    3,
+                    &|a, b| a == b,
+                ));
+            }
+        }
+    }
 }
