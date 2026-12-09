@@ -1757,16 +1757,24 @@ mod tests {
     #[test]
     fn captured_output_normalizes_carriage_returns() {
         let mut report = golden_report();
-        let raw = "step 1\rstep 2\r\nstep 3\r";
+        let raw = "step 1\rstep 2\r\nstep 3\r\n";
         report.captured.insert("fails 'x'".into(), raw.to_string());
         let quiet = report.quiet();
-        assert!(quiet.contains("step 1\n    step 2\n    step 3"), "{quiet}");
+        assert!(
+            quiet.contains(
+                "  Captured output:\n    step 1\n    step 2\n    step 3\n  Recorded in"
+            ),
+            "{quiet}"
+        );
         assert!(!quiet.contains('\r'), "raw CR in quiet report:\n{quiet:?}");
         let rich =
             super::rich::Painter::detect(super::Color::Never).captured(raw);
-        assert!(rich.contains("step 1"), "{rich}");
-        assert!(rich.contains("step 2"), "{rich}");
-        assert!(rich.contains("step 3"), "{rich}");
+        let content_lines: Vec<&str> = rich.lines().collect();
+        // Top border + 3 content lines + bottom border (no trailing blank line).
+        assert_eq!(content_lines.len(), 5, "{rich}");
+        assert!(content_lines[1].contains("step 1"), "{rich}");
+        assert!(content_lines[2].contains("step 2"), "{rich}");
+        assert!(content_lines[3].contains("step 3"), "{rich}");
         assert!(!rich.contains('\r'), "raw CR in rich panel:\n{rich:?}");
     }
 
