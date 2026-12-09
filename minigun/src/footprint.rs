@@ -846,7 +846,14 @@ pub(crate) fn extract_covered_files(
 }
 
 fn is_valid_relative_file(file: &str) -> bool {
-    if file.is_empty() || file.starts_with('/') || file.starts_with('\\') {
+    if file.is_empty()
+        || file.starts_with('/')
+        || file.contains('\\')
+        || matches!(file.as_bytes(), [b'A'..=b'Z' | b'a'..=b'z', b':', ..])
+        || file
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
         return false;
     }
     let path = Path::new(file);
@@ -1023,8 +1030,17 @@ mod tests {
         )
         .unwrap();
         assert!(load(&path).is_err());
-        // Reject invalid relative paths (empty, absolute, parent traversal).
-        for bad in ["", "/etc/passwd", "../outside.rs"] {
+        // Reject invalid relative paths (empty, absolute, drive prefix, traversal, backslashes, empty segments).
+        for bad in [
+            "",
+            "/etc/passwd",
+            "C:foo.rs",
+            "C:/foo.rs",
+            "../outside.rs",
+            "./dot.rs",
+            "a//b.rs",
+            r"a\\b.rs",
+        ] {
             fs::write(
                 &path,
                 format!(

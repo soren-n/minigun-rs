@@ -1,20 +1,31 @@
 //! Properties of specifications and their evaluation.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use minigun::generate::{
     EXAMPLE_DRAWS_PER_VALUE, bools, bounded_btree_maps, bounded_hash_sets,
-    bounded_vecs, float_range, int_range, one_of, tuples, vecs,
+    bounded_vecs, constant, float_range, int_range, one_of, tuples, vecs,
 };
-use minigun::search::Coverage;
+use minigun::search::{CounterExample, Coverage};
 use minigun::specify::{
     self, Allowance, COVERAGE_Z, Observer, Outcome, Prop, Recorded,
     check_unique, combine, coverage_shortfalls, coverage_upper_bound, evaluate,
-    evaluate_property, evaluate_recorded, first_arguments, leaves, select,
+    evaluate_property, evaluate_recorded, first_arguments, leaves,
+    property_rng, select,
 };
-use minigun::{Spec, assume, conj, cover, neg, prop};
+use minigun::{
+    Cardinality, Failure, Rng, Spec, assume, async_prop, async_prop_with,
+    block_on, conj, cover, label, neg, prop,
+};
 
 use crate::support::{panic_message, seeds};
 
@@ -538,7 +549,241 @@ pub fn spec() -> Spec {
         renamed_stale(),
         stale_error_first(),
         replays_in_order(),
+        block_on_wakers_and_nested(),
+        async_prop_laws(),
+        prop_allowance_outcome_and_negation(),
     ]
+}
+
+/// A future that stays pending until a background thread flips `ready` and
+/// wakes the registered waker (exercising both wake-before-park and multi-poll).
+struct Delayed<T> {
+    ready: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+    value: Option<T>,
+}
+
+impl<T: Unpin> Future for Delayed<T> {
+    type Output = T;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        if self.ready.load(Ordering::Acquire) {
+            return Poll::Ready(self.value.take().expect("polled once ready"));
+        }
+        *self.waker.lock().expect("lock") = Some(cx.waker().clone());
+        if self.ready.load(Ordering::Acquire) {
+            Poll::Ready(self.value.take().expect("polled once ready"))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+fn spawn_delayed<T: Unpin>(value: T, wake_immediately: bool) -> Delayed<T> {
+    let ready = Arc::new(AtomicBool::new(false));
+    let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+    let r = Arc::clone(&ready);
+    let w = Arc::clone(&waker);
+    thread::spawn(move || {
+        if !wake_immediately {
+            thread::sleep(Duration::from_millis(1));
+        }
+        r.store(true, Ordering::Release);
+        if let Some(wk) = w.lock().expect("lock").take() {
+            wk.wake();
+        }
+    });
+    Delayed {
+        ready,
+        waker,
+        value: Some(value),
+    }
+}
+
+#[minigun::prop(
+    "block_on drives cross-thread pending futures and nested block_on",
+    x = int_range(-100i32, 100),
+    immediate = bools(),
+    attempts = 30
+)]
+fn block_on_wakers_and_nested(x: i32, immediate: bool) -> bool {
+    let outer = block_on(async move {
+        let a = spawn_delayed(x, immediate).await;
+        let inner = block_on(spawn_delayed(x.wrapping_add(1), !immediate));
+        a.wrapping_add(inner)
+    });
+    outer == x.wrapping_add(x.wrapping_add(1))
+}
+
+#[minigun::prop(
+    "async_prop and async_prop_with shrink, catch panics/Err, honor assume/label/cover, and call custom runner",
+    seed = seeds(),
+    threshold = int_range(1i32, 40),
+    attempts = 60
+)]
+fn async_prop_laws(seed: u64, threshold: i32) -> bool {
+    let p_shrink =
+        async_prop("async shrink", int_range(0, 100), move |x| async move {
+            x < threshold
+        });
+    let out_shrink =
+        evaluate_property(seed, &p_shrink, false, &Allowance::new(300), None);
+    let shrink_ok = out_shrink.holds
+        || out_shrink
+            .counter_example
+            .is_some_and(|ce| ce.args == threshold.to_string());
+
+    let p_panic = async_prop("async panic", constant(1u8), |_| async {
+        panic!("boom");
+        #[allow(unreachable_code)]
+        true
+    });
+    let out_panic =
+        evaluate_property(seed, &p_panic, false, &Allowance::new(5), None);
+    let panic_ok = !out_panic.holds
+        && matches!(
+            out_panic.counter_example.map(|c| c.failure),
+            Some(Failure::Panic { message, .. }) if message == "boom"
+        );
+
+    let p_err =
+        async_prop(
+            "async err",
+            constant(7u8),
+            |x| async move { Err::<(), u8>(x) },
+        );
+    let out_err =
+        evaluate_property(seed, &p_err, false, &Allowance::new(5), None);
+    let err_ok = !out_err.holds
+        && out_err
+            .counter_example
+            .is_some_and(|c| c.failure == Failure::Err("7".to_string()));
+
+    let runner_calls = Rc::new(Cell::new(0usize));
+    let calls_ref = Rc::clone(&runner_calls);
+    let p_custom = async_prop_with(
+        "async custom",
+        int_range(0i32, 20),
+        move |fut| {
+            calls_ref.set(calls_ref.get() + 1);
+            block_on(fut)
+        },
+        move |x| async move {
+            assume(x >= 0);
+            label("seen");
+            cover(0.5, true, "always");
+            true
+        },
+    );
+    let out_custom =
+        evaluate_property(seed, &p_custom, false, &Allowance::new(15), None);
+    let custom_ok = out_custom.holds
+        && runner_calls.get() == 15
+        && out_custom.labels.get("seen") == Some(&15);
+
+    shrink_ok && panic_ok && err_ok && custom_ok
+}
+
+#[minigun::prop(
+    "Prop metadata, Allowance deadlines, Outcome, property_rng, on_found, and double negation",
+    seed = seeds(),
+    n = int_range(1usize, 20),
+    attempts = 80
+)]
+fn prop_allowance_outcome_and_negation(seed: u64, n: usize) -> bool {
+    let p = prop("meta", int_range(0u8, 9), |x: u8| x < 10).attempts(n);
+    let meta_ok = p.desc() == "meta"
+        && p.declared_attempts() == Some(n)
+        && p.cardinality() == Cardinality::finite(10)
+        && panic_message(|| {
+            let _ = prop("zero", bools(), |_| true).attempts(0);
+        })
+        .is_some();
+
+    let rng_ok = property_rng(seed, "meta") == Rng::for_property(seed, "meta");
+
+    // Allowance::new(0) -> "was not tested"; deadlines accepted.
+    let zero_out = evaluate_property(seed, &p, false, &Allowance::new(0), None);
+    let zero_ok = !zero_out.holds
+        && zero_out
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("was not tested"));
+    let timed = Allowance::new(5)
+        .with_deadline(Instant::now() + Duration::from_secs(5))
+        .with_shrink_deadline(Instant::now() + Duration::from_secs(5));
+    let timed_ok = evaluate_property(seed, &p, false, &timed, None).holds;
+
+    // Outcome::new & saturating evaluations().
+    let mut o = Outcome::new("x", true);
+    o.attempts = 3;
+    o.discards = 10;
+    let outcome_ok = o.evaluations() == 0;
+
+    // first_arguments(count == 0) and high-discard SpecificationError.
+    let zero_args = first_arguments(&p, seed, 0) == Ok(Vec::new());
+    let never_p = prop("never", constant(0u8).filter(|_| false), |_| true);
+    let err_args = match first_arguments(&never_p, seed, 1) {
+        Err(e) => {
+            let _: &dyn std::error::Error = &e;
+            !e.message().is_empty() && e.to_string() == e.message()
+        }
+        Ok(_) => false,
+    };
+
+    // Observer::on_found fires on non-negated failure, suppressed under neg.
+    let failing = prop("fails", constant(1u8), |_: u8| false);
+    let mut found_normal = 0usize;
+    let mut cb1 = |_: &CounterExample| found_normal += 1;
+    let _ = evaluate_property(
+        seed,
+        &failing,
+        false,
+        &Allowance::new(5),
+        Some(&mut cb1),
+    );
+    let mut found_neg = 0usize;
+    let mut cb2 = |_: &CounterExample| found_neg += 1;
+    let neg_out = evaluate_property(
+        seed,
+        &failing,
+        true,
+        &Allowance::new(5),
+        Some(&mut cb2),
+    );
+    // Double negation neg(neg(p)) agrees with p.
+    let mut rec_plain = Record::default();
+    let mut rec_dbl = Record::default();
+    let h_plain =
+        evaluate(seed, &Spec::from(p.clone()), &mut rec_plain).expect("unique");
+    let h_dbl = evaluate(seed, &neg(neg(p)), &mut rec_dbl).expect("unique");
+    // Negated evaluate_recorded with a failing replay holds and suppresses on_found.
+    let recorded =
+        Recorded::new(seed, 0, vec![("_0".to_string(), "1".to_string())]);
+    let mut found_rec_neg = 0usize;
+    let mut cb3 = |_: &CounterExample| found_rec_neg += 1;
+    let rec_neg_out = evaluate_recorded(
+        seed,
+        &failing,
+        true,
+        &Allowance::new(5),
+        Some(&mut cb3),
+        &[recorded],
+    );
+
+    meta_ok
+        && rng_ok
+        && zero_ok
+        && timed_ok
+        && outcome_ok
+        && zero_args
+        && err_args
+        && found_normal == 1
+        && found_neg == 0
+        && neg_out.holds
+        && h_plain == h_dbl
+        && rec_neg_out.holds
+        && found_rec_neg == 0
 }
 
 /// What attempt `attempt` of `prop` drew in a run seeded with `seed`, by

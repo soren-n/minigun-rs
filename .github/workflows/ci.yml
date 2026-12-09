@@ -54,10 +54,10 @@ jobs:
       run: |
         cargo clippy --workspace --all-targets -- -D warnings
         cargo clippy --workspace --all-targets --all-features -- -D warnings
-        cargo check -p minigun --features rand_core
-        cargo check -p minigun --features arbitrary
-        cargo check -p minigun --features jiff
-        cargo check -p minigun --features chrono
+        cargo check -p minigun --all-targets --features rand_core
+        cargo check -p minigun --all-targets --features arbitrary
+        cargo check -p minigun --all-targets --features jiff
+        cargo check -p minigun --all-targets --features chrono
 
     # Clippy type-checks every target on stable; the other jobs have none.
     - name: Type checking
@@ -101,8 +101,10 @@ jobs:
     - name: Run self-tests
       shell: bash
       run: |
-        cargo test -p minigun --test self -- --time-budget 30 | tee self.log
+        cargo test -p minigun --test self -- --time-budget 15 | tee self.log
         grep -qx 'Tests: PASS' self.log
+        cargo test -p minigun --test self --all-features -- --time-budget 30 | tee self-all.log
+        grep -qx 'Tests: PASS' self-all.log
 
     # Process-isolated worker tests (Unix domain sockets on Linux, TCP on Windows).
     - name: Run process-mode tests
@@ -116,9 +118,9 @@ jobs:
       if: matrix.lint
       shell: bash
       run: |
-        cargo test -p minigun --test self -- -t 20 -j auto | tee jobs.log
+        cargo test -p minigun --test self --all-features -- -t 20 -j auto | tee jobs.log
         grep -qx 'Tests: PASS' jobs.log
-        cargo test -q -p minigun --test self -- -e 1 -o json \
+        cargo test -q -p minigun --test self --all-features -- -e 1 -o json \
           | python3 -c 'import json, sys; json.load(sys.stdin)'
         cargo clippy --manifest-path tools/bench/Cargo.toml --all-targets -- -D warnings
         python3 tools/mutate.py --self-test
@@ -160,7 +162,7 @@ jobs:
       run: |
         cargo llvm-cov clean --workspace
         cargo llvm-cov --no-report --workspace --lib --all-features
-        cargo llvm-cov --no-report -p minigun --test self -- --time-budget 30 \
+        cargo llvm-cov --no-report -p minigun --test self --all-features -- --time-budget 30 \
           | tee self.log
         grep -qx 'Tests: PASS' self.log
         cargo llvm-cov --no-report -p minigun --test process -- --output quiet \

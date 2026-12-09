@@ -1,5 +1,8 @@
 //! Properties of streams, against the model of vectors.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use minigun::generate::{int_range, vecs};
 use minigun::stream::Stream;
 use minigun::{Spec, conj, prop};
@@ -110,6 +113,96 @@ fn re_traversable(xs: Vec<i32>) -> bool {
     stream.to_vec(usize::MAX) == stream.to_vec(usize::MAX)
 }
 
+#[prop(
+    "empty, default, singleton, new, and IntoIterator agree with vectors",
+    value = int_range(-99i32, 99),
+    xs = lists()
+)]
+fn constructors_and_into_iter(value: i32, xs: Vec<i32>) -> bool {
+    let empty_ok = Stream::<i32>::empty().to_vec(usize::MAX).is_empty()
+        && Stream::<i32>::default().to_vec(usize::MAX).is_empty();
+    let single_ok = Stream::singleton(value).to_vec(usize::MAX) == vec![value];
+    let xs_for_new = xs.clone();
+    let new_stream = Stream::new(move || xs_for_new.clone().into_iter());
+    let borrowed: Vec<i32> = (&new_stream).into_iter().collect();
+    let owned: Vec<i32> = new_stream.into_iter().collect();
+    empty_ok && single_ok && borrowed == xs && owned == xs
+}
+
+#[prop(
+    "concat and braid handle zero, single, empty, and infinite streams",
+    xs = lists(),
+    a = int_range(-9i32, 9),
+    b = int_range(-9i32, 9),
+    take = int_range(0usize, 30)
+)]
+fn concat_braid_edges(xs: Vec<i32>, a: i32, b: i32, take: usize) -> bool {
+    let empty_concat = Stream::<i32>::concat(Vec::new())
+        .to_vec(usize::MAX)
+        .is_empty();
+    let empty_braid = Stream::<i32>::braid(Vec::new())
+        .to_vec(usize::MAX)
+        .is_empty();
+    let one_concat = Stream::concat(vec![Stream::from_vec(xs.clone())])
+        .to_vec(usize::MAX)
+        == xs;
+    let one_braid = Stream::braid(vec![Stream::from_vec(xs.clone())])
+        .to_vec(usize::MAX)
+        == xs;
+    let mixed = Stream::concat(vec![
+        Stream::empty(),
+        Stream::from_vec(xs.clone()),
+        Stream::empty(),
+    ])
+    .to_vec(usize::MAX)
+        == xs;
+    let braided_inf =
+        Stream::braid(vec![Stream::constant(a), Stream::constant(b)])
+            .to_vec(take);
+    let expected_inf: Vec<i32> =
+        (0..take).map(|i| if i % 2 == 0 { a } else { b }).collect();
+    empty_concat
+        && empty_braid
+        && one_concat
+        && one_braid
+        && mixed
+        && braided_inf == expected_inf
+}
+
+#[prop("map functor and filter idempotence laws", xs = lists())]
+fn functor_and_filter_laws(xs: Vec<i32>) -> bool {
+    let s = Stream::from_vec(xs.clone());
+    let map_id = s.clone().map(|x| x).to_vec(usize::MAX) == xs;
+    let map_comp = s.clone().map(|x| x + 2).map(|x| x * 3).to_vec(usize::MAX)
+        == s.clone().map(|x| (x + 2) * 3).to_vec(usize::MAX);
+    let filt_true = s.clone().filter(|_| true).to_vec(usize::MAX) == xs;
+    let filt_false = s.clone().filter(|_| false).to_vec(usize::MAX).is_empty();
+    let filt_idem = s
+        .clone()
+        .filter(|x| x % 2 == 0)
+        .filter(|x| x % 2 == 0)
+        .to_vec(usize::MAX)
+        == s.filter(|x| x % 2 == 0).to_vec(usize::MAX);
+    map_id && map_comp && filt_true && filt_false && filt_idem
+}
+
+#[prop(
+    "streams compute only as many mapped values as are consumed",
+    xs = lists(),
+    take = int_range(0usize, 120)
+)]
+fn strict_laziness(xs: Vec<i32>, take: usize) -> bool {
+    let calls = Rc::new(Cell::new(0usize));
+    let counter = Rc::clone(&calls);
+    let stream = Stream::from_vec(xs.clone()).map(move |x| {
+        counter.set(counter.get() + 1);
+        x + 1
+    });
+    let drawn = stream.to_vec(take);
+    let expected = take.min(xs.len());
+    drawn.len() == expected && calls.get() == expected
+}
+
 pub fn spec() -> Spec {
     conj![
         round_trip(),
@@ -122,5 +215,9 @@ pub fn spec() -> Spec {
         unfold_countdown(),
         constant_repeats(),
         re_traversable(),
+        constructors_and_into_iter(),
+        concat_braid_edges(),
+        functor_and_filter_laws(),
+        strict_laziness(),
     ]
 }

@@ -4,12 +4,15 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
+use std::panic::AssertUnwindSafe;
+use std::path::PathBuf;
+use std::thread;
 
 use minigun::fixture;
 use minigun::generate::{bools, bounded_btree_maps, bounded_strings};
 use minigun::{Spec, conj, prop};
 
-use crate::support::{isolated_fixtures, seeds};
+use crate::support::{isolated_fixtures, panic_message, seeds};
 
 #[prop("temporary paths are fresh, distinct directories", _seed = seeds())]
 fn distinct(_seed: u64) -> bool {
@@ -145,6 +148,87 @@ fn missing_source(_seed: u64) -> bool {
     })
 }
 
+#[prop(
+    "permanent_path_from copies nested trees, ROOT is .minigun, and errors reject files and cycles",
+    name = bounded_strings(1, 6, "abcdef"),
+    content = bounded_strings(0, 10, "xyz012"),
+    attempts = 80
+)]
+fn permanent_nested_and_errors(name: String, content: String) -> bool {
+    isolated_fixtures(|root| {
+        let source = fixture::temporary_path().expect("source");
+        let nested = source.join("sub").join(&name);
+        fs::create_dir_all(nested.parent().expect("parent")).expect("mkdir");
+        fs::write(&nested, &content).expect("write");
+
+        let perm = fixture::permanent_path_from(&source).expect("perm");
+        let copied = fs::read_to_string(perm.join("sub").join(&name))
+            .is_ok_and(|s| s == content);
+
+        // Source-is-a-file -> NotFound.
+        let file_err = fixture::temporary_path_from(&nested)
+            .is_err_and(|e| e.kind() == ErrorKind::NotFound);
+
+        // Source-contains-destination -> InvalidInput.
+        let contains_err = fixture::temporary_path_from(root)
+            .is_err_and(|e| e.kind() == ErrorKind::InvalidInput);
+
+        // Empty root panics.
+        let empty_root = panic_message(|| {
+            fixture::with_root("", || {});
+        })
+        .is_some();
+
+        fixture::ROOT == ".minigun"
+            && copied
+            && file_err
+            && contains_err
+            && empty_root
+    })
+}
+
+#[prop(
+    "scope and with_root clean up and restore on unwind, and threads have isolated scopes",
+    _seed = seeds(),
+    attempts = 40
+)]
+fn unwind_and_thread_isolation(_seed: u64) -> bool {
+    isolated_fixtures(|root| {
+        let before = fixture::root();
+        let leaked = std::cell::RefCell::new(None::<PathBuf>);
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            fixture::scope(|| {
+                let p = fixture::temporary_path().expect("temp");
+                *leaked.borrow_mut() = Some(p);
+                panic!("unwind scope");
+            });
+        }));
+        let cleaned = leaked.into_inner().is_some_and(|p| !p.exists());
+
+        let alt = root.join("alt");
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            fixture::with_root(&alt, || panic!("unwind root"));
+        }));
+        let restored = fixture::root() == before;
+
+        // Child thread's scope does not remove parent's temporary path.
+        let parent_temp = fixture::temporary_path().expect("parent temp");
+        let root_for_thread = root.to_path_buf();
+        let child_ok = thread::spawn(move || {
+            fixture::with_root(&root_for_thread, || {
+                let p = fixture::scope(|| {
+                    fixture::temporary_path().expect("child temp")
+                });
+                !p.exists()
+            })
+        })
+        .join()
+        .unwrap_or(false);
+
+        cleaned && restored && child_ok && parent_temp.is_dir()
+    })
+}
+
 pub fn spec() -> Spec {
     conj![
         distinct(),
@@ -154,5 +238,7 @@ pub fn spec() -> Spec {
         cleanup(),
         isolated(),
         missing_source(),
+        permanent_nested_and_errors(),
+        unwind_and_thread_isolation(),
     ]
 }

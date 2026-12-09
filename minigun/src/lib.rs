@@ -301,7 +301,8 @@ pub use minigun_macros::Generate;
 /// The `main` of a property-testing target: runs the given modules with
 /// a time budget in seconds, which `--time-budget` overrides.
 ///
-/// Each module is a module name in scope with a `pub fn spec() -> Spec`.
+/// Each module is a module name in scope with a `pub fn spec() -> Spec`,
+/// and may carry attributes such as `#[cfg(feature = "...")]`.
 /// The budget is a number that converts to `f64` without loss: an integer
 /// or float literal, or an `i32`, `u32`, `f32` or `f64`.
 ///
@@ -443,11 +444,11 @@ macro_rules! main {
     };
     (
         @parse $opts:expr, $budget:expr; [$reg:tt, $proc:tt, $to:tt];
-        modules = [$($module:ident),* $(,)?] $(,)?
+        modules = [$($(#[$meta:meta])* $module:ident),* $(,)?] $(,)?
     ) => {
         fn main() -> ::std::process::ExitCode {
             $crate::run::main_with_options(
-                &[$((
+                &[$($(#[$meta])* (
                     ::core::stringify!($module),
                     $module::spec as fn() -> $crate::Spec,
                 )),*],

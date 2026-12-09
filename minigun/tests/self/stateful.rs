@@ -12,7 +12,8 @@ use minigun::generate::{
 };
 use minigun::specify::{Allowance, evaluate_property};
 use minigun::stateful::{
-    Command, Machine, ModelMismatch, Program, Step, command, machine, programs,
+    Command, DEFAULT_MAX_STEPS, Machine, ModelMismatch, Program, Rejected,
+    Step, command, command_in, machine, programs,
 };
 use minigun::{Failure, Rng, Spec, conj, prop};
 
@@ -587,6 +588,102 @@ fn shrinks_valid(
         && leaf.head.is_empty()
 }
 
+#[minigun::prop(
+    "Machine metadata, command_in, Step::meets_precondition/run, and Rejected",
+    item = int_range(1u8, 9)
+)]
+fn machine_step_and_rejected(item: u8) -> bool {
+    let m = stack();
+    let meta_ok = DEFAULT_MAX_STEPS == 30
+        && m.initial().is_empty()
+        && m.names().collect::<Vec<_>>() == ["push", "pop", "size"];
+
+    // command_in draws arguments from the model and rejects empty names.
+    let empty_cmd_in = panic_message(|| {
+        let _ = command_in(
+            "",
+            |_m: &Model| Some(constant(())),
+            |_s: &mut Stack, ()| {},
+        );
+    })
+    .is_some();
+    let pick: Command<Model, Stack, u8, u8> = command_in(
+        "echo",
+        |model: &Model| Some(constant(u8::try_from(model.len()).unwrap_or(0))),
+        |_s: &mut Stack, x: &u8| *x,
+    )
+    .postcondition(|model: &Model, _x, res| {
+        *res == u8::try_from(model.len()).unwrap_or(0)
+    });
+    let m2 = machine(vec![item]).command(pick);
+    let prog = Program::new(&m2, Vec::new());
+    let machine_ref_ok = prog.machine().names().collect::<Vec<_>>() == ["echo"];
+
+    // Step::meets_precondition, wrong-type arguments() -> None, Step::run Ok & Err(Rejected).
+    let bad_post =
+        command("bad", int_range(0u8, 9), |_s: &mut Stack, x: &u8| *x)
+            .precondition(|model: &Model, _| !model.is_empty())
+            .postcondition(|_m: &Model, _x, _r| false);
+    let step = bad_post.step(item);
+    let wrong_type = step.arguments::<String>().is_none();
+    let pre_empty = !step.meets_precondition(&Vec::new());
+    let pre_nonempty = step.meets_precondition(&vec![item]);
+    let mut s = Stack::new(10);
+    let rejected_ok = match step.run(&mut s, &vec![item]) {
+        Err(rej) => {
+            let _: &dyn std::error::Error = &rej;
+            let r: Rejected = rej;
+            r.result() == item.to_string() && !r.to_string().is_empty()
+        }
+        Ok(()) => false,
+    };
+    let ok_step = push().step(item);
+    let run_ok = ok_step.run(&mut s, &Vec::new()).is_ok();
+
+    meta_ok
+        && empty_cmd_in
+        && machine_ref_ok
+        && wrong_type
+        && pre_empty
+        && pre_nonempty
+        && rejected_ok
+        && run_ok
+}
+
+#[minigun::prop(
+    "step arguments shrink in place to the minimal failing argument",
+    threshold = int_range(1u8, 8),
+    seed = seeds(),
+    attempts = 80
+)]
+fn step_arguments_shrink(threshold: u8, seed: u64) -> bool {
+    let buggy = command(
+        "push",
+        int_range(0u8, 9),
+        move |stack: &mut Stack, x: &u8| {
+            if *x < threshold {
+                stack.push(*x);
+            }
+        },
+    )
+    .next_state(|m: &Model, x: &u8| {
+        let mut next = m.clone();
+        next.push(*x);
+        next
+    });
+    let m = machine(Vec::new()).command(buggy).command(size());
+    let law = prop(
+        "matches",
+        programs(&m, 10),
+        |prog: Program<Model, Stack>| prog.run(&mut Stack::new(20)),
+    );
+    let out = evaluate_property(seed, &law, false, &Allowance::new(500), None);
+    out.holds
+        || out
+            .counter_example
+            .is_some_and(|ce| ce.args == format!("[push({threshold}), size()]"))
+}
+
 pub fn spec() -> Spec {
     conj![
         minimal(),
@@ -605,5 +702,7 @@ pub fn spec() -> Spec {
         shown(),
         rejects(),
         mismatch_text(),
+        machine_step_and_rejected(),
+        step_arguments_shrink(),
     ]
 }

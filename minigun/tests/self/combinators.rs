@@ -4,17 +4,20 @@
 //! other generators and samples the generator under test from its own
 //! source.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use minigun::generate::{
-    Generator, bounded_vecs, btree_set_insert, choice, constant, examples,
-    int_range, interleave, lazy, map_btree_map, map_btree_set, map_vec, one_of,
-    rngs, subset_of, tuples, vec_push, weighted_choice,
+    Generator, bounded_vecs, btree_map_insert, btree_set_insert, choice,
+    constant, examples, hash_map_insert, hash_set_insert, int_range,
+    interleave, lazy, map_btree_map, map_btree_set, map_hash_map, map_hash_set,
+    map_vec, one_of, rngs, subset_of, tuples, vec_push, weighted_choice,
 };
 use minigun::shrink::{self, Product};
 use minigun::{Spec, conj, prop};
 
-use crate::support::{every_node, first_failing, heads, samples, seeds};
+use crate::support::{
+    every_node, first_failing, heads, panic_message, samples, seeds,
+};
 
 /// Ranges: a lower bound and a width.
 fn ranges() -> Generator<(i32, i32)> {
@@ -343,6 +346,126 @@ fn examples_are_draws(seed: u64, range: (i32, i32), count: usize) -> bool {
     drawn.len() < count || examples(&generator, count, seed) == drawn
 }
 
+#[prop(
+    "hash map/set combinators and map_insert keep fixed entries while shrinking",
+    seed = seeds(),
+    keys = subset_of(&[0, 1, 2, 3, 4, 5]),
+    extra_key = int_range(10i32, 20)
+)]
+fn hash_and_insert_combinators(
+    seed: u64,
+    keys: Vec<i32>,
+    extra_key: i32,
+) -> bool {
+    let entries: Vec<(i32, Generator<i32>)> =
+        keys.iter().map(|&k| (k, int_range(-5, 5))).collect();
+    let expected: HashSet<i32> = keys.iter().copied().collect();
+    let hm_ok =
+        samples(&map_hash_map(entries), seed, 10)
+            .into_iter()
+            .all(|d| {
+                every_node(&d, 2, &|m: &HashMap<i32, i32>| {
+                    m.keys().copied().collect::<HashSet<_>>() == expected
+                        && m.values().all(|v| (-5..=5).contains(v))
+                })
+            });
+
+    let btree_ins = btree_map_insert(
+        map_btree_map(vec![(0, int_range(0, 5))]),
+        constant(extra_key),
+        int_range(1, 5),
+    );
+    let btree_ins_ok = samples(&btree_ins, seed, 10).into_iter().all(|d| {
+        every_node(&d, 2, &|m| {
+            m.get(&extra_key).is_some_and(|v| (1..=5).contains(v))
+        })
+    });
+
+    let hash_ins = hash_map_insert(
+        map_hash_map(vec![(0, int_range(0, 5))]),
+        constant(extra_key),
+        int_range(1, 5),
+    );
+    let hash_ins_ok = samples(&hash_ins, seed, 10).into_iter().all(|d| {
+        every_node(&d, 2, &|m| {
+            m.get(&extra_key).is_some_and(|v| (1..=5).contains(v))
+        })
+    });
+
+    let mhs = map_hash_set(vec![int_range(0, 5), int_range(0, 5)]);
+    let mhs_ok = samples(&mhs, seed, 10).into_iter().all(|d| {
+        every_node(&d, 2, &|s: &HashSet<i32>| {
+            !s.is_empty()
+                && s.len() <= 2
+                && s.iter().all(|x| (0..=5).contains(x))
+        }) && first_failing(d, |_| true).0 == HashSet::from([0])
+    });
+
+    let mbs = map_btree_set(vec![int_range(0, 5), int_range(0, 5)]);
+    let btree_set_ok = samples(&mbs, seed, 10).into_iter().all(|d| {
+        every_node(&d, 2, &|s: &BTreeSet<i32>| {
+            !s.is_empty()
+                && s.len() <= 2
+                && s.iter().all(|x| (0..=5).contains(x))
+        }) && first_failing(d, |_| true).0 == BTreeSet::from([0])
+    });
+
+    let hsi =
+        hash_set_insert(map_hash_set(vec![int_range(0, 5)]), int_range(10, 20));
+    let hsi_ok = samples(&hsi, seed, 10).into_iter().all(|d| {
+        every_node(&d, 2, &|s: &HashSet<i32>| {
+            s.iter().any(|x| (10..=20).contains(x))
+        })
+    });
+
+    hm_ok && btree_ins_ok && hash_ins_ok && mhs_ok && btree_set_ok && hsi_ok
+}
+
+#[prop(
+    "interleave(vec![]) draws empty and invalid combinator calls panic",
+    seed = seeds(),
+    attempts = 40
+)]
+fn combinator_edges_and_panics(seed: u64) -> bool {
+    let empty_il = samples(&interleave::<i32>(Vec::new()), seed, 5)
+        .iter()
+        .all(|d| d.head.is_empty() && heads(d).is_empty());
+    let empty_one_of = panic_message(|| {
+        let empty: [i32; 0] = [];
+        let _ = one_of(&empty);
+    })
+    .is_some();
+    let empty_choice = panic_message(|| {
+        let _ = choice::<i32>(Vec::new());
+    })
+    .is_some();
+    let empty_weighted = panic_message(|| {
+        let _ = weighted_choice::<i32>(Vec::new());
+    })
+    .is_some();
+    let zero_weighted = panic_message(|| {
+        let _ = weighted_choice(vec![(0, constant(1))]);
+    })
+    .is_some();
+    let overflow_weighted = panic_message(|| {
+        let _ =
+            weighted_choice(vec![(u64::MAX, constant(1)), (1, constant(2))]);
+    })
+    .is_some();
+    let examples_discard = panic_message(|| {
+        let never = constant(0u8).filter(|_| false);
+        let _ = examples(&never, 1, seed);
+    })
+    .is_some();
+    empty_il
+        && empty_one_of
+        && empty_choice
+        && empty_weighted
+        && zero_weighted
+        && overflow_weighted
+        && examples_discard
+}
+
 pub fn spec() -> Spec {
     conj![
         one_of_listed(),
@@ -355,9 +478,11 @@ pub fn spec() -> Spec {
         braid_of_two(),
         pushed_inserted_stay(),
         fixed_key_maps(),
+        hash_and_insert_combinators(),
         interleavings_in_order(),
         shrunk_keeps_places(),
         interleaving_one_switch(),
         examples_are_draws(),
+        combinator_edges_and_panics(),
     ]
 }

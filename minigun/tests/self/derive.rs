@@ -1,8 +1,10 @@
 //! Properties of `#[derive(Generate)]`: a derived generator draws and
 //! shrinks as the generator written by hand from its fields'.
 
+use std::marker::PhantomData;
+
 use minigun::generate::{
-    Generator, boxes, choice, constant, int_range, lazy, tuples,
+    Generator, bounded_vecs, boxes, choice, constant, int_range, lazy, tuples,
     weighted_choice,
 };
 use minigun::{Cardinality, Generate, Spec, conj, prop};
@@ -201,6 +203,87 @@ fn generic_recursive_type(seed: u64) -> bool {
             .all(|drawn| drawn.head.len() < 1000)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Generate)]
+struct UnitStruct;
+
+#[derive(Clone, Debug, PartialEq, Eq, Generate)]
+struct EmptyBraced {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Generate)]
+struct EmptyTuple();
+
+#[derive(Clone, Debug, PartialEq, Eq, Generate)]
+struct GenericWithPhantom<T> {
+    value: T,
+    marker: PhantomData<T>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Generate)]
+enum VariantWithFieldGen {
+    Single(#[generate(with = int_range(10u8, 20))] u8),
+    Named {
+        #[generate(with = int_range(-5i16, 5))]
+        delta: i16,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Generate)]
+enum MutA {
+    #[generate(weight = 3)]
+    End(u8),
+    Next(Box<MutB>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Generate)]
+enum MutB {
+    #[generate(weight = 3)]
+    Stop,
+    Back(Box<MutA>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Generate)]
+enum Rose {
+    #[generate(weight = 5)]
+    Leaf(u8),
+    Branch(#[generate(with = bounded_vecs(0, 2, Rose::generator()))] Vec<Rose>),
+}
+
+#[prop(
+    "unit, empty, generic/PhantomData, variant-field with, and mutually recursive derives",
+    seed = seeds(),
+    attempts = 100
+)]
+fn extra_derive_shapes(seed: u64) -> bool {
+    let unit_ok = UnitStruct::generator().cardinality() == Cardinality::ONE
+        && EmptyBraced::generator().cardinality() == Cardinality::ONE
+        && EmptyTuple::generator().cardinality() == Cardinality::ONE
+        && samples(&UnitStruct::generator(), seed, 3)
+            .iter()
+            .all(|d| d.head == UnitStruct)
+        && samples(&EmptyBraced::generator(), seed, 3)
+            .iter()
+            .all(|d| d.head == EmptyBraced {})
+        && samples(&EmptyTuple::generator(), seed, 3)
+            .iter()
+            .all(|d| d.head == EmptyTuple());
+    let gen_ok =
+        samples(&GenericWithPhantom::<bool>::generator(), seed, 5).len() == 5;
+    let var_ok = samples(&VariantWithFieldGen::generator(), seed, 15)
+        .into_iter()
+        .all(|d| {
+            every_node(&d, 2, &|v| match v {
+                VariantWithFieldGen::Single(n) => (10..=20).contains(n),
+                VariantWithFieldGen::Named { delta } => {
+                    (-5..=5).contains(delta)
+                }
+            })
+        });
+    let mut_ok = MutA::generator().cardinality() == Cardinality::INFINITE
+        && !samples(&MutA::generator(), seed, 10).is_empty()
+        && !samples(&Rose::generator(), seed, 10).is_empty();
+    unit_ok && gen_ok && var_ok && mut_ok
+}
+
 pub fn spec() -> Spec {
     conj![
         derived_struct(),
@@ -210,5 +293,6 @@ pub fn spec() -> Spec {
         exact_cardinality(),
         recursive_type(),
         generic_recursive_type(),
+        extra_derive_shapes(),
     ]
 }

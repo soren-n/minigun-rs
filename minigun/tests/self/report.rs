@@ -4,11 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use minigun::generate::{
-    bounded_btree_maps, bounded_btree_sets, bounded_vecs, int_range, strings,
-    tuples,
+    bools, bounded_btree_maps, bounded_btree_sets, bounded_vecs, choice,
+    constant, float_range, int_range, one_of, options, strings, tuples,
 };
-use minigun::report::{describe_path, format_distribution, reproduce_flags};
-use minigun::search::{CounterExample, Coverage};
+use minigun::report::{
+    describe_outcome, describe_path, format_arguments, format_distribution,
+    reproduce_flags,
+};
+use minigun::search::{Argument, CounterExample, Coverage};
 use minigun::specify::{self, Allowance, Outcome, evaluate_property};
 use minigun::{Prop, Spec, conj, prop};
 
@@ -210,6 +213,127 @@ fn shrink_paths(seed: u64) -> bool {
     })
 }
 
+fn make_ce(x: i32, variant: u8) -> CounterExample {
+    let p = match variant {
+        0 => prop("p", constant(x), |_| false),
+        1 => prop("p", constant(x), Err::<(), i32>),
+        2 => prop("p", constant(x), |v| {
+            panic!("boom {v}");
+            #[allow(unreachable_code)]
+            true
+        }),
+        _ => prop("p", constant(x), |_| {
+            std::panic::resume_unwind(Box::new(99usize));
+            #[allow(unreachable_code)]
+            true
+        }),
+    };
+    evaluate_property(1, &p, false, &Allowance::new(1), None)
+        .counter_example
+        .expect("always fails")
+}
+
+#[prop(
+    "format_arguments formats named, pretty, and unnamed counterexamples",
+    x = int_range(-99i32, 99),
+    use_named = bools(),
+    use_pretty = bools()
+)]
+fn format_arguments_variants(
+    x: i32,
+    use_named: bool,
+    use_pretty: bool,
+) -> bool {
+    let mut ce = make_ce(x, 0);
+    if use_named {
+        let mut arg = Argument::new("x", &x);
+        if use_pretty {
+            arg.pretty = Some(format!("[\n  {x}\n]"));
+        }
+        ce.arguments = vec![arg];
+    }
+    let text = format_arguments(&ce);
+    if !use_named {
+        text == x.to_string()
+    } else if use_pretty {
+        text.contains("x =\n  [\n    ")
+    } else {
+        text == format!("x = {x}")
+    }
+}
+
+#[prop(
+    "describe_outcome renders Failure variants, replay seed, minimal note, and errors",
+    variant = int_range(0u8, 3),
+    minimal = bools(),
+    replay_seed = options(int_range(1u64, 9999)),
+    extra_err = options(one_of(&["shortfall", "stale"]).map(str::to_string))
+)]
+fn describe_outcome_variants(
+    variant: u8,
+    minimal: bool,
+    replay_seed: Option<u64>,
+    extra_err: Option<String>,
+) -> bool {
+    let mut ce = make_ce(7, variant);
+    ce.minimal = minimal;
+    ce.seed = replay_seed;
+    let mut outcome = Outcome::new("p", false);
+    outcome.counter_example = Some(ce);
+    outcome.error.clone_from(&extra_err);
+    let text = describe_outcome(&outcome);
+
+    let minimal_ok = minimal || text.contains("time budget");
+    let seed_ok = replay_seed.is_none_or(|s| text.contains(&s.to_string()));
+    let err_ok = extra_err.as_deref().is_none_or(|e| text.contains(e));
+    // Fallback when neither counter_example nor error is set.
+    let fallback = describe_outcome(&Outcome::new("p", false));
+    !text.is_empty()
+        && minimal_ok
+        && seed_ok
+        && err_ok
+        && fallback == "Property \"p\" did not hold"
+}
+
+#[prop(
+    "describe_path handles empty paths, unchanged text, and distribution zero/general fractions",
+    frac = choice(vec![float_range(0.01, 0.99), constant(1.0)]),
+    attempts = 100
+)]
+fn path_and_distribution_edges(frac: f64) -> bool {
+    let empty_ce = make_ce(0, 0);
+    let empty_none = describe_path(&empty_ce).is_none();
+
+    let mut same_ce = make_ce(0, 0);
+    same_ce.shrinks = 1;
+    same_ce.path = vec!["0".to_string(), "0".to_string()];
+    let same_text =
+        describe_path(&same_ce).is_some_and(|t| t.contains("print as before"));
+
+    let mut zero_evals = Outcome::new("z", true);
+    zero_evals.attempts = 5;
+    zero_evals.discards = 5;
+    zero_evals.coverage = vec![Coverage::new("c", frac)];
+    let zero_text = format_distribution(&zero_evals)
+        .is_some_and(|t| t.starts_with("  0.0% c (0), required "));
+
+    let mut non_zero = Outcome::new("nz", true);
+    non_zero.attempts = 10;
+    non_zero.labels.insert("c".to_string(), 5);
+    non_zero.coverage = vec![Coverage::new("c", frac)];
+    let has_req =
+        format_distribution(&non_zero).is_some_and(|t| t.contains("required "));
+
+    empty_none && same_text && zero_text && has_req
+}
+
 pub fn spec() -> Spec {
-    conj![distribution(), reproduce(), shrink_paths()]
+    conj![
+        distribution(),
+        reproduce(),
+        shrink_paths(),
+        format_arguments_variants(),
+        describe_outcome_variants(),
+        path_and_distribution_edges(),
+    ]
 }

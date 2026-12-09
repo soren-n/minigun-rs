@@ -555,6 +555,75 @@ fn format_and_version() -> bool {
     regressions::FORMAT == "minigun-regressions" && regressions::VERSION == 2
 }
 
+#[minigun::prop(
+    "u64::MAX seeds round-trip, duplicate arguments keys and bad versions fail with Display/Error",
+    attempt = int_range(0usize, 10),
+    attempts = 40
+)]
+fn edge_cases_and_error_display(attempt: usize) -> bool {
+    let scratch = Scratch::new();
+    let max_path = module_file(&scratch.0, "max_seed");
+    let max_entry = Regression::new(
+        "p",
+        u64::MAX,
+        attempt,
+        vec![("x".to_string(), "1".to_string())],
+        vec![("x".to_string(), "0".to_string())],
+        None,
+    );
+    let max_ok = record(&max_path, &max_entry) == Ok(true)
+        && load(&max_path) == Ok(vec![max_entry]);
+
+    let dup_new_panics = panic_message(|| {
+        let _ = Regression::new(
+            "p",
+            1,
+            0,
+            vec![("x".to_string(), "1".to_string())],
+            vec![
+                ("a".to_string(), "1".to_string()),
+                ("a".to_string(), "2".to_string()),
+            ],
+            None,
+        );
+    })
+    .is_some();
+
+    let dup_args_path = module_file(&scratch.0, "dup_args");
+    let mut dup_args = Regression::new(
+        "p",
+        1,
+        0,
+        vec![("x".to_string(), "1".to_string())],
+        vec![("a".to_string(), "1".to_string())],
+        None,
+    );
+    dup_args.arguments.push(("a".to_string(), "2".to_string()));
+    let dup_ok = dup_new_panics
+        && match record(&dup_args_path, &dup_args) {
+            Err(err) => {
+                let _: &dyn std::error::Error = &err;
+                !err.message().is_empty() && err.to_string() == err.message()
+            }
+            Ok(_) => false,
+        };
+
+    let bad_ver_ok = [1u64, 3].into_iter().all(|v| {
+        let p = scratch.0.join(format!("v{v}.json"));
+        let _ = fs::create_dir_all(&scratch.0);
+        fs::write(
+            &p,
+            format!(
+                r#"{{"format":"minigun-regressions","version":{v},"note":"","counter_examples":[]}}"#
+            ),
+        )
+        .expect("write");
+        load(&p).is_err()
+    });
+
+    max_ok && dup_ok && bad_ver_ok
+}
+
 pub fn spec() -> Spec {
     conj![
         recorded_load_back(),
@@ -570,5 +639,6 @@ pub fn spec() -> Spec {
         check_replays(),
         check_refuses_undefined(),
         programs_replay(),
+        edge_cases_and_error_display(),
     ]
 }

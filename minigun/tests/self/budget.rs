@@ -5,10 +5,12 @@ use std::time::Duration;
 use minigun::budget::{
     COVERAGE_MISS, MINIMUM_BASELINE, PropertyPlan, TimeBudget,
     UNBOUNDED_BASELINE, UNBOUNDED_LIMIT, attempt_limit, baseline_attempts,
-    coverage_attempts, share,
+    coverage_attempts, plan, share,
 };
 use minigun::generate::{bools, bounded_vecs, int_range};
 use minigun::{Cardinality, Spec, conj, prop};
+
+use crate::support::panic_message;
 
 /// Plans of properties `p0`, `p1`, ..., declared where `declared[i]`.
 fn plans(declared: &[bool]) -> Vec<PropertyPlan> {
@@ -123,6 +125,86 @@ fn first_share(count: usize, seconds: u64) -> bool {
     expected - slack <= given && given <= expected + passed + slack
 }
 
+#[prop(
+    "plan() honors declared attempts and infinite limits/zero shares match bounds",
+    declared = int_range(1usize, 500),
+    millis = int_range(0u64, 10_000)
+)]
+fn plan_and_infinite(declared: usize, millis: u64) -> bool {
+    let p_decl =
+        prop("decl", int_range(0u8, 9), |_: u8| true).attempts(declared);
+    let p_auto = prop("auto", int_range(0u8, 9), |_: u8| true);
+    let built = plan(&[&p_decl, &p_auto]);
+    built.len() == 2
+        && built[0].desc == "decl"
+        && built[0].declared
+        && built[0].attempt_limit == declared
+        && built[1].desc == "auto"
+        && !built[1].declared
+        && built[1].attempt_limit == attempt_limit(Cardinality::finite(10))
+        && attempt_limit(Cardinality::INFINITE) == UNBOUNDED_LIMIT
+        && baseline_attempts(Cardinality::INFINITE) == UNBOUNDED_BASELINE
+        && share(Duration::from_millis(millis), 0) == Duration::ZERO
+}
+
+#[prop(
+    "multi-worker TimeBudget tracks total() and frees slots via finished()",
+    workers = int_range(2usize, 8),
+    count = int_range(2usize, 10)
+)]
+fn multi_worker_and_finished(workers: usize, count: usize) -> bool {
+    let ps = plans(&vec![false; count]);
+    let total = Duration::from_secs(30);
+    let mut budget = TimeBudget::new(total, &ps, workers);
+    let total_ok = budget.total() == total;
+    for p in &ps {
+        let a = budget.allowance(&p.desc);
+        if a.deadline.is_none() || a.shrink_deadline != Some(budget.end()) {
+            return false;
+        }
+        budget.finished(&p.desc);
+    }
+    total_ok
+}
+
+#[prop(
+    "TimeBudget rejects invalid construction and misuse",
+    count = int_range(1usize, 4),
+    attempts = 50
+)]
+fn time_budget_panics(count: usize) -> bool {
+    let ps = plans(&vec![false; count]);
+    let zero_dur = panic_message(|| {
+        let _ = TimeBudget::new(Duration::ZERO, &ps, 1);
+    })
+    .is_some();
+    let max_dur = panic_message(|| {
+        let _ = TimeBudget::new(Duration::MAX, &ps, 1);
+    })
+    .is_some();
+    let zero_workers = panic_message(|| {
+        let _ = TimeBudget::new(Duration::from_secs(5), &ps, 0);
+    })
+    .is_some();
+    let dup = panic_message(|| {
+        let dup_plans = vec![ps[0].clone(), ps[0].clone()];
+        let _ = TimeBudget::new(Duration::from_secs(5), &dup_plans, 1);
+    })
+    .is_some();
+    let double_start = panic_message(|| {
+        let mut b = TimeBudget::new(Duration::from_secs(5), &ps, 1);
+        let _ = b.allowance("p0");
+        let _ = b.allowance("p0");
+    })
+    .is_some();
+    let finish_early = panic_message(|| {
+        let mut b = TimeBudget::new(Duration::from_secs(5), &ps, 1);
+        b.finished("p0");
+    })
+    .is_some();
+    zero_dur && max_dur && zero_workers && dup && double_start && finish_early
+}
+
 pub fn spec() -> Spec {
     conj![
         coverage_miss(),
@@ -131,5 +213,8 @@ pub fn spec() -> Spec {
         shares_equal(),
         declared_deadlines(),
         first_share(),
+        plan_and_infinite(),
+        multi_worker_and_finished(),
+        time_budget_panics(),
     ]
 }

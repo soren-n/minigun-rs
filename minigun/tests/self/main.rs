@@ -12,18 +12,28 @@
 #![allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 
 mod algebra;
+#[cfg(feature = "arbitrary")]
+mod arbitrary_gen;
 mod budget;
+mod cardinality;
+mod changes;
+#[cfg(feature = "chrono")]
+mod chrono_gen;
 mod collections;
 mod combinators;
 mod derive;
 mod examples;
 mod fixture;
+mod footprint;
 mod generate;
+#[cfg(feature = "jiff")]
+mod jiff_gen;
 mod macros;
 mod model;
 mod regressions;
 mod report;
 mod rng;
+mod run;
 mod search;
 mod shrink;
 mod specify;
@@ -36,10 +46,17 @@ minigun::main!(
     modules = [
         rng,
         stream,
+        cardinality,
         shrink,
         generate,
         collections,
         combinators,
+        #[cfg(feature = "arbitrary")]
+        arbitrary_gen,
+        #[cfg(feature = "jiff")]
+        jiff_gen,
+        #[cfg(feature = "chrono")]
+        chrono_gen,
         macros,
         derive,
         model,
@@ -47,8 +64,11 @@ minigun::main!(
         specify,
         budget,
         regressions,
+        footprint,
+        changes,
         fixture,
         stateful,
+        run,
         report,
         algebra,
         examples

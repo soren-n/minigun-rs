@@ -528,10 +528,30 @@ fn try_char_literal(source: &str, start: usize) -> Option<usize> {
     }
 }
 
+/// Verify that `()`, `[]`, and `{}` delimiters are balanced across `tokens`.
+fn delimiters_balanced(tokens: &[Tok]) -> bool {
+    let mut stack = Vec::new();
+    for tok in tokens {
+        match tok {
+            Tok::Punct('(') => stack.push(')'),
+            Tok::Punct('[') => stack.push(']'),
+            Tok::Punct('{') => stack.push('}'),
+            Tok::Punct(c @ (')' | ']' | '}')) if stack.pop() != Some(*c) => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    stack.is_empty()
+}
+
 /// Produce a canonical token string of `source` with comments stripped and
 /// runtime `fn` bodies replaced by `{}`.
 fn skeleton(source: &str) -> Option<String> {
     let tokens = tokenize(source)?;
+    if !delimiters_balanced(&tokens) {
+        return None;
+    }
     let mut out = String::new();
     emit_items(&tokens, 0, tokens.len(), &mut out)?;
     Some(out)
@@ -1060,8 +1080,11 @@ mod tests {
             )
         );
 
-        // Unclosed raw string returns None (conservatively module-level).
+        // Unclosed raw string and stray closing delimiters return None
+        // (conservatively module-level).
         assert_eq!(skeleton_digest(r#"let s = r#"hello " world"#), None);
+        assert_eq!(skeleton_digest("fn f() { } }"), None);
+        assert_eq!(skeleton_digest("fn f(x: i32] {}"), None);
     }
 
     #[test]

@@ -6,8 +6,8 @@ use std::panic::AssertUnwindSafe;
 use std::time::Instant;
 
 use minigun::generate::{
-    PRINTABLE, bounded_btree_maps, bounded_strings, bounded_vecs, constant,
-    float_range, floats, int_range, options, strings, tuples, vecs,
+    PRINTABLE, bools, bounded_btree_maps, bounded_strings, bounded_vecs,
+    constant, float_range, floats, int_range, options, strings, tuples, vecs,
 };
 use minigun::search::{
     Argument, CounterExample, Coverage, find_counter_example,
@@ -563,6 +563,142 @@ fn nested_layout(xss: Vec<Vec<u8>>) -> bool {
     Argument::new("xss", &xss).pretty == expected
 }
 
+fn failure_of(kind: u8) -> Failure {
+    match kind {
+        0 => Failure::False,
+        1 => Failure::Err("e1".to_string()),
+        2 => Failure::Err("e2".to_string()),
+        3 => {
+            search(0, &constant(0u8), 1, |_| {
+                panic!("p1");
+                #[allow(unreachable_code)]
+                true
+            })
+            .counter_example
+            .expect("panic")
+            .failure
+        }
+        4 => {
+            search(0, &constant(0u8), 1, |_| {
+                panic!("p2");
+                #[allow(unreachable_code)]
+                true
+            })
+            .counter_example
+            .expect("panic")
+            .failure
+        }
+        _ => {
+            search(0, &constant(0u8), 1, |_| {
+                std::panic::resume_unwind(Box::new(7usize));
+                #[allow(unreachable_code)]
+                true
+            })
+            .counter_example
+            .expect("unwind")
+            .failure
+        }
+    }
+}
+
+#[prop(
+    "Failure::same_kind is an equivalence relation and Display is non-empty",
+    ka = int_range(0u8, 5),
+    kb = int_range(0u8, 5),
+    kc = int_range(0u8, 5),
+    attempts = 200
+)]
+fn failure_same_kind_and_display(ka: u8, kb: u8, kc: u8) -> bool {
+    let (a, b, c) = (failure_of(ka), failure_of(kb), failure_of(kc));
+    let refl = a.same_kind(&a);
+    let sym = a.same_kind(&b) == b.same_kind(&a);
+    let trans = !(a.same_kind(&b) && b.same_kind(&c)) || a.same_kind(&c);
+    let disp = !a.to_string().is_empty();
+    refl && sym && trans && disp
+}
+
+#[prop(
+    "shrink_deadline stops shrinking early with minimal == false, on_found fires once, and unit/Ok verdicts hold",
+    seed = seeds(),
+    use_unit = bools(),
+    attempts = 100
+)]
+fn shrink_deadline_on_found_and_verdicts(seed: u64, use_unit: bool) -> bool {
+    // Passing () and Ok(()) verdicts never call on_found.
+    let mut pass_found = 0usize;
+    let mut on_pass = |_: &CounterExample| pass_found += 1;
+    let pass_res = if use_unit {
+        find_counter_example(
+            &mut Rng::seed(seed),
+            |_: u8| {},
+            &int_range(0u8, 10),
+            10,
+            None,
+            None,
+            Some(&mut on_pass),
+        )
+    } else {
+        find_counter_example(
+            &mut Rng::seed(seed),
+            |_: u8| Ok::<(), &str>(()),
+            &int_range(0u8, 10),
+            10,
+            None,
+            None,
+            Some(&mut on_pass),
+        )
+    };
+    if pass_res.counter_example.is_some() || pass_found != 0 {
+        return false;
+    }
+
+    // Expired shrink_deadline stops immediately on a shrinkable failure.
+    // The shrink target (10) passes, so every failing value has non-empty shrinks.
+    let mut found_snapshots = Vec::new();
+    let mut on_fail = |ce: &CounterExample| {
+        found_snapshots.push((ce.path.is_empty(), ce.shrinks, ce.minimal));
+    };
+    let past = Some(
+        Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(Instant::now),
+    );
+    let res = find_counter_example(
+        &mut Rng::seed(seed),
+        |x: i32| x <= 10,
+        &int_range(10, 1000),
+        10,
+        None,
+        past,
+        Some(&mut on_fail),
+    );
+    let Some(ce) = res.counter_example else {
+        return false;
+    };
+    let on_found_ok = found_snapshots == vec![(true, 0, true)];
+    let deadline_ok = !ce.minimal && ce.shrinks == 0;
+
+    // Non-string resume_unwind payload yields Panic { location: None, .. }.
+    let unwind = find_counter_example(
+        &mut Rng::seed(seed),
+        |_: u8| {
+            std::panic::resume_unwind(Box::new(12345usize));
+            #[allow(unreachable_code)]
+            true
+        },
+        &constant(0u8),
+        1,
+        None,
+        None,
+        None,
+    );
+    let unwind_ok = matches!(
+        unwind.counter_example.map(|c| c.failure),
+        Some(Failure::Panic { location: None, .. })
+    );
+    on_found_ok && deadline_ok && unwind_ok
+}
+
 pub fn spec() -> Spec {
     conj![
         long_layout(),
@@ -574,6 +710,8 @@ pub fn spec() -> Spec {
         panic_same_location(),
         false_never_panic(),
         error_as_error(),
+        failure_same_kind_and_display(),
+        shrink_deadline_on_found_and_verdicts(),
         always_holds(),
         stops_at_failure(),
         discards_counted(),

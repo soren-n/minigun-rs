@@ -351,6 +351,81 @@ fn async_macro_matches_hand(seed: u64) -> bool {
         && named(seed, &async_custom(), &["x"])
 }
 
+#[prop("async zero args unit")]
+async fn async_unit() {
+    let v = std::future::ready(1u8).await;
+    assert_eq!(v, 1);
+}
+
+#[prop("async result closure runner", x = int_range(0u8, 20), runner = |fut| block_on(fut))]
+async fn async_result_closure(x: u8, _: bool) -> Result<(), &'static str> {
+    if std::future::ready(x < 10).await {
+        Ok(())
+    } else {
+        Err("too large")
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
+#[prop("twelve parameters")]
+fn twelve_params(
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8,
+    e: u8,
+    f: u8,
+    g: u8,
+    h: u8,
+    i: u8,
+    j: u8,
+    k: u8,
+    l: u8,
+) -> bool {
+    let sum: u16 = [a, b, c, d, e, f, g, h, i, j, k, l]
+        .into_iter()
+        .map(u16::from)
+        .sum();
+    sum <= 12 * 255
+}
+
+#[prop("async verdicts, closure runner, and 12-parameter prop", seed = seeds())]
+fn async_extra_and_twelve(seed: u64) -> bool {
+    let unit_ok = evaluate_property(
+        seed,
+        only(&async_unit()),
+        false,
+        &Allowance::new(5),
+        None,
+    )
+    .holds;
+    let res_out = evaluate_property(
+        seed,
+        only(&async_result_closure()),
+        false,
+        &Allowance::new(200),
+        None,
+    );
+    let res_ok = res_out.holds
+        || res_out.counter_example.as_ref().is_some_and(|ce| {
+            ce.args == "(10, false)"
+                && ce.failure
+                    == minigun::Failure::Err("\"too large\"".to_string())
+        });
+    let twelve_ok = evaluate_property(
+        seed,
+        only(&twelve_params()),
+        false,
+        &Allowance::new(10),
+        None,
+    )
+    .holds;
+    unit_ok
+        && res_ok
+        && twelve_ok
+        && named(seed, &async_result_closure(), &["x", "_1"])
+}
+
 pub fn spec() -> Spec {
     conj![
         types_as_tuple(),
@@ -361,5 +436,6 @@ pub fn spec() -> Spec {
         arguments_named(),
         render_width(),
         async_macro_matches_hand(),
+        async_extra_and_twelve(),
     ]
 }

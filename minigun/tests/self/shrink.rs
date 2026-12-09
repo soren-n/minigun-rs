@@ -1,8 +1,11 @@
 //! Properties of shrink trees and shrink orders.
 
-use minigun::generate::{bools, floats, int_range, vecs};
-use minigun::shrink::{self, chunk_removals};
-use minigun::{Spec, conj, prop};
+use std::rc::Rc;
+
+use minigun::generate::{bools, choice, constant, floats, int_range, vecs};
+use minigun::shrink::{self, Trimmer, chunk_removals};
+use minigun::stream::Stream;
+use minigun::{Dissection, Spec, conj, prop};
 
 use crate::support::{every_node, first_failing, heads};
 
@@ -230,6 +233,105 @@ fn filter_nodes(value: i32, modulus: i32) -> bool {
     }
 }
 
+#[prop(
+    "Dissection::new, map, and clone satisfy functor laws",
+    value = int_range(-100i32, 100)
+)]
+fn dissection_functor_laws(value: i32) -> bool {
+    let tree = shrink::integer(0, value);
+    let manual = Dissection::new(value, tree.shrinks.clone());
+    let cloned = tree.clone();
+    let mapped_id = tree.clone().map(|x| x);
+    let comp_a = tree.clone().map(|x| x + 3).map(|x| x * 2);
+    let comp_b = tree.map(|x| (x + 3) * 2);
+    manual.head == value
+        && heads(&manual) == heads(&cloned)
+        && heads(&mapped_id) == heads(&cloned)
+        && heads(&comp_a) == heads(&comp_b)
+}
+
+#[prop(
+    "singleton, prepend, append, and unfold build the expected shrink trees",
+    value = int_range(0i32, 30),
+    extra = int_range(-10i32, 10)
+)]
+fn singleton_prepend_append_unfold(value: i32, extra: i32) -> bool {
+    let single = shrink::singleton(value);
+    let prep = shrink::prepend(value, shrink::singleton(extra));
+    let app = shrink::append(prep.clone(), extra + 1);
+    let trimmer: Trimmer<i32> = Rc::new(|x: &i32| {
+        if *x > 0 {
+            Stream::from_vec(vec![0, x / 2, x - 1])
+        } else {
+            Stream::empty()
+        }
+    });
+    let unfolded = shrink::unfold(value, &[trimmer]);
+    let (min, _) = first_failing(unfolded, |_| true);
+    single.head == value
+        && heads(&single).is_empty()
+        && heads(&prep) == vec![extra]
+        && heads(&app) == vec![extra, extra + 1]
+        && min == 0
+}
+
+#[prop(
+    "f32 floating shrinks stay in bounds, truncate, and handle non-finite roots",
+    target = floats::<f32>(),
+    value = floats::<f32>(),
+    non_finite = choice(vec![
+        constant(f32::NAN),
+        constant(f32::INFINITY),
+        constant(f32::NEG_INFINITY),
+    ])
+)]
+fn float_f32_and_non_finite(target: f32, value: f32, non_finite: f32) -> bool {
+    let (lo, hi) = (target.min(value), target.max(value));
+    let bounded = every_node(&shrink::floating(target, value), 2, &|x| {
+        (lo..=hi).contains(x)
+    });
+    let nf_heads = heads(&shrink::floating(target, non_finite));
+    let nf_ok = nf_heads == vec![target];
+    bounded && nf_ok
+}
+
+#[prop(
+    "shrink::braid and product vs tuple ordering",
+    a = int_range(2i32, 20),
+    b = int_range(2i32, 20)
+)]
+fn braid_and_product_order(a: i32, b: i32) -> bool {
+    let empty_braid = shrink::braid::<i32>(Vec::new());
+    let one_braid = heads(&shrink::braid(vec![shrink::integer(0, a)]));
+    let one_ok = one_braid
+        .into_iter()
+        .eq(heads(&shrink::integer(0, a)).into_iter().map(|x| vec![x]));
+
+    let tup = heads(&shrink::tuple((
+        shrink::integer(0, a),
+        shrink::integer(0, b),
+    )));
+    let prod = heads(&shrink::product((
+        shrink::integer(0, a),
+        shrink::integer(0, b),
+    )));
+    // Tuple exhausts every first-component shrink before shrinking the second.
+    let first_only = tup.iter().take_while(|&&(x, y)| x != a && y == b).count();
+    let tup_ordered = first_only == heads(&shrink::integer(0, a)).len()
+        && tup[first_only..].iter().all(|&(x, y)| x == a && y != b);
+    // Product alternates: index 0 shrinks first, index 1 shrinks second.
+    let prod_interleaved = prod.len() >= 2
+        && prod[0].0 != a
+        && prod[0].1 == b
+        && prod[1].0 == a
+        && prod[1].1 != b;
+    empty_braid.head.is_empty()
+        && heads(&empty_braid).is_empty()
+        && one_ok
+        && tup_ordered
+        && prod_interleaved
+}
+
 pub fn spec() -> Spec {
     conj![
         integer_bisects(),
@@ -239,10 +341,14 @@ pub fn spec() -> Spec {
         integer_approach(),
         float_approach(),
         float_nodes_between(),
+        float_f32_and_non_finite(),
         booleans(),
         chunk_removals_cover(),
         sequence_alternatives(),
         tuple_product(),
+        braid_and_product_order(),
         filter_nodes(),
+        dissection_functor_laws(),
+        singleton_prepend_append_unfold(),
     ]
 }

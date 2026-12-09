@@ -597,7 +597,8 @@ pub fn conj(specs: impl IntoIterator<Item = Spec>) -> Spec {
 }
 
 /// The conjunction of specifications or properties: holds when every
-/// term holds.
+/// term holds. Individual items may carry attributes such as
+/// `#[cfg(feature = "...")]`.
 ///
 /// ```
 /// use minigun::generate::bools;
@@ -612,9 +613,25 @@ pub fn conj(specs: impl IntoIterator<Item = Spec>) -> Spec {
 /// ```
 #[macro_export]
 macro_rules! conj {
-    ($($spec:expr),* $(,)?) => {
-        $crate::specify::conj([$($crate::specify::Spec::from($spec)),*])
+    (@push $vec:ident; []) => {};
+    (@push $vec:ident; [$($attrs:tt)*] #[$meta:meta] $($rest:tt)*) => {
+        $crate::conj!(@push $vec; [$($attrs)* #[$meta]] $($rest)*);
     };
+    (@push $vec:ident; [$($attrs:tt)*] $spec:expr $(, $($rest:tt)*)?) => {
+        $($attrs)*
+        $vec.push($crate::specify::Spec::from($spec));
+        $crate::conj!(@push $vec; [] $($($rest)*)?);
+    };
+    () => {
+        $crate::specify::conj(::core::iter::empty::<$crate::specify::Spec>())
+    };
+    ($($tokens:tt)+) => {{
+        #[allow(unused_mut)]
+        let mut __minigun_specs =
+            ::std::vec::Vec::<$crate::specify::Spec>::new();
+        $crate::conj!(@push __minigun_specs; [] $($tokens)+);
+        $crate::specify::conj(__minigun_specs)
+    }};
 }
 
 /// The properties of a specification in evaluation order.
@@ -1985,5 +2002,29 @@ mod tests {
         assert!(outcome.holds);
         assert!(outcome.labels.contains_key("pos"));
         assert!(outcome.labels.contains_key("neg"));
+    }
+
+    #[test]
+    fn conj_macro_supports_empty_and_multiple_attributes() {
+        let empty = crate::conj![];
+        assert!(collect(&empty).is_empty());
+
+        let all_disabled = crate::conj![
+            #[cfg(any())]
+            named("off"),
+        ];
+        assert!(collect(&all_disabled).is_empty());
+
+        let mixed = crate::conj![
+            named("plain"),
+            #[cfg(all())]
+            #[allow(unused)]
+            named("multi_attr"),
+            #[cfg(any())]
+            named("skipped"),
+        ];
+        let names: Vec<&str> =
+            collect(&mixed).into_iter().map(Prop::desc).collect();
+        assert_eq!(names, ["plain", "multi_attr"]);
     }
 }

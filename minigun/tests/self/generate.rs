@@ -6,18 +6,19 @@
 //! adds the generator-program model, which covers every generator with
 //! universal laws.
 
-use minigun::generate::{
-    bools, bounded_vecs, constant, float_range, floats, int_range, ints,
-    nonzero_int_range, tuples, uniform_float_range, vecs,
-};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::marker::PhantomData;
 
 use minigun::generate::{
-    DEFAULT_ALPHABET, btree_maps, chars, examples, options, strings,
+    DEFAULT_ALPHABET, Generator, bools, bounded_vecs, btree_maps, chars,
+    choice, constant, examples, float_range, floats, int_range, ints,
+    nonzero_int_range, options, strings, tuples, uniform_float_range, vecs,
 };
-use minigun::{Cardinality, Generate, Spec, conj, prop};
+use minigun::{
+    Cardinality, Dissection, Float, Generate, Integer, Rng, Spec, conj, prop,
+};
 
-use crate::support::{first_failing, samples, seeds};
+use crate::support::{first_failing, panic_message, samples, seeds};
 
 #[prop(
     "integers stay in range and shrink toward zero or the nearest bound",
@@ -294,6 +295,174 @@ fn default_generators(seed: u64) -> bool {
     examples(&Nested::generator(), 10, seed) == examples(&named, 10, seed)
 }
 
+fn check_integer_laws<T: Integer>(a: T, b: T) -> bool {
+    let round_trip = T::from_offset(a.to_offset()) == a
+        && T::from_offset(b.to_offset()) == b
+        && T::from_offset(T::MIN.to_offset()) == T::MIN
+        && T::from_offset(T::MAX.to_offset()) == T::MAX
+        && T::from_offset(T::ZERO.to_offset()) == T::ZERO;
+    let order = a.cmp(&b) == a.to_offset().cmp(&b.to_offset());
+    let bounds = T::MIN.to_offset() <= T::ZERO.to_offset()
+        && T::ZERO.to_offset() <= T::MAX.to_offset();
+    let consecutive = a == T::MAX || {
+        let next = T::from_offset(a.to_offset() + 1);
+        next > a && next.to_offset() == a.to_offset() + 1
+    };
+    round_trip && order && bounds && consecutive
+}
+
+#[prop(
+    "Integer trait offset bijection and ordering hold across all 12 types",
+    a = int_range(i128::MIN, i128::MAX),
+    b = int_range(i128::MIN, i128::MAX)
+)]
+fn integer_trait_laws(a: i128, b: i128) -> bool {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        check_integer_laws(a as i8, b as i8)
+            && check_integer_laws(a as i16, b as i16)
+            && check_integer_laws(a as i32, b as i32)
+            && check_integer_laws(a as i64, b as i64)
+            && check_integer_laws(a, b)
+            && check_integer_laws(a as isize, b as isize)
+            && check_integer_laws(a as u8, b as u8)
+            && check_integer_laws(a as u16, b as u16)
+            && check_integer_laws(a as u32, b as u32)
+            && check_integer_laws(a as u64, b as u64)
+            && check_integer_laws(a as u128, b as u128)
+            && check_integer_laws(a as usize, b as usize)
+    }
+}
+
+#[prop(
+    "Float trait conversions, trunc, and constants hold for f32 and f64",
+    x32 = floats::<f32>(),
+    x64 = floats::<f64>()
+)]
+fn float_trait_laws(x32: f32, x64: f64) -> bool {
+    let f32_ok = f32::from_f64(x32.to_f64()).to_bits() == x32.to_bits()
+        && x32.is_finite() == f32::is_finite(x32)
+        && x32.trunc().to_bits() == f32::trunc(x32).to_bits()
+        && f32::SMALLEST_SUBNORMAL > 0.0
+        && f32::SMALLEST_SUBNORMAL.to_bits() == 1
+        && (f32::SMALLEST_EXPONENT - (-149.0)).abs() == 0.0;
+    let f64_ok = f64::from_f64(x64.to_f64()).to_bits() == x64.to_bits()
+        && x64.is_finite() == f64::is_finite(x64)
+        && x64.trunc().to_bits() == f64::trunc(x64).to_bits()
+        && f64::SMALLEST_SUBNORMAL > 0.0
+        && f64::SMALLEST_SUBNORMAL.to_bits() == 1
+        && (f64::SMALLEST_EXPONENT - (-1074.0)).abs() == 0.0;
+    f32_ok && f64_ok
+}
+
+#[prop(
+    "Generator::new, bind, with_cardinality, map functor laws, and f32 floats",
+    seed = seeds(),
+    n = int_range(1u32, 50)
+)]
+fn generator_primitives_and_f32(seed: u64, n: u32) -> bool {
+    let custom =
+        Generator::new(Cardinality::finite(u64::from(n)), move |rng| {
+            Some(Dissection::new(
+                rng.draw_int(0, n - 1),
+                minigun::stream::Stream::empty(),
+            ))
+        });
+    let retagged = custom.clone().with_cardinality(Cardinality::finite(7));
+    let bound =
+        int_range(1u32, 10).bind(|k| int_range(0u32, k).map(move |v| (k, v)));
+    let bound_ok = samples(&bound, seed, 20)
+        .iter()
+        .all(|d| d.head.1 <= d.head.0 && d.head.0 >= 1);
+    let base = int_range(-50i32, 50);
+    let map_id = examples(&base.clone().map(|x| x), 15, seed)
+        == examples(&base, 15, seed);
+    let map_comp =
+        examples(&base.clone().map(|x| x + 1).map(|x| x * 2), 15, seed)
+            == examples(&base.map(|x| (x + 1) * 2), 15, seed);
+    let f32_ok = samples(&floats::<f32>(), seed, 30)
+        .iter()
+        .all(|d| d.head.is_finite())
+        && samples(&uniform_float_range(-5.0f32, 5.0f32), seed, 20)
+            .iter()
+            .all(|d| (-5.0..=5.0).contains(&d.head));
+    let const_ok = constant(n).cardinality() == Cardinality::ONE
+        && bools().cardinality() == Cardinality::finite(2);
+    custom.cardinality() == Cardinality::finite(u64::from(n))
+        && retagged.cardinality() == Cardinality::finite(7)
+        && bound_ok
+        && map_id
+        && map_comp
+        && f32_ok
+        && const_ok
+}
+
+#[prop(
+    "Generate defaults draw valid values for all standard Rust types",
+    seed = seeds(),
+    attempts = 100
+)]
+fn extended_default_generators(seed: u64) -> bool {
+    let mut rng = Rng::seed(seed);
+    let ok_prim = bool::generator().sample(&mut rng).is_some()
+        && u16::generator().sample(&mut rng).is_some()
+        && u32::generator().sample(&mut rng).is_some()
+        && u64::generator().sample(&mut rng).is_some()
+        && u128::generator().sample(&mut rng).is_some()
+        && usize::generator().sample(&mut rng).is_some()
+        && i8::generator().sample(&mut rng).is_some()
+        && i16::generator().sample(&mut rng).is_some()
+        && i32::generator().sample(&mut rng).is_some()
+        && i128::generator().sample(&mut rng).is_some()
+        && isize::generator().sample(&mut rng).is_some()
+        && f32::generator()
+            .sample(&mut rng)
+            .is_some_and(|d| d.head.is_finite())
+        && <()>::generator().sample(&mut rng).map(|d| d.head) == Some(())
+        && Rng::generator().sample(&mut rng).is_some()
+        && PhantomData::<u8>::generator().sample(&mut rng).is_some();
+    let ok_containers =
+        Result::<u8, bool>::generator().sample(&mut rng).is_some()
+            && Box::<u8>::generator().sample(&mut rng).is_some()
+            && <[u8; 3]>::generator().sample(&mut rng).is_some()
+            && VecDeque::<u8>::generator().sample(&mut rng).is_some()
+            && HashMap::<u8, bool>::generator().sample(&mut rng).is_some()
+            && BTreeSet::<u8>::generator().sample(&mut rng).is_some()
+            && HashSet::<u8>::generator().sample(&mut rng).is_some()
+            && <(u8, u8, u8, u8)>::generator().sample(&mut rng).is_some();
+    ok_prim && ok_containers
+}
+
+#[prop(
+    "reversed or non-finite numeric generator bounds panic",
+    lo = int_range(-100i32, 100),
+    delta = int_range(1i32, 50),
+    nf = choice(vec![
+        constant(f64::NAN),
+        constant(f64::INFINITY),
+        constant(f64::NEG_INFINITY),
+    ]),
+    attempts = 150
+)]
+fn invalid_numeric_bounds_panic(lo: i32, delta: i32, nf: f64) -> bool {
+    panic_message(|| {
+        let _ = int_range(lo + delta, lo);
+    })
+    .is_some()
+        && panic_message(|| {
+            let _ = nonzero_int_range(0i32, 0);
+        })
+        .is_some()
+        && panic_message(|| {
+            let _ = float_range(f64::from(lo + delta), f64::from(lo));
+        })
+        .is_some()
+        && panic_message(|| {
+            let _ = uniform_float_range(nf, 1.0);
+        })
+        .is_some()
+}
+
 pub fn spec() -> Spec {
     conj![
         int_ranges(),
@@ -312,5 +481,10 @@ pub fn spec() -> Spec {
         float_reach(),
         equal_seeds(),
         default_generators(),
+        integer_trait_laws(),
+        float_trait_laws(),
+        generator_primitives_and_f32(),
+        extended_default_generators(),
+        invalid_numeric_bounds_panic(),
     ]
 }

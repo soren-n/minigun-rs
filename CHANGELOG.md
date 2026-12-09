@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- `minigun::main!` and `minigun::conj!` now accept attributes (such as
+  `#[cfg(feature = "...")]`) on individual module and specification items.
+- Tightened `footprint::load` relative-path validation to reject backslashes
+  and empty/`.`/`..` segments consistently across Unix and Windows, and
+  tightened `changes::skeleton_digest` to return `None` when delimiters are
+  globally unbalanced (for example a stray closing `}`).
+- Expanded `minigun`'s dogfooding self-test suite (`tests/self`) from 248
+  properties across 18 modules to 334 properties across 25 modules, adding
+  dedicated property suites for `cardinality`, `footprint`, `changes`, `run`,
+  and the optional ecosystem features (`rand_core`, `arbitrary`, `jiff`,
+  `chrono`), plus closing property gaps across `rng`, `stream`, `shrink`,
+  `generate` (`Integer`/`Float`), `collections`, `combinators`, `macros`,
+  `derive`, `search`, `specify` (`block_on`/`async_prop`), `budget`,
+  `regressions`, `fixture`, `stateful`, and `report`.
+
 ## 0.7.0 (2026-12-09)
 
 `#[prop]` support for `async fn` laws (including borrowed parameters and

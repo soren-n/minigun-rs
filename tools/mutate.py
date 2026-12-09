@@ -49,8 +49,6 @@ COMMON_EXCLUDES = (
 SELF_ONLY_EXCLUDES = (
     "minigun/src/process/**",
     "minigun/src/wire.rs",
-    "minigun/src/footprint.rs",
-    "minigun/src/changes.rs",
 )
 
 
