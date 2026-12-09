@@ -254,10 +254,12 @@ fn execute_run(
             prop,
             negated,
             &allowance,
-            Some(&mut on_found),
             recorded,
-            Some(&mut on_replays_checked),
-            Some(&mut progress),
+            specify::EvalHooks {
+                on_found: Some(&mut on_found),
+                on_replays_checked: Some(&mut on_replays_checked),
+                progress: Some(&mut progress),
+            },
         )
     }));
     let mut stream = writer
@@ -307,13 +309,17 @@ fn execute_shrink(
     let mut progress = |event: SearchEvent<'_>| send_event(writer, &event);
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         prop.shrink_from(
-            rng_state,
-            accepted_path,
-            start_index,
-            expected_failure,
-            deadline,
-            &mut on_node,
-            Some(&mut progress),
+            &crate::search::ShrinkRequest {
+                rng_state,
+                accepted_path,
+                start_index,
+                expected_failure,
+                deadline,
+            },
+            crate::search::ShrinkHooks {
+                on_node: &mut on_node,
+                progress: Some(&mut progress),
+            },
         )
     }));
     let mut stream = writer

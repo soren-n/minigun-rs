@@ -64,8 +64,8 @@ use crate::cardinality::Cardinality;
 use crate::generate::{EXAMPLE_DRAWS_PER_VALUE, Generator};
 use crate::rng::Rng;
 use crate::search::{
-    self, Argument, CounterExample, Coverage, Failure, Replay, Search,
-    SearchEvent, ShrinkOutcome, Verdict,
+    self, Argument, CounterExample, Coverage, Replay, Search, SearchEvent,
+    ShrinkOutcome, Verdict,
 };
 
 /// A specification: a tree of properties under negation and conjunction.
@@ -96,33 +96,34 @@ pub(crate) type ReplaysChecked<'a> =
 /// and [`search::shrink_from`].
 pub(crate) type Progress<'a> = &'a mut dyn FnMut(SearchEvent<'_>);
 
+/// Callbacks forwarded into [`evaluate_with_progress`] and [`Law::search`].
+#[derive(Default)]
+pub(crate) struct EvalHooks<'a> {
+    pub(crate) on_found: Option<&'a mut dyn FnMut(&CounterExample)>,
+    pub(crate) on_replays_checked: Option<ReplaysChecked<'a>>,
+    pub(crate) progress: Option<Progress<'a>>,
+}
+
 /// The search a property runs, its law and generator erased.
 trait Law {
     /// The search, after the replays of the `recorded` draws that still
     /// draw what they recorded, and the stale ones.
-    #[allow(clippy::too_many_arguments)]
     fn search(
         &self,
         rng: &mut Rng,
+        desc: &str,
         allowance: &Allowance,
-        on_found: Option<&mut dyn FnMut(&CounterExample)>,
-        replaying: (&str, &[Recorded]),
-        on_replays_checked: Option<ReplaysChecked<'_>>,
-        progress: Option<Progress<'_>>,
+        recorded: &[Recorded],
+        hooks: EvalHooks<'_>,
     ) -> (Search, Vec<Recorded>);
 
-    /// Resume shrinking from `accepted_path` in the dissection drawn by
-    /// `rng_state`, skipping the first `start_index` immediate children.
-    #[allow(clippy::too_many_arguments)]
+    /// Resume shrinking from `request.accepted_path` in the dissection drawn
+    /// by `request.rng_state`, skipping the first `request.start_index`
+    /// immediate children.
     fn shrink_from(
         &self,
-        rng_state: [u64; 4],
-        accepted_path: &[usize],
-        start_index: usize,
-        expected_failure: &Failure,
-        deadline: Option<Instant>,
-        on_node: &mut dyn FnMut(&str, &[Argument]),
-        progress: Option<Progress<'_>>,
+        request: &search::ShrinkRequest<'_>,
+        hooks: search::ShrinkHooks<'_>,
     ) -> ShrinkOutcome;
 
     /// The arguments of one draw from `rng`, or `None` when the
@@ -155,11 +156,10 @@ where
     fn search(
         &self,
         rng: &mut Rng,
+        desc: &str,
         allowance: &Allowance,
-        on_found: Option<&mut dyn FnMut(&CounterExample)>,
-        (desc, recorded): (&str, &[Recorded]),
-        on_replays_checked: Option<ReplaysChecked<'_>>,
-        progress: Option<Progress<'_>>,
+        recorded: &[Recorded],
+        hooks: EvalHooks<'_>,
     ) -> (Search, Vec<Recorded>) {
         let mut replays = Vec::new();
         let mut replay_meta = Vec::new();
@@ -172,7 +172,7 @@ where
                         &entry.drawn,
                     ) =>
                 {
-                    if on_replays_checked.is_some() {
+                    if hooks.on_replays_checked.is_some() {
                         replay_meta.push((entry.seed, entry.attempt));
                     }
                     replays.push(Replay {
@@ -185,43 +185,39 @@ where
                 _ => stale.push(entry.clone()),
             }
         }
-        if let Some(notify) = on_replays_checked {
+        if let Some(notify) = hooks.on_replays_checked {
             notify(&stale, &replay_meta);
         }
         let search = search::search_with_progress(
             rng,
             &self.law,
             &self.generator,
-            allowance.max_attempts,
-            (allowance.deadline, allowance.shrink_deadline),
-            on_found,
-            (self.render.as_deref(), replays),
-            progress,
+            search::SearchConfig {
+                max_attempts: allowance.max_attempts,
+                deadline: allowance.deadline,
+                shrink_deadline: allowance.shrink_deadline,
+                render: self.render.as_deref(),
+                replays,
+            },
+            search::SearchHooks {
+                on_found: hooks.on_found,
+                progress: hooks.progress,
+            },
         );
         (search, stale)
     }
 
     fn shrink_from(
         &self,
-        rng_state: [u64; 4],
-        accepted_path: &[usize],
-        start_index: usize,
-        expected_failure: &Failure,
-        deadline: Option<Instant>,
-        on_node: &mut dyn FnMut(&str, &[Argument]),
-        progress: Option<Progress<'_>>,
+        request: &search::ShrinkRequest<'_>,
+        hooks: search::ShrinkHooks<'_>,
     ) -> ShrinkOutcome {
         search::shrink_from(
             &self.law,
             &self.generator,
             self.render.as_deref(),
-            rng_state,
-            accepted_path,
-            start_index,
-            expected_failure,
-            deadline,
-            on_node,
-            progress,
+            request,
+            hooks,
         )
     }
 
@@ -372,28 +368,15 @@ impl Prop {
         self
     }
 
-    /// Resume shrinking from `accepted_path` in the dissection drawn by
-    /// `rng_state`, skipping the first `start_index` immediate children.
-    #[allow(clippy::too_many_arguments)]
+    /// Resume shrinking from `request.accepted_path` in the dissection drawn
+    /// by `request.rng_state`, skipping the first `request.start_index`
+    /// immediate children.
     pub(crate) fn shrink_from(
         &self,
-        rng_state: [u64; 4],
-        accepted_path: &[usize],
-        start_index: usize,
-        expected_failure: &Failure,
-        deadline: Option<Instant>,
-        on_node: &mut dyn FnMut(&str, &[Argument]),
-        progress: Option<Progress<'_>>,
+        request: &search::ShrinkRequest<'_>,
+        hooks: search::ShrinkHooks<'_>,
     ) -> ShrinkOutcome {
-        self.law.shrink_from(
-            rng_state,
-            accepted_path,
-            start_index,
-            expected_failure,
-            deadline,
-            on_node,
-            progress,
-        )
+        self.law.shrink_from(request, hooks)
     }
 }
 
@@ -1195,27 +1178,19 @@ pub(crate) fn finish_outcome(
 /// callbacks for process-mode workers. Unlike [`evaluate_recorded`], `on_found`
 /// is forwarded even when `negated` is `true` so a supervisor can track
 /// in-process shrinking before gating user-facing reporting on `!negated`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn evaluate_with_progress(
     seed: u64,
     prop: &Prop,
     negated: bool,
     allowance: &Allowance,
-    on_found: Option<&mut dyn FnMut(&CounterExample)>,
     recorded: &[Recorded],
-    on_replays_checked: Option<ReplaysChecked<'_>>,
-    progress: Option<Progress<'_>>,
+    hooks: EvalHooks<'_>,
 ) -> Outcome {
     let started = Instant::now();
     let mut rng = property_rng(seed, &prop.desc);
-    let (search, stale) = prop.law.search(
-        &mut rng,
-        allowance,
-        on_found,
-        (&prop.desc, recorded),
-        on_replays_checked,
-        progress,
-    );
+    let (search, stale) = prop
+        .law
+        .search(&mut rng, &prop.desc, allowance, recorded, hooks);
     finish_outcome(&prop.desc, negated, started.elapsed(), search, stale)
 }
 
@@ -1238,7 +1213,15 @@ pub fn evaluate_recorded(
 ) -> Outcome {
     let on_found = if negated { None } else { on_found };
     evaluate_with_progress(
-        seed, prop, negated, allowance, on_found, recorded, None, None,
+        seed,
+        prop,
+        negated,
+        allowance,
+        recorded,
+        EvalHooks {
+            on_found,
+            ..EvalHooks::default()
+        },
     )
 }
 
@@ -1614,21 +1597,23 @@ mod tests {
             &p,
             false,
             &Allowance::new(10),
-            None,
             &recorded,
-            Some(&mut |stale, valid| {
-                checked = Some((stale.to_vec(), valid.to_vec()));
-            }),
-            Some(&mut |event| {
-                if let crate::search::SearchEvent::TryingReplay {
-                    index,
-                    replayed,
-                    rng_state,
-                } = event
-                {
-                    replay_states.push((index, replayed, rng_state));
-                }
-            }),
+            super::EvalHooks {
+                on_found: None,
+                on_replays_checked: Some(&mut |stale, valid| {
+                    checked = Some((stale.to_vec(), valid.to_vec()));
+                }),
+                progress: Some(&mut |event| {
+                    if let crate::search::SearchEvent::TryingReplay {
+                        index,
+                        replayed,
+                        rng_state,
+                    } = event
+                    {
+                        replay_states.push((index, replayed, rng_state));
+                    }
+                }),
+            },
         );
         assert_eq!(
             checked,
@@ -1653,13 +1638,17 @@ mod tests {
         let fail_state = replay_states[1].2;
         let mut root = None;
         let shrunk = p.shrink_from(
-            fail_state,
-            &[],
-            0,
-            &crate::search::Failure::False,
-            None,
-            &mut |args, _| root = Some(args.to_string()),
-            None,
+            &crate::search::ShrinkRequest {
+                rng_state: fail_state,
+                accepted_path: &[],
+                start_index: 0,
+                expected_failure: &crate::search::Failure::False,
+                deadline: None,
+            },
+            crate::search::ShrinkHooks {
+                on_node: &mut |args, _| root = Some(args.to_string()),
+                progress: None,
+            },
         );
         let crate::search::ShrinkOutcome::Finished {
             node_args,
@@ -1714,17 +1703,19 @@ mod tests {
             &p,
             true,
             &Allowance::new(500),
-            Some(&mut |_| saw_found = true),
             &recorded,
-            None,
-            Some(&mut |event| {
-                if let crate::search::SearchEvent::ReplaysFinished {
-                    replayed,
-                } = event
-                {
-                    finished_replayed = Some(replayed);
-                }
-            }),
+            super::EvalHooks {
+                on_found: Some(&mut |_| saw_found = true),
+                on_replays_checked: None,
+                progress: Some(&mut |event| {
+                    if let crate::search::SearchEvent::ReplaysFinished {
+                        replayed,
+                    } = event
+                    {
+                        finished_replayed = Some(replayed);
+                    }
+                }),
+            },
         );
         assert!(negated_outcome.holds);
         assert_eq!(negated_outcome.replayed, 1);
