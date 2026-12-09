@@ -130,6 +130,7 @@ impl Rng {
     }
 
     /// The next 64 random bits; the step of xoshiro256**.
+    #[inline]
     pub fn next_u64(&mut self) -> u64 {
         let [s0, s1, s2, s3] = &mut self.state;
         let result = s1.wrapping_mul(5).rotate_left(7).wrapping_mul(9);
@@ -145,6 +146,7 @@ impl Rng {
 
     /// The next 128 random bits: two draws, the first giving the high
     /// half.
+    #[inline]
     fn next_u128(&mut self) -> u128 {
         let high = u128::from(self.next_u64());
         let low = u128::from(self.next_u64());
@@ -152,6 +154,7 @@ impl Rng {
     }
 
     /// A boolean, each value equally likely.
+    #[inline]
     pub fn draw_bool(&mut self) -> bool {
         self.next_u64() >> 63 == 1
     }
@@ -165,6 +168,7 @@ impl Rng {
     /// # Panics
     ///
     /// When `lower_bound > upper_bound`.
+    #[inline]
     pub fn draw_int<T: Integer>(
         &mut self,
         lower_bound: T,
@@ -175,13 +179,19 @@ impl Rng {
             "draw_int requires lower_bound <= upper_bound, got \
              {lower_bound:?} > {upper_bound:?}"
         );
+        if const { std::mem::size_of::<T>() <= 8 } {
+            let lower = lower_bound.to_u64_offset();
+            let span = upper_bound.to_u64_offset() - lower;
+            return T::from_u64_offset(lower + self.lemire(span));
+        }
         let lower = lower_bound.to_offset();
         let span = upper_bound.to_offset() - lower;
         T::from_offset(lower + self.draw_offset(span))
     }
 
     /// An offset `n` with `0 <= n <= span`, every value equally likely.
-    fn draw_offset(&mut self, span: u128) -> u128 {
+    #[inline]
+    pub(crate) fn draw_offset(&mut self, span: u128) -> u128 {
         if let Ok(span) = u64::try_from(span) {
             return u128::from(self.lemire(span));
         }
@@ -199,8 +209,9 @@ impl Rng {
 
     /// Lemire's nearly divisionless method: an `n` with `0 <= n <= span`,
     /// every value equally likely.
+    #[inline]
     #[allow(clippy::cast_possible_truncation)]
-    fn lemire(&mut self, span: u64) -> u64 {
+    pub(crate) fn lemire(&mut self, span: u64) -> u64 {
         if span == u64::MAX {
             return self.next_u64();
         }
@@ -251,6 +262,7 @@ impl Rng {
 
     /// A float `p` with `0.0 <= p < 1.0`: one of the 2^53 multiples of
     /// 2^-53 in that range, each equally likely.
+    #[inline]
     #[allow(clippy::cast_precision_loss)]
     pub fn probability(&mut self) -> f64 {
         // The top 53 bits are exactly representable in an f64.
@@ -262,6 +274,7 @@ impl Rng {
     /// # Panics
     ///
     /// When `items` is empty.
+    #[inline]
     pub fn choice<'a, T>(&mut self, items: &'a [T]) -> &'a T {
         assert!(!items.is_empty(), "choice requires at least one item");
         &items[self.draw_int(0, items.len() - 1)]

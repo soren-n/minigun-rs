@@ -68,12 +68,14 @@ macro_rules! unsigned {
             const MAX: Self = <$t>::MAX;
             const ZERO: Self = 0;
 
+            #[inline]
             #[allow(clippy::cast_lossless)]
             fn to_offset(self) -> u128 {
                 // Widening: lossless for every unsigned type.
                 self as u128
             }
 
+            #[inline]
             #[allow(clippy::cast_possible_truncation)]
             fn from_offset(offset: u128) -> Self {
                 debug_assert!(
@@ -126,6 +128,7 @@ macro_rules! signed {
             const MAX: Self = <$t>::MAX;
             const ZERO: Self = 0;
 
+            #[inline]
             #[allow(clippy::cast_lossless, clippy::cast_sign_loss)]
             fn to_offset(self) -> u128 {
                 // Sign-extend to i128, then reinterpret with the sign
@@ -133,6 +136,7 @@ macro_rules! signed {
                 (self as i128 as u128) ^ SIGN
             }
 
+            #[inline]
             #[allow(
                 clippy::cast_possible_truncation,
                 clippy::cast_possible_wrap
