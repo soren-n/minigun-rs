@@ -593,6 +593,131 @@ mod tests {
         assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
         assert_eq!(fnv1a64(b"foobar"), 0x8594_4171_f739_67e8);
     }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn ref_draw_int<T: crate::integer::Integer>(
+        rng: &mut Rng,
+        lo: T,
+        hi: T,
+    ) -> T {
+        let lower = lo.to_offset();
+        let span = hi.to_offset() - lower;
+        let off = if let Ok(s) = u64::try_from(span) {
+            let v = if s == u64::MAX {
+                rng.next_u64()
+            } else {
+                let range = s + 1;
+                let mut product =
+                    u128::from(rng.next_u64()) * u128::from(range);
+                if (product as u64) < range {
+                    let threshold = range.wrapping_neg() % range;
+                    while (product as u64) < threshold {
+                        product =
+                            u128::from(rng.next_u64()) * u128::from(range);
+                    }
+                }
+                (product >> 64) as u64
+            };
+            u128::from(v)
+        } else if span == u128::MAX {
+            rng.next_u128()
+        } else {
+            let mask = u128::MAX >> span.leading_zeros();
+            loop {
+                let candidate = rng.next_u128() & mask;
+                if candidate <= span {
+                    break candidate;
+                }
+            }
+        };
+        T::from_offset(lower + off)
+    }
+
+    #[test]
+    fn draw_int_matches_128bit_reference_across_all_widths() {
+        use crate::check_with_seed;
+        use crate::generate::{self, tuples};
+        use crate::integer::Integer;
+        use crate::specify::{conj, prop};
+
+        fn check_type<T: Integer>(seed: u64, a: T, b: T) -> bool {
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            let mut r1 = Rng::seed(seed);
+            let mut r2 = Rng::seed(seed);
+            for _ in 0..8 {
+                if r1.draw_int(lo, hi) != ref_draw_int(&mut r2, lo, hi) {
+                    return false;
+                }
+            }
+            r1.state() == r2.state()
+        }
+
+        // Full-range and degenerate edge cases across every Integer width.
+        for seed in [0, 1, 7, 42, u64::MAX] {
+            assert!(check_type(seed, u8::MIN, u8::MAX));
+            assert!(check_type(seed, i8::MIN, i8::MAX));
+            assert!(check_type(seed, u16::MIN, u16::MAX));
+            assert!(check_type(seed, i16::MIN, i16::MAX));
+            assert!(check_type(seed, u32::MIN, u32::MAX));
+            assert!(check_type(seed, i32::MIN, i32::MAX));
+            assert!(check_type(seed, u64::MIN, u64::MAX));
+            assert!(check_type(seed, i64::MIN, i64::MAX));
+            assert!(check_type(seed, usize::MIN, usize::MAX));
+            assert!(check_type(seed, isize::MIN, isize::MAX));
+            assert!(check_type(seed, u128::MIN, u128::MAX));
+            assert!(check_type(seed, i128::MIN, i128::MAX));
+            assert!(check_type(seed, 5i64, 5i64));
+            assert!(check_type(seed, 1u128 << 100, (1u128 << 100) + 10));
+        }
+
+        let spec = conj([
+            prop(
+                "i64 draw_int matches reference",
+                tuples((
+                    generate::ints::<u64>(),
+                    generate::ints::<i64>(),
+                    generate::ints::<i64>(),
+                )),
+                |(s, a, b)| check_type(s, a, b),
+            )
+            .attempts(100)
+            .into(),
+            prop(
+                "u64 draw_int matches reference",
+                tuples((
+                    generate::ints::<u64>(),
+                    generate::ints::<u64>(),
+                    generate::ints::<u64>(),
+                )),
+                |(s, a, b)| check_type(s, a, b),
+            )
+            .attempts(100)
+            .into(),
+            prop(
+                "i128 draw_int matches reference",
+                tuples((
+                    generate::ints::<u64>(),
+                    generate::ints::<i128>(),
+                    generate::ints::<i128>(),
+                )),
+                |(s, a, b)| check_type(s, a, b),
+            )
+            .attempts(80)
+            .into(),
+            prop(
+                "u128 draw_int matches reference",
+                tuples((
+                    generate::ints::<u64>(),
+                    generate::ints::<u128>(),
+                    generate::ints::<u128>(),
+                )),
+                |(s, a, b)| check_type(s, a, b),
+            )
+            .attempts(80)
+            .into(),
+        ]);
+        check_with_seed(spec, 0x3333_0001);
+    }
 }
 
 #[cfg(test)]
