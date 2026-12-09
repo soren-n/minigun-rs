@@ -498,6 +498,7 @@ fn trim_dissection<T: 'static>(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn bench_shrink(cfg: &Config) -> Vec<BenchResult> {
     let mut out = Vec::new();
 
@@ -515,6 +516,26 @@ fn bench_shrink(cfg: &Config) -> Vec<BenchResult> {
             for _ in 0..n {
                 let d = shrink::integer(0i64, 999_999);
                 black_box(trim_dissection(d, |&x| x <= 1_000));
+            }
+        },
+    ));
+
+    // 1b. Float bisection from 999_999.75 down to ~1000.25.
+    let (_, flt_shrinks, flt_evals) =
+        trim_dissection(shrink::floating(0.0f64, 999_999.75), |&x| {
+            x <= 1_000.25
+        });
+    out.push(measure(
+        "shrink",
+        "floats",
+        "runs/s",
+        scale(5_000, cfg.quick),
+        cfg.repeat,
+        Some(format!("steps={flt_shrinks} evals={flt_evals}")),
+        |n| {
+            for _ in 0..n {
+                let d = shrink::floating(0.0f64, 999_999.75);
+                black_box(trim_dissection(d, |&x| x <= 1_000.25));
             }
         },
     ));

@@ -1059,4 +1059,489 @@ mod tests {
             ]
         );
     }
+
+    mod inline_equivalence {
+        use super::super::*;
+        use crate::check_with_seed;
+        use crate::generate::{self, DEFAULT_ALPHABET};
+        use crate::specify::{conj, prop};
+        use crate::testing::first_failing;
+
+        fn ref_integer<T: Integer>(target: T, value: T) -> Dissection<T> {
+            fn node<T: Integer>(
+                target: u128,
+                bound: u128,
+                value: u128,
+                from_target: bool,
+            ) -> Dissection<T> {
+                let target_pending = from_target && value != target;
+                if !target_pending && halfway(bound, value) == bound {
+                    return singleton(T::from_offset(value));
+                }
+                let shrinks = Stream::new(move || {
+                    let mut target_pending = target_pending;
+                    let mut previous = bound;
+                    std::iter::from_fn(move || {
+                        if target_pending {
+                            target_pending = false;
+                            return Some(singleton(T::from_offset(target)));
+                        }
+                        let candidate = halfway(previous, value);
+                        if candidate == previous {
+                            return None;
+                        }
+                        let child = node(target, previous, candidate, false);
+                        previous = candidate;
+                        Some(child)
+                    })
+                });
+                Dissection::new(T::from_offset(value), shrinks)
+            }
+            let target = target.to_offset();
+            node(target, target, value.to_offset(), true)
+        }
+
+        #[allow(clippy::float_cmp)]
+        fn ref_floating<F: Float>(target: F, value: F) -> Dissection<F> {
+            fn node<F: Float>(
+                target: F,
+                bound: F,
+                value: F,
+                from_target: bool,
+            ) -> Dissection<F> {
+                let shrinks = Stream::new(move || {
+                    let mut children: Box<dyn Iterator<Item = Dissection<F>>> =
+                        Box::new(std::iter::empty());
+                    if value == target {
+                        return children;
+                    }
+                    if !value.is_finite() {
+                        return Box::new(std::iter::once(singleton(target)));
+                    }
+                    if from_target {
+                        children = Box::new(std::iter::once(singleton(target)));
+                    }
+                    let mut previous = bound;
+                    let truncated = value.trunc() + F::ZERO;
+                    if truncated != value
+                        && same_side(target, truncated, value)
+                        && closer(target, truncated, value)
+                        && closer(target, bound, truncated)
+                    {
+                        let child = node(target, bound, truncated, false);
+                        children =
+                            Box::new(children.chain(std::iter::once(child)));
+                        previous = truncated;
+                    }
+                    let halving = std::iter::from_fn(move || {
+                        let candidate = previous + (value - previous) / F::TWO;
+                        if candidate == previous
+                            || !closer(target, candidate, value)
+                            || is_close(candidate, value)
+                        {
+                            return None;
+                        }
+                        let child = node(target, previous, candidate, false);
+                        previous = candidate;
+                        Some(child)
+                    });
+                    Box::new(children.chain(halving))
+                });
+                Dissection::new(value, shrinks)
+            }
+            node(target, target, value, true)
+        }
+
+        fn ref_boolean(value: bool) -> Dissection<bool> {
+            if value {
+                prepend(true, singleton(false))
+            } else {
+                singleton(false)
+            }
+        }
+
+        fn ref_string(value: String, min_length: usize) -> Dissection<String> {
+            if value.len() <= min_length {
+                return singleton(value);
+            }
+            let parent: Rc<str> = Rc::from(value.as_str());
+            let shrinks = Stream::new(move || {
+                let chars: Rc<[char]> = parent.chars().collect();
+                let removable = chars.len().saturating_sub(min_length);
+                chunk_removals(chars.len(), removable).map(
+                    move |(start, end)| {
+                        let shrunk: String = chars[..start]
+                            .iter()
+                            .chain(&chars[end..])
+                            .collect();
+                        ref_string(shrunk, min_length)
+                    },
+                )
+            });
+            Dissection::new(value, shrinks)
+        }
+
+        fn same_tree<T: 'static>(
+            a: &Dissection<T>,
+            b: &Dissection<T>,
+            depth: usize,
+            max_children: usize,
+            eq: &impl Fn(&T, &T) -> bool,
+        ) -> bool {
+            if !eq(&a.head, &b.head) {
+                return false;
+            }
+            if depth == 0 {
+                return true;
+            }
+            let ac: Vec<_> = a.shrinks.iter().take(max_children).collect();
+            let bc: Vec<_> = b.shrinks.iter().take(max_children).collect();
+            if ac.len() != bc.len() {
+                return false;
+            }
+            // Re-traverse once to verify Stream re-traversability.
+            let ac2: Vec<_> = a.shrinks.iter().take(max_children).collect();
+            if ac.len() != ac2.len()
+                || !ac.iter().zip(&ac2).all(|(x, y)| eq(&x.head, &y.head))
+            {
+                return false;
+            }
+            ac.iter()
+                .zip(&bc)
+                .all(|(x, y)| same_tree(x, y, depth - 1, max_children, eq))
+        }
+
+        fn assert_int_cases<T: Integer>(cases: &[(T, T)], full_depth: usize) {
+            for &(target, value) in cases {
+                let got = integer(target, value);
+                let expected = ref_integer(target, value);
+                assert!(
+                    same_tree(&got, &expected, full_depth, 32, &|a, b| a == b),
+                    "integer mismatch for target={target:?} value={value:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn integer_shrink_matches_reference_across_widths_and_bounds() {
+            assert_int_cases::<u8>(
+                &[(0, 0), (0, 1), (0, 255), (255, 0), (127, 128), (200, 13)],
+                12,
+            );
+            assert_int_cases::<i8>(
+                &[
+                    (0, 0),
+                    (0, i8::MIN),
+                    (0, i8::MAX),
+                    (i8::MIN, i8::MAX),
+                    (i8::MAX, i8::MIN),
+                    (-1, 1),
+                ],
+                12,
+            );
+            assert_int_cases::<u64>(
+                &[
+                    (0, 0),
+                    (0, 1),
+                    (0, u64::MAX),
+                    (u64::MAX, 0),
+                    (u64::MAX - 1, u64::MAX),
+                    (1 << 63, (1 << 63) - 1),
+                ],
+                3,
+            );
+            assert_int_cases::<i64>(
+                &[
+                    (0, 0),
+                    (0, i64::MIN),
+                    (0, i64::MAX),
+                    (i64::MIN, i64::MAX),
+                    (i64::MAX, i64::MIN),
+                    (-1, 0),
+                ],
+                3,
+            );
+            assert_int_cases::<usize>(
+                &[(0, 0), (0, usize::MAX), (usize::MAX, 0)],
+                3,
+            );
+            assert_int_cases::<isize>(
+                &[(0, isize::MIN), (isize::MIN, isize::MAX)],
+                3,
+            );
+            assert_int_cases::<u128>(
+                &[(0, 0), (0, u128::MAX), (u128::MAX, 0)],
+                2,
+            );
+            assert_int_cases::<i128>(
+                &[
+                    (0, i128::MIN),
+                    (0, i128::MAX),
+                    (i128::MIN, i128::MAX),
+                    (i128::MAX, i128::MIN),
+                ],
+                2,
+            );
+        }
+
+        #[test]
+        fn integer_shrink_random_matches_reference() {
+            let spec = conj([
+                prop(
+                    "i64 shrink tree and bisection equal reference",
+                    generate::tuples((
+                        generate::ints::<i64>(),
+                        generate::ints::<i64>(),
+                    )),
+                    |(t, v)| {
+                        same_tree(
+                            &integer(t, v),
+                            &ref_integer(t, v),
+                            3,
+                            12,
+                            &|a, b| a == b,
+                        ) && first_failing(integer(t, v), |&x| x == v)
+                            == first_failing(ref_integer(t, v), |&x| x == v)
+                    },
+                )
+                .attempts(80)
+                .into(),
+                prop(
+                    "u64 shrink tree and bisection equal reference",
+                    generate::tuples((
+                        generate::ints::<u64>(),
+                        generate::ints::<u64>(),
+                    )),
+                    |(t, v)| {
+                        same_tree(
+                            &integer(t, v),
+                            &ref_integer(t, v),
+                            3,
+                            12,
+                            &|a, b| a == b,
+                        ) && first_failing(integer(t, v), |&x| x == v)
+                            == first_failing(ref_integer(t, v), |&x| x == v)
+                    },
+                )
+                .attempts(80)
+                .into(),
+                prop(
+                    "i16 shrink tree equals reference",
+                    generate::tuples((
+                        generate::ints::<i16>(),
+                        generate::ints::<i16>(),
+                    )),
+                    |(t, v)| {
+                        same_tree(
+                            &integer(t, v),
+                            &ref_integer(t, v),
+                            3,
+                            12,
+                            &|a, b| a == b,
+                        )
+                    },
+                )
+                .attempts(60)
+                .into(),
+                prop(
+                    "i128 shrink tree equals reference",
+                    generate::tuples((
+                        generate::ints::<i128>(),
+                        generate::ints::<i128>(),
+                    )),
+                    |(t, v)| {
+                        same_tree(
+                            &integer(t, v),
+                            &ref_integer(t, v),
+                            2,
+                            10,
+                            &|a, b| a == b,
+                        )
+                    },
+                )
+                .attempts(40)
+                .into(),
+            ]);
+            check_with_seed(spec, 0x1111_0001);
+        }
+
+        #[test]
+        fn float_shrink_matches_reference_bit_for_bit() {
+            let f64_eq = |a: &f64, b: &f64| a.to_bits() == b.to_bits();
+            let f32_eq = |a: &f32, b: &f32| a.to_bits() == b.to_bits();
+
+            let f64_cases = [
+                (0.0, 0.0),
+                (0.0, -0.0),
+                (-0.0, 0.0),
+                (0.0, f64::INFINITY),
+                (0.0, f64::NEG_INFINITY),
+                (1.5, f64::NAN),
+                (1.5, f64::from_bits(0x7ff8_0000_1234_5678)),
+                (f64::NAN, 1.0),
+                (0.0, f64::from_bits(1)),
+                (0.0, f64::MIN_POSITIVE),
+                (-5.0, 3.25),
+                (1.0, -0.5),
+                (5.0, 2.5),
+                (2.5, 1000.0),
+                (1.0, 1.0 + 1e-12),
+                (-1e300, 1e300),
+            ];
+            for (t, v) in f64_cases {
+                assert!(
+                    same_tree(
+                        &floating(t, v),
+                        &ref_floating(t, v),
+                        3,
+                        16,
+                        &f64_eq
+                    ),
+                    "f64 mismatch for target={t:?} ({:#x}) value={v:?} ({:#x})",
+                    t.to_bits(),
+                    v.to_bits()
+                );
+            }
+
+            let f32_cases = [
+                (0.0f32, 0.0),
+                (0.0, -0.0),
+                (-0.0, 0.0),
+                (0.0, f32::INFINITY),
+                (0.0, f32::NEG_INFINITY),
+                (1.5, f32::NAN),
+                (1.5, f32::from_bits(0x7fc0_1234)),
+                (0.0, f32::from_bits(1)),
+                (0.0, f32::MIN_POSITIVE),
+                (-5.0, 3.25),
+                (1.0, -0.5),
+                (2.5, 1000.0),
+                (-1e35, 1e35),
+            ];
+            for (t, v) in f32_cases {
+                assert!(
+                    same_tree(
+                        &floating(t, v),
+                        &ref_floating(t, v),
+                        3,
+                        16,
+                        &f32_eq
+                    ),
+                    "f32 mismatch for target={t:?} ({:#x}) value={v:?} ({:#x})",
+                    t.to_bits(),
+                    v.to_bits()
+                );
+            }
+        }
+
+        #[test]
+        fn float_shrink_random_matches_reference() {
+            let f64_eq = |a: &f64, b: &f64| a.to_bits() == b.to_bits();
+            let f32_eq = |a: &f32, b: &f32| a.to_bits() == b.to_bits();
+            let spec = conj([
+                prop(
+                    "f64 shrink tree equals reference bit-for-bit",
+                    generate::tuples((
+                        generate::floats::<f64>(),
+                        generate::floats::<f64>(),
+                    )),
+                    move |(t, v)| {
+                        same_tree(
+                            &floating(t, v),
+                            &ref_floating(t, v),
+                            2,
+                            12,
+                            &f64_eq,
+                        )
+                    },
+                )
+                .attempts(80)
+                .into(),
+                prop(
+                    "f32 shrink tree equals reference bit-for-bit",
+                    generate::tuples((
+                        generate::floats::<f32>(),
+                        generate::floats::<f32>(),
+                    )),
+                    move |(t, v)| {
+                        same_tree(
+                            &floating(t, v),
+                            &ref_floating(t, v),
+                            2,
+                            12,
+                            &f32_eq,
+                        )
+                    },
+                )
+                .attempts(80)
+                .into(),
+            ]);
+            check_with_seed(spec, 0x1111_0002);
+        }
+
+        #[test]
+        fn boolean_and_string_shrink_match_reference() {
+            for b in [false, true] {
+                assert!(same_tree(
+                    &boolean(b),
+                    &ref_boolean(b),
+                    4,
+                    16,
+                    &|x, y| x == y
+                ));
+            }
+
+            // Explicit edge cases: byte lengths 22/23 (inline boundary),
+            // min_length 255/256, and multi-byte len > min_length >= chars.count().
+            let long_260 = "a".repeat(260);
+            let cases: Vec<(&str, usize)> = vec![
+                ("", 0),
+                ("a", 0),
+                ("a", 1),
+                ("\u{e9}", 1), // 2 bytes, 1 char, min_length=1
+                ("h\u{e9}llo", 0),
+                ("h\u{e9}llo", 4),
+                ("h\u{e9}llo", 5),
+                ("abcdefghijklmnopqrstuv", 0), // 22 bytes
+                ("abcdefghijklmnopqrstuvw", 0), // 23 bytes
+                ("abcdefghijklmnopqrstuv", 22), // 22 bytes, min=22
+                ("abcdefghijklmnopqrstuv", 21), // 22 bytes, min=21
+                ("\u{1f600}\u{1f601}\u{1f602}\u{1f603}\u{1f604}ab", 1), // 22 bytes
+                ("\u{1f600}\u{1f601}\u{1f602}\u{1f603}\u{1f604}abc", 1), // 23 bytes
+                (&long_260, 255),
+                (&long_260, 256),
+            ];
+            for (s, min_len) in cases {
+                assert!(
+                    same_tree(
+                        &string(s.to_string(), min_len),
+                        &ref_string(s.to_string(), min_len),
+                        2,
+                        16,
+                        &|a, b| a == b,
+                    ),
+                    "string mismatch for {s:?} min_length={min_len}"
+                );
+            }
+
+            let spec = prop(
+                "string shrink tree equals reference",
+                generate::tuples((
+                    generate::bounded_strings(0, 36, DEFAULT_ALPHABET),
+                    generate::int_range(0usize, 10),
+                )),
+                |(s, min_len)| {
+                    same_tree(
+                        &string(s.clone(), min_len),
+                        &ref_string(s, min_len),
+                        2,
+                        12,
+                        &|a, b| a == b,
+                    )
+                },
+            )
+            .attempts(60);
+            check_with_seed(spec, 0x1111_0003);
+        }
+    }
 }
