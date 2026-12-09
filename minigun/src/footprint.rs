@@ -1183,4 +1183,77 @@ mod tests {
             vec!["/proj/src/hit.rs"]
         );
     }
+
+    #[test]
+    fn save_handles_bare_filename_overwrite_and_staged_errors() {
+        if std::env::var_os("MINIGUN_TEST_FOOTPRINT_BARE_SAVE").is_some() {
+            let mut fps = BTreeMap::new();
+            fps.insert("p".into(), Footprint::new("m", ["src/a.rs"], "d1"));
+            save(std::path::Path::new("footprints.json"), &fps)
+                .expect("initial save");
+            fps.insert("p2".into(), Footprint::new("m", ["src/b.rs"], "d2"));
+            save(std::path::Path::new("footprints.json"), &fps)
+                .expect("overwrite save");
+            assert_eq!(
+                load(std::path::Path::new("footprints.json")).unwrap(),
+                fps
+            );
+            return;
+        }
+
+        let root = temp_root("save-lockin");
+        fs::create_dir_all(&root).unwrap();
+
+        // Bare relative filename in an isolated working directory.
+        let bare_dir = root.join("bare");
+        fs::create_dir_all(&bare_dir).unwrap();
+        let status = std::process::Command::new(
+            std::env::current_exe().expect("test binary"),
+        )
+        .current_dir(&bare_dir)
+        .env("MINIGUN_TEST_FOOTPRINT_BARE_SAVE", "1")
+        .args([
+            "--exact",
+            "footprint::tests::save_handles_bare_filename_overwrite_and_staged_errors",
+            "--nocapture",
+        ])
+        .status()
+        .expect("spawn child");
+        assert!(status.success(), "bare filename child test failed");
+        let entries: Vec<_> = fs::read_dir(&bare_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["footprints.json"]);
+
+        // CreateDir failure: parent path is an existing regular file.
+        let file_as_dir = root.join("not-a-dir");
+        fs::write(&file_as_dir, "x").unwrap();
+        let err = save(&file_as_dir.join("fp.json"), &BTreeMap::new())
+            .expect_err("parent is a file");
+        assert!(
+            err.message().starts_with("Could not create directory "),
+            "{err}"
+        );
+
+        // Rename failure: destination path is a non-empty directory; temp file
+        // must be cleaned up.
+        let rename_dir = root.join("rename-fail");
+        let dest_dir = rename_dir.join("fp.json");
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(dest_dir.join("keep"), "x").unwrap();
+        let err = save(&dest_dir, &BTreeMap::new()).expect_err("dest is a dir");
+        assert!(
+            err.message()
+                .starts_with("Could not replace footprints file "),
+            "{err}"
+        );
+        let remaining: Vec<_> = fs::read_dir(&rename_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining, vec!["fp.json"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

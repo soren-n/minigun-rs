@@ -762,4 +762,66 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn save_overwrites_cleanly_and_cleans_temp_on_failure() {
+        let base = std::env::temp_dir()
+            .join("minigun-unit")
+            .join(format!("save-lockin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("base");
+
+        // Nested creation and overwrite.
+        let nested = base.join("a/b/spec.json");
+        let first = [Regression::new(
+            "p",
+            1,
+            0,
+            texts(&[("x", "1")]),
+            texts(&[("x", "1")]),
+            None,
+        )];
+        let second = [Regression::new(
+            "p",
+            2,
+            1,
+            texts(&[("x", "2")]),
+            texts(&[("x", "2")]),
+            None,
+        )];
+        save(&nested, &first).expect("initial nested save");
+        assert_eq!(super::load(&nested).unwrap(), first);
+        save(&nested, &second).expect("overwrite nested save");
+        assert_eq!(super::load(&nested).unwrap(), second);
+
+        // CreateDir failure: parent is a regular file.
+        let file_as_dir = base.join("file-parent");
+        std::fs::write(&file_as_dir, "x").unwrap();
+        let err = save(&file_as_dir.join("spec.json"), &first)
+            .expect_err("parent is a file");
+        assert!(
+            err.message()
+                .starts_with("Cannot write the regressions file "),
+            "{err}"
+        );
+
+        // Rename failure: target is a non-empty directory; temp file removed.
+        let rename_dir = base.join("rename-fail");
+        let target_dir = rename_dir.join("spec.json");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::write(target_dir.join("keep"), "x").unwrap();
+        let err = save(&target_dir, &first).expect_err("target is a dir");
+        assert!(
+            err.message()
+                .starts_with("Cannot write the regressions file "),
+            "{err}"
+        );
+        let remaining: Vec<_> = std::fs::read_dir(&rename_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(remaining, vec!["spec.json"]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
