@@ -26,7 +26,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::json::{self, Json};
+use crate::json::{self, Json, get, keys};
 
 /// The format tag of a footprints file.
 pub const FORMAT: &str = "minigun-footprints";
@@ -409,14 +409,6 @@ where
         buf.push(0x1e);
     }
     sha256_hex(&buf)
-}
-
-fn keys(entries: &[(String, Json)]) -> BTreeSet<&str> {
-    entries.iter().map(|(k, _)| k.as_str()).collect()
-}
-
-fn get<'a>(entries: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
-    entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
 /// Load a footprints file; a missing file returns an empty map.

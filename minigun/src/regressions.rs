@@ -36,7 +36,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crate::json::{self, Json, float_text};
+use crate::json::{self, Json, float_text, get, keys};
 
 /// The format tag of a regressions file.
 pub const FORMAT: &str = "minigun-regressions";
@@ -172,14 +172,6 @@ fn texts(value: &Json) -> Option<Vec<(String, String)>> {
             _ => None,
         })
         .collect()
-}
-
-fn keys(entries: &[(String, Json)]) -> BTreeSet<&str> {
-    entries.iter().map(|(key, _)| key.as_str()).collect()
-}
-
-fn get<'a>(entries: &'a [(String, Json)], key: &str) -> Option<&'a Json> {
-    entries.iter().find(|(name, _)| name == key).map(|(_, v)| v)
 }
 
 /// A JSON value as Python's `repr` writes the value `json.loads` reads

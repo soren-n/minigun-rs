@@ -1726,36 +1726,6 @@ mod tests {
         assert_eq!(rounded(2.5e-7, 6), 0.0);
     }
 
-    /// The text a JSON string literal holds, for the escapes
-    /// `write_string` writes.
-    fn read_string(literal: &str) -> Option<String> {
-        let inner = literal.strip_prefix('"')?.strip_suffix('"')?;
-        let mut units = Vec::new();
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c != '\\' {
-                units.extend(c.encode_utf16(&mut [0; 2]).iter());
-                continue;
-            }
-            let unit = match chars.next()? {
-                '"' => '"' as u16,
-                '\\' => '\\' as u16,
-                'n' => '\n' as u16,
-                'r' => '\r' as u16,
-                't' => '\t' as u16,
-                'b' => 8,
-                'f' => 12,
-                'u' => {
-                    let hex: String = chars.by_ref().take(4).collect();
-                    u16::from_str_radix(&hex, 16).ok()?
-                }
-                _ => return None,
-            };
-            units.push(unit);
-        }
-        String::from_utf16(&units).ok()
-    }
-
     #[test]
     fn json_strings_are_ascii_and_read_back() {
         crate::check(crate::prop(
@@ -1767,7 +1737,7 @@ mod tests {
                 let mut literal = String::new();
                 write_string(&mut literal, &text);
                 literal.chars().all(|c| (' '..='~').contains(&c))
-                    && read_string(&literal) == Some(text)
+                    && crate::json::parse(&literal) == Ok(Json::Str(text))
             },
         ));
     }

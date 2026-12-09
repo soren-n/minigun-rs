@@ -2,6 +2,7 @@
 //! values whose objects keep their keys in order, written as Python's
 //! `json.dumps(value, indent=2)` writes them, and read back strictly.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 /// A JSON value, its objects' keys in the order given.
@@ -26,7 +27,6 @@ impl Json {
 
     /// A signed integer: non-negative values as [`Json::Int`], negative ones
     /// as [`Json::BigInt`] (matching how [`parse`] reads them back).
-    #[allow(dead_code)] // Used by wire serialization (phase 9).
     pub(crate) fn signed(value: i64) -> Json {
         u64::try_from(value)
             .map_or_else(|_| Json::BigInt(value.to_string()), Json::Int)
@@ -35,50 +35,10 @@ impl Json {
     /// The value as a single-line JSON string with no extra whitespace or
     /// embedded newlines, suitable for line-delimited IPC frames. Floats must
     /// be finite to produce RFC 8259 JSON readable by [`parse`].
-    #[allow(dead_code)] // Used by wire serialization (phase 9).
     pub(crate) fn compact(&self) -> String {
         let mut text = String::new();
-        self.write_compact(&mut text);
+        self.write_formatted(&mut text, None);
         text
-    }
-
-    /// Write the value compactly on a single line.
-    #[allow(dead_code)] // Used by wire serialization (phase 9).
-    fn write_compact(&self, out: &mut String) {
-        match self {
-            Json::Null => out.push_str("null"),
-            Json::Bool(value) => {
-                out.push_str(if *value { "true" } else { "false" });
-            }
-            Json::BigInt(text) => out.push_str(text),
-            Json::Int(value) => {
-                let _ = write!(out, "{value}");
-            }
-            Json::Float(value) => out.push_str(&float_text(*value)),
-            Json::Str(text) => write_string(out, text),
-            Json::Array(items) => {
-                out.push('[');
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    item.write_compact(out);
-                }
-                out.push(']');
-            }
-            Json::Object(entries) => {
-                out.push('{');
-                for (index, (key, value)) in entries.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    write_string(out, key);
-                    out.push(':');
-                    value.write_compact(out);
-                }
-                out.push('}');
-            }
-        }
     }
 
     /// The value written as a document: as Python's
@@ -93,6 +53,12 @@ impl Json {
     /// Write the value as Python's `json.dumps(value, indent=2)` does,
     /// at nesting `depth`.
     pub(crate) fn write(&self, out: &mut String, depth: usize) {
+        self.write_formatted(out, Some(depth));
+    }
+
+    /// Write the value either compactly (`depth = None`) or indented at
+    /// `depth = Some(d)`, keeping scalar encoding identical between both.
+    fn write_formatted(&self, out: &mut String, depth: Option<usize>) {
         match self {
             Json::Null => out.push_str("null"),
             Json::Bool(value) => {
@@ -108,32 +74,58 @@ impl Json {
             Json::Object(entries) if entries.is_empty() => out.push_str("{}"),
             Json::Array(items) => {
                 out.push('[');
+                let child_depth = depth.map(|d| d + 1);
                 for (index, item) in items.iter().enumerate() {
                     if index > 0 {
                         out.push(',');
                     }
-                    newline(out, depth + 1);
-                    item.write(out, depth + 1);
+                    if let Some(d) = child_depth {
+                        newline(out, d);
+                    }
+                    item.write_formatted(out, child_depth);
                 }
-                newline(out, depth);
+                if let Some(d) = depth {
+                    newline(out, d);
+                }
                 out.push(']');
             }
             Json::Object(entries) => {
                 out.push('{');
+                let child_depth = depth.map(|d| d + 1);
                 for (index, (key, value)) in entries.iter().enumerate() {
                     if index > 0 {
                         out.push(',');
                     }
-                    newline(out, depth + 1);
+                    if let Some(d) = child_depth {
+                        newline(out, d);
+                    }
                     write_string(out, key);
-                    out.push_str(": ");
-                    value.write(out, depth + 1);
+                    out.push_str(if depth.is_some() { ": " } else { ":" });
+                    value.write_formatted(out, child_depth);
                 }
-                newline(out, depth);
+                if let Some(d) = depth {
+                    newline(out, d);
+                }
                 out.push('}');
             }
         }
     }
+}
+
+/// The distinct keys of a JSON object's entries.
+pub(crate) fn keys(entries: &[(String, Json)]) -> BTreeSet<&str> {
+    entries.iter().map(|(key, _)| key.as_str()).collect()
+}
+
+/// Look up the first value for `key` in a JSON object's entries.
+pub(crate) fn get<'a>(
+    entries: &'a [(String, Json)],
+    key: &str,
+) -> Option<&'a Json> {
+    entries
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value)
 }
 
 fn newline(out: &mut String, depth: usize) {
@@ -640,5 +632,25 @@ mod tests {
             parse(" \"\\ud83d\\ude00\\/\\b\" "),
             Ok(Json::Str("\u{1f600}/\u{8}".to_string()))
         );
+    }
+
+    #[test]
+    fn object_helpers_lookup_and_list_keys() {
+        let empty: Vec<(String, Json)> = Vec::new();
+        assert!(super::keys(&empty).is_empty());
+        assert_eq!(super::get(&empty, "a"), None);
+
+        let entries = vec![
+            ("a".into(), Json::Int(1)),
+            ("b".into(), Json::Bool(true)),
+            ("a".into(), Json::Int(2)),
+        ];
+        assert_eq!(
+            super::keys(&entries),
+            std::collections::BTreeSet::from(["a", "b"])
+        );
+        assert_eq!(super::get(&entries, "a"), Some(&Json::Int(1)));
+        assert_eq!(super::get(&entries, "b"), Some(&Json::Bool(true)));
+        assert_eq!(super::get(&entries, "c"), None);
     }
 }

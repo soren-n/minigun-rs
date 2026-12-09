@@ -33,11 +33,7 @@ pub(crate) fn field<'a>(
     entries: &'a [(String, Json)],
     key: &str,
 ) -> Result<&'a Json, String> {
-    entries
-        .iter()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value)
-        .ok_or_else(|| format!("missing field \"{key}\""))
+    json::get(entries, key).ok_or_else(|| format!("missing field \"{key}\""))
 }
 
 pub(crate) fn as_str(value: &Json) -> Result<&str, String> {
