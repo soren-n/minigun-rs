@@ -498,7 +498,7 @@ fn capture(info: &PanicHookInfo<'_>) -> bool {
 }
 
 /// The text of a panic payload: the message of `panic!` and friends.
-fn payload_message(payload: &(dyn Any + Send)) -> String {
+pub(crate) fn payload_message(payload: &(dyn Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         (*message).to_string()
     } else if let Some(message) = payload.downcast_ref::<String>() {

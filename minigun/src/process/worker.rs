@@ -100,14 +100,6 @@ pub(crate) fn run_worker(modules: &[Module], addr: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(ToString::to_string)
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "Box<dyn Any>".to_string())
-}
-
 fn send_event(writer: &Mutex<Stream>, event: &SearchEvent<'_>) {
     let mut stream = writer
         .lock()
@@ -159,7 +151,10 @@ fn find_prop<'a>(
         return Err(format!("module '{module_name}' is not declared"));
     };
     let spec = panic::catch_unwind(AssertUnwindSafe(build)).map_err(|p| {
-        format!("its module's spec() panicked: {}", panic_text(&*p))
+        format!(
+            "its module's spec() panicked: {}",
+            crate::search::payload_message(&*p)
+        )
     })?;
     let spec = storage.insert(spec);
     specify::collect(spec)
@@ -275,7 +270,7 @@ fn execute_run(
         Err(payload) => {
             let why = format!(
                 "it panicked outside its law: {}",
-                panic_text(&*payload)
+                crate::search::payload_message(&*payload)
             );
             let _ = write_error(&mut *stream, &why);
         }
@@ -334,7 +329,7 @@ fn execute_shrink(
         Err(payload) => {
             let why = format!(
                 "it panicked while shrinking: {}",
-                panic_text(&*payload)
+                crate::search::payload_message(&*payload)
             );
             let _ = write_error(&mut *stream, &why);
         }

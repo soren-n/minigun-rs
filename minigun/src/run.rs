@@ -1035,15 +1035,8 @@ fn build(modules: &[Module]) -> Vec<(&'static str, Result<Spec, String>)> {
     modules
         .iter()
         .map(|&(name, spec)| {
-            let built = panic::catch_unwind(AssertUnwindSafe(spec)).map_err(
-                |payload| {
-                    payload
-                        .downcast_ref::<&str>()
-                        .map(ToString::to_string)
-                        .or_else(|| payload.downcast_ref::<String>().cloned())
-                        .unwrap_or_else(|| "Box<dyn Any>".to_string())
-                },
-            );
+            let built = panic::catch_unwind(AssertUnwindSafe(spec))
+                .map_err(|payload| crate::search::payload_message(&*payload));
             (name, built)
         })
         .collect()

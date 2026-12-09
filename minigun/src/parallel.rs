@@ -87,15 +87,6 @@ fn failed(entry: &Entry, why: &str) -> Outcome {
     }
 }
 
-/// The text of a panic's payload.
-fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
-    payload
-        .downcast_ref::<&str>()
-        .map(ToString::to_string)
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "Box<dyn Any>".to_string())
-}
-
 /// Evaluate `task` on the current thread, with its module's specification
 /// as built here, sending what it finds.
 fn run_task(
@@ -133,8 +124,10 @@ fn run_task(
         )
     }));
     outcome.unwrap_or_else(|payload| {
-        let why =
-            format!("it panicked outside its law: {}", panic_text(&*payload));
+        let why = format!(
+            "it panicked outside its law: {}",
+            crate::search::payload_message(&*payload)
+        );
         failed(entry, &why)
     })
 }
@@ -157,8 +150,9 @@ fn work(
             while let Ok(task) = tasks.recv() {
                 let spec =
                     built.entry(task.entry.module).or_insert_with(|| {
-                        panic::catch_unwind(task.entry.build)
-                            .map_err(|payload| panic_text(&*payload))
+                        panic::catch_unwind(task.entry.build).map_err(
+                            |payload| crate::search::payload_message(&*payload),
+                        )
                     });
                 let outcome = run_task(seed, &task, spec, events);
                 let paths = fixture::detach();
