@@ -89,7 +89,7 @@ impl std::error::Error for RegressionsError {}
 
 /// A recorded failing draw.
 ///
-/// Fields may be added in any 0.x release: outside minigun, build one
+/// Fields may be added in future minor releases: outside minigun, build one
 /// with [`Regression::new`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]

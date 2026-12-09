@@ -128,7 +128,7 @@ fn combine_agrees(results: Vec<bool>, outer: bool, inner: bool) -> bool {
         let index: usize = desc[1..].parse().expect("p{index}");
         results[index] != negations[index]
     };
-    let truth = combine(&spec, &holds);
+    let truth = combine(&spec, holds);
     let model = if outer {
         (0..results.len()).any(|index| holds(&format!("p{index}")))
     } else {
@@ -154,7 +154,7 @@ fn select_keeps_negation(negated: Vec<bool>, kept: Vec<bool>) -> bool {
         .iter()
         .map(|(p, n)| (p.desc().to_string(), *n))
         .collect();
-    match select(&spec, &keep) {
+    match select(&spec, keep) {
         None => before.iter().all(|(desc, _)| {
             !kept
                 .get(desc[1..].parse::<usize>().unwrap())
@@ -465,7 +465,7 @@ fn first_arguments_drawn(seed: u64, count: usize, filtered: bool) -> bool {
     });
     let allowance = Allowance::new(EXAMPLE_DRAWS_PER_VALUE * count);
     let _ = evaluate_property(seed, &property, false, &allowance, None);
-    let Ok(examples) = first_arguments(&property, seed, count) else {
+    let Ok(examples) = first_arguments(&property, count, seed) else {
         return false;
     };
     let called = called.borrow();
@@ -507,7 +507,7 @@ fn first_arguments_named(seed: u64) -> bool {
         Some(&mut on_found),
     );
     let (Some(announced), Ok(examples)) =
-        (announced, first_arguments(property, seed, 1))
+        (announced, first_arguments(property, 1, seed))
     else {
         return false;
     };
@@ -721,9 +721,9 @@ fn prop_allowance_outcome_and_negation(seed: u64, n: usize) -> bool {
     let outcome_ok = o.evaluations() == 0;
 
     // first_arguments(count == 0) and high-discard SpecificationError.
-    let zero_args = first_arguments(&p, seed, 0) == Ok(Vec::new());
+    let zero_args = first_arguments(&p, 0, seed) == Ok(Vec::new());
     let never_p = prop("never", constant(0u8).filter(|_| false), |_| true);
-    let err_args = match first_arguments(&never_p, seed, 1) {
+    let err_args = match first_arguments(&never_p, 1, seed) {
         Err(e) => {
             let _: &dyn std::error::Error = &e;
             !e.message().is_empty() && e.to_string() == e.message()
@@ -792,7 +792,7 @@ fn prop_allowance_outcome_and_negation(seed: u64, n: usize) -> bool {
 /// discards nothing, so the attempt's draw is its `attempt`-th example.
 fn drawn_by(prop: &Prop, seed: u64, attempt: usize) -> Vec<(String, String)> {
     let examples =
-        first_arguments(prop, seed, attempt + 1).expect("nothing discarded");
+        first_arguments(prop, attempt + 1, seed).expect("nothing discarded");
     let example = &examples[attempt];
     if example.arguments.is_empty() {
         vec![("_0".to_string(), example.args.clone())]
@@ -1087,7 +1087,7 @@ fn stale_error_first(seed: u64, attempt: usize) -> bool {
 )]
 fn replays_in_order(seed: u64, other: u64) -> bool {
     let prop = sevens();
-    let examples = first_arguments(&prop, seed, 200).expect("no discards");
+    let examples = first_arguments(&prop, 200, seed).expect("no discards");
     let fails = |k: &usize| {
         examples[*k].args.parse::<u32>().expect("a number") % 7 == 3
     };

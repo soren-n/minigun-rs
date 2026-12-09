@@ -626,9 +626,6 @@ pub fn collect(spec: &Spec) -> Vec<&Prop> {
 
 /// The properties of a specification in evaluation order, each with
 /// whether it is evaluated under negation.
-///
-/// One of the runner's internals, public for tools built on minigun:
-/// it may change in any 0.x release.
 #[must_use]
 pub fn leaves(spec: &Spec) -> Vec<(&Prop, bool)> {
     fn visit<'a>(
@@ -656,11 +653,8 @@ pub fn leaves(spec: &Spec) -> Vec<(&Prop, bool)> {
 ///
 /// Under negation a conjunction holds when any of its terms holds (De
 /// Morgan), every term's outcome having already applied the negation.
-///
-/// One of the runner's internals, public for tools built on minigun:
-/// it may change in any 0.x release.
 #[must_use]
-pub fn combine(spec: &Spec, holds: &impl Fn(&str) -> bool) -> bool {
+pub fn combine(spec: &Spec, holds: impl Fn(&str) -> bool) -> bool {
     fn visit(
         spec: &Spec,
         negated: bool,
@@ -683,7 +677,7 @@ pub fn combine(spec: &Spec, holds: &impl Fn(&str) -> bool) -> bool {
             }
         }
     }
-    visit(spec, false, holds)
+    visit(spec, false, &holds)
 }
 
 /// The part of a specification made of the properties `keep` keeps.
@@ -692,22 +686,22 @@ pub fn combine(spec: &Spec, holds: &impl Fn(&str) -> bool) -> bool {
 /// each is evaluated under the same negation as in the whole
 /// specification; a conjunction holds or fails over its kept terms only.
 /// `None` when no property is kept.
-///
-/// One of the runner's internals, public for tools built on minigun:
-/// it may change in any 0.x release.
 #[must_use]
-pub fn select(spec: &Spec, keep: &impl Fn(&Prop) -> bool) -> Option<Spec> {
-    match spec {
-        Spec::Prop(prop) => keep(prop).then(|| spec.clone()),
-        Spec::Neg(term) => {
-            select(term, keep).map(|kept| Spec::Neg(Box::new(kept)))
-        }
-        Spec::Conj(terms) => {
-            let kept: Vec<Spec> =
-                terms.iter().filter_map(|term| select(term, keep)).collect();
-            (!kept.is_empty()).then_some(Spec::Conj(kept))
+pub fn select(spec: &Spec, keep: impl Fn(&Prop) -> bool) -> Option<Spec> {
+    fn visit(spec: &Spec, keep: &impl Fn(&Prop) -> bool) -> Option<Spec> {
+        match spec {
+            Spec::Prop(prop) => keep(prop).then(|| spec.clone()),
+            Spec::Neg(term) => {
+                visit(term, keep).map(|kept| Spec::Neg(Box::new(kept)))
+            }
+            Spec::Conj(terms) => {
+                let kept: Vec<Spec> =
+                    terms.iter().filter_map(|term| visit(term, keep)).collect();
+                (!kept.is_empty()).then_some(Spec::Conj(kept))
+            }
         }
     }
+    visit(spec, &keep)
 }
 
 /// A specification cannot be evaluated as written.
@@ -744,9 +738,6 @@ impl std::error::Error for SpecificationError {}
 /// # Errors
 ///
 /// A [`SpecificationError`] naming the first duplicate description.
-///
-/// One of the runner's internals, public for tools built on minigun:
-/// it may change in any 0.x release.
 pub fn check_unique(spec: &Spec) -> Result<(), SpecificationError> {
     let mut seen = BTreeSet::new();
     for prop in collect(spec) {
@@ -767,7 +758,7 @@ pub const MAX_DISCARD_RATIO: f64 = 0.9;
 
 /// What a property may spend: build it with [`Allowance::new`].
 ///
-/// Fields may be added in any 0.x release, so it cannot be built field
+/// Fields may be added in future minor releases, so it cannot be built field
 /// by field outside minigun.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -787,7 +778,7 @@ pub struct Allowance {
 /// The outcome of evaluating one property.
 ///
 /// Plain data, so it can cross threads and be serialized. Fields may be
-/// added in any 0.x release, so outside minigun it cannot be built field
+/// added in future minor releases, so outside minigun it cannot be built field
 /// by field: start from [`Outcome::new`] and set the fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -829,7 +820,7 @@ pub struct Outcome {
 /// A failing draw recorded by an earlier run, for a property to replay
 /// before its own attempts (see [`evaluate_recorded`]).
 ///
-/// Fields may be added in any 0.x release: outside minigun, build one
+/// Fields may be added in future minor releases: outside minigun, build one
 /// with [`Recorded::new`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -946,7 +937,7 @@ pub struct Example {
 /// use minigun::specify::{first_arguments, prop};
 ///
 /// let small = prop("small", int_range(0, 9), |x: i32| x < 10);
-/// let examples = first_arguments(&small, 42, 3).unwrap();
+/// let examples = first_arguments(&small, 3, 42).unwrap();
 /// assert_eq!(examples.len(), 3);
 /// assert!(examples.iter().all(|example| example.args.len() == 1));
 /// ```
@@ -958,8 +949,8 @@ pub struct Example {
 /// [`EXAMPLE_DRAWS_PER_VALUE`]` * count` draws.
 pub fn first_arguments(
     prop: &Prop,
-    seed: u64,
     count: usize,
+    seed: u64,
 ) -> Result<Vec<Example>, SpecificationError> {
     let mut rng = property_rng(seed, &prop.desc);
     let draws = EXAMPLE_DRAWS_PER_VALUE.saturating_mul(count);
@@ -983,9 +974,6 @@ pub fn first_arguments(
 
 /// The random source of the property described by `desc` in a run seeded
 /// with `seed`: [`Rng::for_property`], which is stable.
-///
-/// One of the runner's internals, public for tools built on minigun:
-/// it may change in any 0.x release.
 #[must_use]
 pub fn property_rng(seed: u64, desc: &str) -> Rng {
     Rng::for_property(seed, desc)
@@ -1029,9 +1017,6 @@ pub fn coverage_upper_bound(hits: usize, evaluations: usize) -> f64 {
 /// # Panics
 ///
 /// When a covered label's count in `labels` exceeds `evaluations`.
-///
-/// One of the runner's internals, public for tools built on minigun:
-/// it may change in any 0.x release.
 #[must_use]
 pub fn coverage_shortfalls<'a>(
     labels: &BTreeMap<String, usize>,
@@ -1160,9 +1145,6 @@ fn judge(desc: &str, search: &Search, negated: bool) -> (bool, Option<String>) {
 /// `on_found` is called when a counterexample is found that makes the
 /// property fail, before it is shrunk; never under negation, where a
 /// counterexample is what the property expects.
-///
-/// One of the runner's internals, public for tools built on minigun:
-/// it may change in any 0.x release.
 #[must_use]
 pub fn evaluate_property(
     seed: u64,
@@ -1245,9 +1227,6 @@ pub(crate) fn evaluate_with_progress(
 /// the recorded seed ([`CounterExample::seed`]), and no attempt is made;
 /// `on_found` is called with it, the seed set. A recorded attempt index
 /// is drawn up to, so a huge one takes as long.
-///
-/// One of the runner's internals, public for tools built on minigun:
-/// it may change in any 0.x release.
 #[must_use]
 pub fn evaluate_recorded(
     seed: u64,
@@ -1339,7 +1318,7 @@ pub fn evaluate(
         held.insert(prop.desc.clone(), outcome.holds);
         observer.on_outcome(&outcome);
     }
-    Ok(combine(spec, &|desc| held[desc]))
+    Ok(combine(spec, |desc| held[desc]))
 }
 
 #[cfg(test)]
@@ -1413,21 +1392,21 @@ mod tests {
         let spec = neg(crate::conj![named("a"), named("b")]);
         // Each outcome already applied the negation: the negated
         // conjunction holds when any negated term holds.
-        assert!(combine(&spec, &|desc| desc == "a"));
-        assert!(!combine(&spec, &|_| false));
+        assert!(combine(&spec, |desc| desc == "a"));
+        assert!(!combine(&spec, |_| false));
         let spec = crate::conj![named("a"), named("b")];
-        assert!(!combine(&spec, &|desc| desc == "a"));
-        assert!(combine(&spec, &|_| true));
-        assert!(combine(&conj([]), &|_| false));
+        assert!(!combine(&spec, |desc| desc == "a"));
+        assert!(combine(&spec, |_| true));
+        assert!(combine(&conj([]), |_| false));
     }
 
     #[test]
     fn select_keeps_negations_around_kept_properties() {
         let spec =
             crate::conj![named("a"), neg(crate::conj![named("b"), named("c")])];
-        let kept = select(&spec, &|prop| prop.desc() != "b").unwrap();
+        let kept = select(&spec, |prop| prop.desc() != "b").unwrap();
         assert_eq!(descs(&kept), [("a".into(), false), ("c".into(), true)]);
-        assert!(select(&spec, &|_| false).is_none());
+        assert!(select(&spec, |_| false).is_none());
     }
 
     #[test]

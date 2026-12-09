@@ -43,6 +43,6 @@ and an [`Allowance`](crate::specify::Allowance)'s shrink deadline
 bounds the shrinking. `evaluate` returns a
 [`SpecificationError`](crate::specify::SpecificationError) for a
 description used twice, before anything runs.
-[`first_arguments(prop, seed, n)`](crate::specify::first_arguments) gives
+[`first_arguments(prop, n, seed)`](crate::specify::first_arguments) gives
 the arguments of a property's first `n` attempts in a run with a seed,
 as `--examples` prints them:

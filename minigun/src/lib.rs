@@ -54,6 +54,11 @@
 //!   `utc_datetimes`) and [`Generate`] impls for `chrono::NaiveDate`,
 //!   `NaiveDateTime`, and `DateTime<Utc>`.
 //!
+//! Optional feature crates (`rand_core`, `arbitrary`, `jiff`, `chrono`) are
+//! public dependencies when enabled; their semver compatibility follows the
+//! respective upstream crate (including 0.x ecosystem crates such as
+//! `rand_core` and `chrono`).
+//!
 //! A test target that runs properties declares `harness = false` and
 //! takes its `main` from [`main!`]:
 //!

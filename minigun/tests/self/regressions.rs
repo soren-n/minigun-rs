@@ -435,7 +435,7 @@ fn check_replays(seed: u64, attempt: usize) -> bool {
     let scratch = Scratch::new();
     let path = module_file(&scratch.0, "check");
     let holds = prop("holds", int_range(0u32, 1000), |_: u32| true);
-    let examples = first_arguments(&holds, seed, attempt + 1).expect("drawn");
+    let examples = first_arguments(&holds, attempt + 1, seed).expect("drawn");
     let drawn = vec![("_0".to_string(), examples[attempt].args.clone())];
     let entry =
         Regression::new("holds", seed, attempt, drawn, Vec::new(), None);
@@ -513,7 +513,7 @@ fn programs_replay(seed: u64) -> bool {
         return false;
     };
     // The draw as recorded: the attempt's arguments before shrinking.
-    let drawn = first_arguments(&bags, seed, example.attempt + 1)
+    let drawn = first_arguments(&bags, example.attempt + 1, seed)
         .expect("programs never discard");
     let recorded = Recorded::new(
         seed,

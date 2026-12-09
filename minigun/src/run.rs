@@ -1063,12 +1063,12 @@ fn check_run_unique(specs: &[Spec]) -> Result<(), SpecificationError> {
 /// as broken and fails the run; so do duplicate descriptions, before any
 /// property runs. Argument errors exit with code 2.
 pub fn main(modules: &[Module], default_budget: f64) -> ExitCode {
-    main_with(modules, default_budget, None)
+    main_with_options(modules, default_budget, &MainOptions::new())
 }
 
 /// Options for [`main_with_options`], the harness behind [`main!`](crate::main!).
 ///
-/// Fields may be added in any 0.x release: build one with
+/// Fields may be added in future minor releases: build one with
 /// [`MainOptions::new`] and its setters.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
@@ -1120,32 +1120,10 @@ impl MainOptions {
     }
 }
 
-/// [`main`], with the regressions directory `regressions` unless
-/// `--regressions` gives another; the `main` of [`main!`](crate::main!).
-/// A relative directory is relative to the current directory, the
-/// package's root under `cargo test` and cargo-nextest.
-///
-/// # Panics
-///
-/// When `regressions` is empty.
-pub fn main_with(
-    modules: &[Module],
-    default_budget: f64,
-    regressions: Option<&str>,
-) -> ExitCode {
-    assert!(
-        regressions != Some(""),
-        "main!'s regressions expects a directory, got an empty one"
-    );
-    let mut options = MainOptions::new();
-    if let Some(dir) = regressions {
-        options = options.regressions(dir);
-    }
-    main_with_options(modules, default_budget, &options)
-}
-
 /// [`main`], with default [`MainOptions`] (regressions directory, process
-/// isolation, and per-attempt timeout).
+/// isolation, and per-attempt timeout); the `main` of [`main!`](crate::main!).
+/// A relative regressions directory is relative to the current directory, the
+/// package's root under `cargo test` and cargo-nextest.
 ///
 /// # Panics
 ///
@@ -1394,7 +1372,7 @@ fn select_properties<'a>(
         specs
             .into_iter()
             .filter_map(|(name, spec)| {
-                Some((name, specify::select(&spec, &|prop| keep(prop))?))
+                Some((name, specify::select(&spec, |prop| keep(prop))?))
             })
             .collect()
     };
@@ -1525,7 +1503,7 @@ fn show_examples_scoped(
     let mut shown = Vec::new();
     for (name, spec) in &specs {
         for prop in specify::collect(spec) {
-            match specify::first_arguments(prop, seed, count) {
+            match specify::first_arguments(prop, count, seed) {
                 Ok(examples) => shown.push((*name, prop.desc(), examples)),
                 Err(error) => return fail(vec![error.to_string()], out),
             }
@@ -1861,7 +1839,7 @@ fn prepare_footprints<'a>(
         .filter_map(|(name, spec)| {
             Some((
                 name,
-                specify::select(&spec, &|prop| {
+                specify::select(&spec, |prop| {
                     selection.selected.contains(prop.desc())
                 })?,
             ))
@@ -2174,7 +2152,7 @@ const EMPTY_REGRESSIONS: &str =
 /// assert_eq!(options.seed, Some(42));
 /// ```
 ///
-/// Fields may be added in any 0.x release: build one with
+/// Fields may be added in future minor releases: build one with
 /// [`CheckOptions::new`] and its setters.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -2221,10 +2199,10 @@ impl CheckOptions {
     ///
     /// When `file` is empty.
     #[must_use]
-    pub fn regressions(mut self, file: impl Into<PathBuf>) -> CheckOptions {
-        let file = file.into();
+    pub fn regressions(mut self, file: impl AsRef<Path>) -> CheckOptions {
+        let file = file.as_ref();
         assert!(!file.as_os_str().is_empty(), "{EMPTY_REGRESSIONS}");
-        self.regressions = Some(file);
+        self.regressions = Some(file.to_path_buf());
         self
     }
 }
@@ -2864,7 +2842,9 @@ mod tests {
         expected = "main!'s regressions expects a directory, got an empty one"
     )]
     fn main_refuses_an_empty_regressions_directory() {
-        let _ = super::main_with(&[], 1.0, Some(""));
+        let mut opts = super::MainOptions::new();
+        opts.regressions = Some(std::path::PathBuf::new());
+        let _ = super::main_with_options(&[], 1.0, &opts);
     }
 
     #[test]
@@ -3804,8 +3784,8 @@ mod tests {
         assert!(shown, "{text}");
         let first = crate::specify::first_arguments(
             crate::specify::collect(&named())[0],
-            5,
             2,
+            5,
         )
         .unwrap();
         assert!(

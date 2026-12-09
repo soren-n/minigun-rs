@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use minigun::generate::{
     bools, bounded_strings, choice, constant, float_range, int_range,
 };
-use minigun::run::{MainOptions, main_with, main_with_options};
+use minigun::run::{MainOptions, main_with_options};
 use minigun::{
     CheckOptions, Spec, check, check_with, check_with_seed, conj, prop,
 };
@@ -98,8 +98,10 @@ fn main_options_contract(dir: String, processes: bool, timeout: f64) -> bool {
     let empty_builder = panic_message(|| {
         let _ = MainOptions::new().regressions("");
     });
-    let empty_main_with = panic_message(|| {
-        let _ = main_with(&[], 1.0, Some(""));
+    let empty_options = panic_message(|| {
+        let mut opts = MainOptions::new();
+        opts.regressions = Some(PathBuf::new());
+        let _ = main_with_options(&[], 1.0, &opts);
     });
     defaults.regressions.is_none()
         && !defaults.processes
@@ -108,7 +110,7 @@ fn main_options_contract(dir: String, processes: bool, timeout: f64) -> bool {
         && built.processes == processes
         && built.attempt_timeout == Some(timeout)
         && empty_builder.is_some_and(|m| m.contains("empty"))
-        && empty_main_with.is_some_and(|m| m.contains("empty"))
+        && empty_options.is_some_and(|m| m.contains("empty"))
 }
 
 #[minigun::prop(

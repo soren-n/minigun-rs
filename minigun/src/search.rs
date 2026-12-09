@@ -736,9 +736,6 @@ impl Search {
 /// or `filter`, or `Clone` of a drawn value): such a panic is not a
 /// failure of the law, and it propagates, with any recorder of an outer
 /// search restored.
-///
-/// One of the runner's internals, public for tools built on minigun:
-/// it may change in any 0.x release.
 pub fn find_counter_example<A, V>(
     rng: &mut Rng,
     law: impl Fn(A) -> V,

@@ -1002,18 +1002,27 @@ on `Stream`, renamed `FootprintsError` -> `FootprintError` and
 `changes`, added `#[must_use]` on core constructors, and enabled
 `docs.rs` `doc_cfg` feature badges.
 
-Remaining deliberate decisions to review before freezing `1.0.0`:
-- Runner internal functions (`find_counter_example`, `evaluate_property`,
-  `evaluate_recorded`, `property_rng`, `TimeBudget`, `PropertyPlan`,
-  `main_with`, `footprint::update`/`digest`, `changes::skeleton_digest`):
-  decide which to commit to as stable public API vs demote/remove.
-- Parameter order alignment between `generate::examples(gen, count, seed)`
-  and `specify::first_arguments(prop, seed, count)`.
-- Signature ergonomics: `combine`/`select` (`&impl Fn` vs `impl Fn`),
-  `MainOptions::regressions` vs `CheckOptions::regressions` path bounds,
-  and `MainOptions::attempt_timeout` (`f64` vs `Duration`).
-- Public 0.x optional dependencies (`rand_core 0.10`, `chrono 0.4`) and
-  removing `"may change in any 0.x release"` disclaimers.
+Completed pre-1.0 API freeze decisions (post-0.7.1, held before `1.0.0`
+for planned refactoring and optimization passes):
+- Committed the low-level runner/tooling API (`find_counter_example`,
+  `evaluate_property`, `evaluate_recorded`, `property_rng`, `TimeBudget`,
+  `PropertyPlan`, `footprint::*`, `changes::*`) as stable public API,
+  removed `"may change in any 0.x release"` disclaimers, and removed the
+  redundant `run::main_with` wrapper in favor of `run::main_with_options`.
+- Aligned `specify::first_arguments(prop, count, seed)` with
+  `generate::examples(generator, count, seed)`.
+- Relaxed `specify::combine` and `specify::select` to `impl Fn(...)`,
+  aligned `CheckOptions::regressions` to `impl AsRef<Path>`, and kept
+  `MainOptions::attempt_timeout` as `f64` (consistent with `run::main`
+  and `main!`).
+- Documented in `lib.rs` that optional ecosystem feature crates
+  (`rand_core`, `arbitrary`, `jiff`, `chrono`) follow upstream SemVer.
+
+Remaining before tagging `1.0.0`:
+- Dedicated refactoring pass and dedicated optimization pass (no further
+  breaking public API changes expected).
+- Remove crate-level `"before 1.0"` notes in `minigun/src/lib.rs` and
+  `README.md` when cutting `1.0.0`.
 
 ## Open questions (decide in their phase)
 

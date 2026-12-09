@@ -55,7 +55,7 @@ pub fn collect_outcomes() -> Result<Vec<Outcome>, SpecificationError> {
 pub fn first_examples() -> Result<Vec<Example>, SpecificationError> {
     let spec = spec();
     let first = specify::collect(&spec)[0];
-    specify::first_arguments(first, 42, 3)
+    specify::first_arguments(first, 3, 42)
 }
 
 fn main() {

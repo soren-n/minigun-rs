@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+Pre-1.0.0 API freeze polish (breaking 0.x changes ahead of 1.0.0):
+
+- Aligned `specify::first_arguments(prop, count, seed)` parameter order with
+  `generate::examples(generator, count, seed)`.
+- Removed the redundant `run::main_with` wrapper (use `run::main_with_options`
+  with `MainOptions`).
+- Relaxed `specify::combine` and `specify::select` to accept `impl Fn(...)`
+  directly (rather than `&impl Fn(...)`), and aligned
+  `CheckOptions::regressions` to accept `impl AsRef<Path>` matching
+  `MainOptions::regressions`.
+- Stabilized the low-level runner/tooling API docs (removing `"may change in
+  any 0.x release"` notices) and documented optional feature crate SemVer
+  policy (`rand_core`, `arbitrary`, `jiff`, `chrono`).
+
 ## 0.7.1 (2026-12-09)
 
 Macro ergonomics (`#[cfg(...)]` attributes on individual items in `main!`
