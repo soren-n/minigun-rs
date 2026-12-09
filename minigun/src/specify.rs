@@ -613,25 +613,9 @@ pub fn conj(specs: impl IntoIterator<Item = Spec>) -> Spec {
 /// ```
 #[macro_export]
 macro_rules! conj {
-    (@push $vec:ident; []) => {};
-    (@push $vec:ident; [$($attrs:tt)*] #[$meta:meta] $($rest:tt)*) => {
-        $crate::conj!(@push $vec; [$($attrs)* #[$meta]] $($rest)*);
+    ($($tokens:tt)*) => {
+        $crate::__conj!($crate; $($tokens)*)
     };
-    (@push $vec:ident; [$($attrs:tt)*] $spec:expr $(, $($rest:tt)*)?) => {
-        $($attrs)*
-        $vec.push($crate::specify::Spec::from($spec));
-        $crate::conj!(@push $vec; [] $($($rest)*)?);
-    };
-    () => {
-        $crate::specify::conj(::core::iter::empty::<$crate::specify::Spec>())
-    };
-    ($($tokens:tt)+) => {{
-        #[allow(unused_mut)]
-        let mut __minigun_specs =
-            ::std::vec::Vec::<$crate::specify::Spec>::new();
-        $crate::conj!(@push __minigun_specs; [] $($tokens)+);
-        $crate::specify::conj(__minigun_specs)
-    }};
 }
 
 /// The properties of a specification in evaluation order.

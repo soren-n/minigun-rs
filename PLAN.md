@@ -114,8 +114,8 @@ model:
    coverage test, the discard ratio, CLI flag names (long and short), and
    the JSON report schema, so any tool reading one reads the other. Flags
    that cannot apply are dropped, not renamed: `-d`/`--test-dir` (modules
-   are listed in `main!`), and `-f`/`--footprints`, `--changed`, `--since`
-   while change-based selection is deferred. APIs are idiomatic in
+   are listed in `main!`); `-f`/`--footprints`, `--changed`, and `--since`
+   were added in 0.6.0. APIs are idiomatic in
    each language, and features move across when they make sense. When a
    shared semantic changes in one, check the other.
 

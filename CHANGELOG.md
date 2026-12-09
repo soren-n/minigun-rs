@@ -3,7 +3,14 @@
 ## Unreleased
 
 - `minigun::main!` and `minigun::conj!` now accept attributes (such as
-  `#[cfg(feature = "...")]`) on individual module and specification items.
+  `#[cfg(feature = "...")]`) on individual module and specification items,
+  with `conj!` backed by an O(1)-depth proc macro (`minigun-macros`) so
+  large flat conjunctions never hit Rust's macro recursion limit.
+- `#[prop(..., runner = |fut| ...)]` and `runner = move |fut| ...` closure
+  runners on `async fn` properties now work with borrowed parameters
+  (`&str`, `&[T]`, `&T`) without lifetime-monomorphization errors.
+- Added mutation-killing unit tests for `fixture::copy_dir_contents`
+  `MAX_COPY_DEPTH` enforcement and `<f32 as Float>::trunc`.
 - Tightened `footprint::load` relative-path validation to reject backslashes
   and empty/`.`/`..` segments consistently across Unix and Windows, and
   tightened `changes::skeleton_digest` to return `None` when delimiters are

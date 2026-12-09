@@ -798,4 +798,35 @@ mod tests {
             let _ = remove_tree(&after);
         });
     }
+
+    #[test]
+    fn copy_dir_contents_rejects_nesting_past_max_depth() {
+        isolated("max-depth", |dir| {
+            let src = dir.join("src");
+            let dst = dir.join("dst");
+            fs::create_dir_all(src.join("child")).unwrap();
+            fs::create_dir_all(&dst).unwrap();
+            let mut ancestors = vec![fs::canonicalize(&src).unwrap()];
+            let err = super::copy_dir_contents(
+                &src,
+                &dst,
+                &mut ancestors,
+                super::MAX_COPY_DEPTH - 1,
+            )
+            .expect_err("crossing MAX_COPY_DEPTH must fail");
+            assert!(err.to_string().contains("nests directories past depth"));
+            let err_past = super::copy_dir_contents(
+                &src,
+                &dst,
+                &mut ancestors,
+                super::MAX_COPY_DEPTH + 1,
+            )
+            .expect_err("exceeding MAX_COPY_DEPTH must fail");
+            assert!(
+                err_past
+                    .to_string()
+                    .contains("nests directories past depth")
+            );
+        });
+    }
 }

@@ -175,6 +175,18 @@ fn property(
     }
 }
 
+/// Peel transparent `Expr::Group` / unattributed `Expr::Paren` wrappers (such
+/// as those introduced when forwarding `$r:expr` from `macro_rules!`).
+fn unwrap_expr(mut expr: Expr) -> Expr {
+    loop {
+        match expr {
+            Expr::Group(group) => expr = *group.expr,
+            Expr::Paren(paren) if paren.attrs.is_empty() => expr = *paren.expr,
+            other => return other,
+        }
+    }
+}
+
 /// The law closure (or bare function path for a single owned sync parameter).
 fn law_expr(
     name: &Ident,
@@ -186,15 +198,24 @@ fn law_expr(
 ) -> TokenStream {
     if is_async {
         if let Some((_, runner_expr)) = runner {
-            if matches!(runner_expr, Expr::Path(_)) {
-                quote_spanned! {runner_expr.span()=>
-                    |#pattern| #runner_expr(#name(#(#arguments),*))
+            match unwrap_expr(runner_expr) {
+                Expr::Path(path) => quote_spanned! {path.span()=>
+                    |#pattern| #path(#name(#(#arguments),*))
+                },
+                Expr::Closure(mut closure) => {
+                    let span = closure.span();
+                    let capture = closure.capture.take();
+                    quote_spanned! {span=>
+                        #capture |#pattern| {
+                            #[allow(clippy::redundant_closure_call)]
+                            (#closure)(#name(#(#arguments),*))
+                        }
+                    }
                 }
-            } else {
-                quote_spanned! {runner_expr.span()=> {
-                    let __minigun_runner = #runner_expr;
+                other => quote_spanned! {other.span()=> {
+                    let __minigun_runner = #other;
                     move |#pattern| __minigun_runner(#name(#(#arguments),*))
-                }}
+                }},
             }
         } else {
             quote!(|#pattern| ::minigun::block_on(#name(#(#arguments),*)))
@@ -631,15 +652,20 @@ mod tests {
         assert!(custom_path.contains("my_runner(f(&__minigun_argument_0))"));
 
         let custom_closure = expansion(
-            r#""d", runner = |fut| my_runner(fut)"#,
+            r#""d", runner = (move |fut| my_runner(fut))"#,
+            "async fn f(s: &str) -> bool { true }",
+        );
+        assert!(custom_closure.contains(
+            "move|__minigun_argument_0|{#[allow(clippy::redundant_closure_call)](|fut|my_runner(fut))(f(&__minigun_argument_0))}"
+        ));
+
+        let custom_expr = expansion(
+            r#""d", runner = make_runner()"#,
             "async fn f(x: u8) -> bool { true }",
         );
+        assert!(custom_expr.contains("let__minigun_runner=make_runner();"));
         assert!(
-            custom_closure.contains("let__minigun_runner=|fut|my_runner(fut);")
-        );
-        assert!(
-            custom_closure
-                .contains("__minigun_runner(f(__minigun_argument_0))")
+            custom_expr.contains("__minigun_runner(f(__minigun_argument_0))")
         );
     }
 }

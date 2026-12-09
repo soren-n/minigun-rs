@@ -6,8 +6,18 @@
 use proc_macro::TokenStream;
 use syn::{DeriveInput, ItemFn, parse_macro_input};
 
+mod conj;
 mod derive;
 mod prop;
+
+/// Implementation detail of `minigun::conj!`; do not call directly.
+#[doc(hidden)]
+#[proc_macro]
+pub fn __conj(input: TokenStream) -> TokenStream {
+    conj::expand(input.into())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
 
 /// Turns a law, written as a function of its arguments, into a function
 /// returning a `minigun::Spec`. Documented, with examples, as

@@ -357,13 +357,36 @@ async fn async_unit() {
     assert_eq!(v, 1);
 }
 
-#[prop("async result closure runner", x = int_range(0u8, 20), runner = |fut| block_on(fut))]
-async fn async_result_closure(x: u8, _: bool) -> Result<(), &'static str> {
-    if std::future::ready(x < 10).await {
+struct CustomRunner(u8);
+
+impl CustomRunner {
+    fn run<F: std::future::Future>(&self, fut: F) -> F::Output {
+        let _ = self.0;
+        block_on(fut)
+    }
+}
+
+#[prop(
+    "async result closure runner",
+    x = int_range(0u8, 20),
+    runner = |fut| CustomRunner(1).run(fut)
+)]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+async fn async_result_closure(x: &u8, _: bool) -> Result<(), &'static str> {
+    if std::future::ready(*x < 10).await {
         Ok(())
     } else {
         Err("too large")
     }
+}
+
+#[prop(
+    "async move closure runner with borrowed str",
+    s = words(),
+    runner = move |fut| CustomRunner(2).run(fut)
+)]
+async fn async_move_closure_borrowed(s: &str) -> bool {
+    std::future::ready(s.len() < 1000).await
 }
 
 #[allow(clippy::too_many_arguments, clippy::many_single_char_names)]
@@ -420,8 +443,17 @@ fn async_extra_and_twelve(seed: u64) -> bool {
         None,
     )
     .holds;
+    let move_ok = evaluate_property(
+        seed,
+        only(&async_move_closure_borrowed()),
+        false,
+        &Allowance::new(10),
+        None,
+    )
+    .holds;
     unit_ok
         && res_ok
+        && move_ok
         && twelve_ok
         && named(seed, &async_result_closure(), &["x", "_1"])
 }

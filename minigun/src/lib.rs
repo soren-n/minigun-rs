@@ -217,6 +217,9 @@ pub use specify::{
 #[doc(inline)]
 pub use minigun_macros::prop;
 
+#[doc(hidden)]
+pub use minigun_macros::__conj;
+
 /// Derives [`Generate`](trait@Generate) for a struct or enum: its
 /// default generator, drawn from its fields' generators.
 ///

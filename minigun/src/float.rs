@@ -211,5 +211,8 @@ mod tests {
         assert_eq!(f32::from_f64(2f64.powi(-149)), f32::SMALLEST_SUBNORMAL);
         assert_eq!(f64::SMALLEST_SUBNORMAL, 5e-324);
         assert_eq!(f32::SMALLEST_SUBNORMAL.to_f64(), 2f64.powi(-149));
+        assert_eq!(Float::trunc(3.75f32), 3.0f32);
+        assert_eq!(Float::trunc(-3.75f32), -3.0f32);
+        assert_eq!(Float::trunc(3.75f64), 3.0f64);
     }
 }
