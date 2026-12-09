@@ -62,7 +62,7 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::panic::{self, AssertUnwindSafe, PanicHookInfo};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -234,8 +234,11 @@ impl Coverage {
 /// The labels and requirements of a search's attempts.
 #[derive(Default)]
 struct Recorder {
-    /// The labels given on the current attempt.
-    given: BTreeSet<String>,
+    /// Pool of reusable label strings for the current attempt; the active
+    /// deduplicated set is `&given_pool[..given_len]`.
+    given_pool: Vec<String>,
+    /// Number of active labels recorded on the current attempt.
+    given_len: usize,
     /// Per label, the tested attempts that gave it.
     counts: BTreeMap<String, usize>,
     /// The requirements, in the order they were first made.
@@ -243,28 +246,73 @@ struct Recorder {
 }
 
 impl Recorder {
+    /// Record `name` on the current attempt, reusing pooled `String` storage.
+    fn give(&mut self, name: &str) {
+        if self.given_pool[..self.given_len]
+            .iter()
+            .any(|existing| existing == name)
+        {
+            return;
+        }
+        if let Some(slot) = self.given_pool.get_mut(self.given_len) {
+            slot.clear();
+            slot.push_str(name);
+        } else {
+            self.given_pool.push(name.to_string());
+        }
+        self.given_len += 1;
+    }
+
+    fn clear_given(&mut self) {
+        self.given_len = 0;
+    }
+
     /// Count the labels of the current attempt, which was tested.
     fn count(&mut self) {
-        for name in &self.given {
-            *self.counts.entry(name.clone()).or_insert(0) += 1;
+        for name in &self.given_pool[..self.given_len] {
+            if let Some(count) = self.counts.get_mut(name.as_str()) {
+                *count += 1;
+            } else {
+                self.counts.insert(name.clone(), 1);
+            }
+        }
+        self.given_len = 0;
+    }
+}
+
+/// Consolidated per-thread search state so each attempt pays only two TLS
+/// lookups instead of seven, and unlabeled no-panic attempts skip `RefCell`
+/// borrows completely.
+struct SearchTls {
+    /// Whether this thread is evaluating a law, so its panics are
+    /// captured instead of printed.
+    capturing: Cell<bool>,
+    /// Whether `captured` holds `Some(...)`.
+    has_captured: Cell<bool>,
+    /// Whether the active recorder has any labels recorded on the current
+    /// attempt.
+    has_given: Cell<bool>,
+    /// The location and message of the last panic captured on this thread.
+    captured: RefCell<Option<(String, String)>>,
+    /// The recorder of the attempt being evaluated on this thread; `None`
+    /// outside a search and while a counterexample is shrunk.
+    recorder: RefCell<Option<Recorder>>,
+}
+
+impl SearchTls {
+    const fn new() -> Self {
+        Self {
+            capturing: Cell::new(false),
+            has_captured: Cell::new(false),
+            has_given: Cell::new(false),
+            captured: RefCell::new(None),
+            recorder: RefCell::new(None),
         }
     }
 }
 
 thread_local! {
-    /// The recorder of the attempt being evaluated on this thread; `None`
-    /// outside a search and while a counterexample is shrunk.
-    static RECORDER: RefCell<Option<Recorder>> = const { RefCell::new(None) };
-}
-
-/// Apply `f` to this thread's recorder, if a search is recording.
-fn record(f: impl FnOnce(&mut Recorder)) {
-    // A thread being torn down has no search running.
-    let _ = RECORDER.try_with(|recorder| {
-        if let Some(recorder) = recorder.borrow_mut().as_mut() {
-            f(recorder);
-        }
-    });
+    static SEARCH_TLS: SearchTls = const { SearchTls::new() };
 }
 
 /// Installs a recorder for this thread while it lives, restoring the one
@@ -273,14 +321,21 @@ fn record(f: impl FnOnce(&mut Recorder)) {
 struct Recording {
     /// The recorder this one replaced, given back once.
     outer: Option<Recorder>,
+    /// Whether the outer recorder had active labels on its current attempt.
+    outer_has_given: bool,
     restored: bool,
 }
 
 impl Recording {
     fn start(recorder: Option<Recorder>) -> Recording {
-        let outer = RECORDER.with(|current| current.replace(recorder));
+        let (outer, outer_has_given) = SEARCH_TLS.with(|tls| {
+            let outer = tls.recorder.replace(recorder);
+            let outer_has_given = tls.has_given.replace(false);
+            (outer, outer_has_given)
+        });
         Recording {
             outer,
+            outer_has_given,
             restored: false,
         }
     }
@@ -295,7 +350,11 @@ impl Recording {
             return None;
         }
         let outer = self.outer.take();
-        RECORDER.with(|current| current.replace(outer))
+        let outer_has_given = self.outer_has_given;
+        SEARCH_TLS.with(|tls| {
+            tls.has_given.set(outer_has_given);
+            tls.recorder.replace(outer)
+        })
     }
 }
 
@@ -332,9 +391,11 @@ impl Drop for Recording {
 /// panic on such a thread is not the law's failure either, and prints
 /// through the default panic hook.
 pub fn label(name: &str) {
-    record(|recorder| {
-        if !recorder.given.contains(name) {
-            recorder.given.insert(name.to_string());
+    // A thread being torn down has no search running.
+    let _ = SEARCH_TLS.try_with(|tls| {
+        if let Some(recorder) = tls.recorder.borrow_mut().as_mut() {
+            recorder.give(name);
+            tls.has_given.set(true);
         }
     });
 }
@@ -374,21 +435,24 @@ pub fn cover(fraction: f64, condition: bool, name: &str) {
          must be given as a fraction"
     );
     let mut conflict = None;
-    record(|recorder| {
-        match recorder.coverage.iter().find(|made| made.name == name) {
-            // The requirement must be the one made before, exactly.
-            #[allow(clippy::float_cmp)]
-            Some(made) if made.fraction != fraction => {
-                conflict = Some(made.fraction);
+    let _ = SEARCH_TLS.try_with(|tls| {
+        if let Some(recorder) = tls.recorder.borrow_mut().as_mut() {
+            match recorder.coverage.iter().find(|made| made.name == name) {
+                // The requirement must be the one made before, exactly.
+                #[allow(clippy::float_cmp)]
+                Some(made) if made.fraction != fraction => {
+                    conflict = Some(made.fraction);
+                }
+                Some(_) => {}
+                None => recorder.coverage.push(Coverage {
+                    name: name.to_string(),
+                    fraction,
+                }),
             }
-            Some(_) => {}
-            None => recorder.coverage.push(Coverage {
-                name: name.to_string(),
-                fraction,
-            }),
-        }
-        if condition && conflict.is_none() {
-            recorder.given.insert(name.to_string());
+            if condition && conflict.is_none() {
+                recorder.give(name);
+                tls.has_given.set(true);
+            }
         }
     });
     if let Some(required) = conflict {
@@ -415,17 +479,6 @@ static HOOK: Mutex<HookState> = Mutex::new(HookState {
     users: 0,
     previous: None,
 });
-
-thread_local! {
-    /// Whether this thread is evaluating a law, so its panics are
-    /// captured instead of printed.
-    static CAPTURING: Cell<bool> = const { Cell::new(false) };
-
-    /// The location and message of the last panic captured on this
-    /// thread.
-    static CAPTURED: RefCell<Option<(String, String)>> =
-        const { RefCell::new(None) };
-}
 
 /// Keeps the capturing hook installed while it lives. The first guard
 /// installs it, chaining to the hook it replaces; the last one dropped
@@ -480,7 +533,10 @@ impl Drop for HookGuard {
 /// Record a panic raised while this thread evaluates a law; `false` when
 /// it is not evaluating one.
 fn capture(info: &PanicHookInfo<'_>) -> bool {
-    if !CAPTURING.with(Cell::get) {
+    let capturing = SEARCH_TLS
+        .try_with(|tls| tls.capturing.get())
+        .unwrap_or(false);
+    if !capturing {
         return false;
     }
     let location = info.location().map_or_else(String::new, |location| {
@@ -492,8 +548,10 @@ fn capture(info: &PanicHookInfo<'_>) -> bool {
         )
     });
     let message = payload_message(info.payload());
-    CAPTURED
-        .with(|captured| *captured.borrow_mut() = Some((location, message)));
+    let _ = SEARCH_TLS.try_with(|tls| {
+        *tls.captured.borrow_mut() = Some((location, message));
+        tls.has_captured.set(true);
+    });
     true
 }
 
@@ -515,31 +573,147 @@ enum Evaluation {
     Discarded,
 }
 
+#[cold]
+#[inline(never)]
+fn clear_given_cold(tls: &SearchTls) {
+    if let Some(recorder) = tls.recorder.borrow_mut().as_mut() {
+        recorder.clear_given();
+    }
+    tls.has_given.set(false);
+}
+
+#[cold]
+#[inline(never)]
+fn finish_given_cold(tls: &SearchTls, discarded: bool) {
+    if let Some(recorder) = tls.recorder.borrow_mut().as_mut() {
+        if discarded {
+            recorder.clear_given();
+        } else {
+            recorder.count();
+        }
+    }
+    tls.has_given.set(false);
+}
+
+#[cold]
+#[inline(never)]
+fn clear_captured_cold(tls: &SearchTls) {
+    *tls.captured.borrow_mut() = None;
+    tls.has_captured.set(false);
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::needless_pass_by_value)] // Keep Box drop out of the hot loop.
+fn finish_unwind_cold(
+    tls: &SearchTls,
+    payload: Box<dyn Any + Send>,
+    outer: Option<(String, String)>,
+    count_labels: bool,
+) -> Evaluation {
+    let captured = if tls.has_captured.get() || outer.is_some() {
+        tls.has_captured.set(outer.is_some());
+        tls.captured.replace(outer)
+    } else {
+        None
+    };
+    let discarded = payload.is::<Discard>();
+    if count_labels && tls.has_given.get() {
+        finish_given_cold(tls, discarded);
+    }
+    if discarded {
+        return Evaluation::Discarded;
+    }
+    let message = payload_message(payload.as_ref());
+    // The record is the unwinding panic's only when the messages
+    // agree: a panic the law caught itself may have left one
+    // behind before it unwound with a payload of its own.
+    let location = captured
+        .filter(|(_, recorded)| *recorded == message)
+        .map(|(location, _)| location);
+    Evaluation::Fails(Failure::Panic { location, message })
+}
+
+#[cold]
+#[inline(never)]
+fn evaluate_with_outer_captured<A, V: Verdict>(
+    tls: &SearchTls,
+    law: &impl Fn(A) -> V,
+    args: A,
+    count_labels: bool,
+) -> Evaluation {
+    let outer = tls.captured.borrow_mut().take();
+    tls.has_captured.set(false);
+    let was_capturing = tls.capturing.replace(true);
+    let result = panic::catch_unwind(AssertUnwindSafe(|| law(args).verdict()));
+    tls.capturing.set(was_capturing);
+    match result {
+        Ok(Ok(())) => {
+            tls.has_captured.set(outer.is_some());
+            *tls.captured.borrow_mut() = outer;
+            if count_labels && tls.has_given.get() {
+                finish_given_cold(tls, false);
+            }
+            Evaluation::Holds
+        }
+        Ok(Err(failure)) => {
+            tls.has_captured.set(outer.is_some());
+            *tls.captured.borrow_mut() = outer;
+            if count_labels && tls.has_given.get() {
+                finish_given_cold(tls, false);
+            }
+            Evaluation::Fails(failure)
+        }
+        Err(payload) => finish_unwind_cold(tls, payload, outer, count_labels),
+    }
+}
+
 /// Evaluate a law once, capturing a panic as a failure.
 ///
 /// The capture state is saved and restored around the call, so a law
 /// that itself runs a search (as minigun's self-tests do) keeps its own
 /// panics captured.
+#[inline]
 fn evaluate<A, V: Verdict>(law: &impl Fn(A) -> V, args: A) -> Evaluation {
-    let was_capturing = CAPTURING.with(|capturing| capturing.replace(true));
-    let outer = CAPTURED.with(|captured| captured.borrow_mut().take());
+    SEARCH_TLS.with(|tls| evaluate_with_tls(tls, law, args, false))
+}
+
+#[inline]
+fn evaluate_with_tls<A, V: Verdict>(
+    tls: &SearchTls,
+    law: &impl Fn(A) -> V,
+    args: A,
+    count_labels: bool,
+) -> Evaluation {
+    if count_labels && tls.has_given.get() {
+        clear_given_cold(tls);
+    }
+    if tls.has_captured.get() {
+        return evaluate_with_outer_captured(tls, law, args, count_labels);
+    }
+    let was_capturing = tls.capturing.replace(true);
     let result = panic::catch_unwind(AssertUnwindSafe(|| law(args).verdict()));
-    CAPTURING.with(|capturing| capturing.set(was_capturing));
-    let captured = CAPTURED.with(|captured| captured.replace(outer));
+    tls.capturing.set(was_capturing);
     match result {
-        Ok(Ok(())) => Evaluation::Holds,
-        Ok(Err(failure)) => Evaluation::Fails(failure),
-        Err(payload) if payload.is::<Discard>() => Evaluation::Discarded,
-        Err(payload) => {
-            let message = payload_message(payload.as_ref());
-            // The record is the unwinding panic's only when the messages
-            // agree: a panic the law caught itself may have left one
-            // behind before it unwound with a payload of its own.
-            let location = captured
-                .filter(|(_, recorded)| *recorded == message)
-                .map(|(location, _)| location);
-            Evaluation::Fails(Failure::Panic { location, message })
+        Ok(Ok(())) => {
+            if tls.has_captured.get() {
+                clear_captured_cold(tls);
+            }
+            if count_labels && tls.has_given.get() {
+                finish_given_cold(tls, false);
+            }
+            Evaluation::Holds
         }
+        Ok(Err(failure)) => {
+            if tls.has_captured.get() {
+                clear_captured_cold(tls);
+            }
+            if count_labels && tls.has_given.get() {
+                finish_given_cold(tls, false);
+            }
+            Evaluation::Fails(failure)
+        }
+        Err(payload) => finish_unwind_cold(tls, payload, None, count_labels),
     }
 }
 
@@ -817,7 +991,9 @@ where
     A: Clone + 'static,
     V: Verdict,
 {
-    let had_replays = !replays.is_empty();
+    if replays.is_empty() {
+        return (0, None);
+    }
     let _replaying = Recording::start(None);
     let mut replayed = 0;
     for (index, replay) in replays.into_iter().enumerate() {
@@ -849,7 +1025,7 @@ where
             }
         }
     }
-    if had_replays && let Some(progress) = progress {
+    if let Some(progress) = progress {
         progress(SearchEvent::ReplaysFinished { replayed });
     }
     (replayed, None)
@@ -888,70 +1064,67 @@ where
     let mut attempts = limit;
     let mut discards = 0;
     let pure = generator.is_pure();
-    for attempt in 0..limit {
-        if attempt - discards >= crate::budget::MINIMUM_BASELINE
-            && deadline.is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            attempts = attempt;
-            break;
-        }
-        let rng_state = if pure || hooks.progress.is_some() {
-            rng.state()
-        } else {
-            [0; 4]
-        };
-        if let Some(progress) = hooks.progress.as_deref_mut() {
-            progress(SearchEvent::TryingDraw {
-                attempt,
-                discards,
-                rng_state,
-            });
-        }
-        let (args, dissection) = if pure {
-            let Some(args) = generator.sample_head_pure(rng) else {
-                discards += 1;
-                continue;
-            };
-            (args, None)
-        } else {
-            let Some(dissection) = generator.sample(rng) else {
-                discards += 1;
-                continue;
-            };
-            let args = dissection.head.clone();
-            (args, Some(dissection))
-        };
-        if let Some(progress) = hooks.progress.as_deref_mut() {
-            progress(SearchEvent::RunningAttempt { attempt });
-        }
-        record(|recorder| recorder.given.clear());
-        let evaluation = evaluate(&law, args);
-        if !matches!(evaluation, Evaluation::Discarded) {
-            record(Recorder::count);
-        }
-        match evaluation {
-            Evaluation::Holds => {}
-            Evaluation::Discarded => discards += 1,
-            Evaluation::Fails(failure) => {
-                let dissection = match dissection {
-                    Some(d) => d,
-                    None => generator
-                        .sample(&mut Rng::from_state(rng_state))
-                        .expect(
-                            "pure generator redraw from saved state cannot discard",
-                        ),
-                };
-                attempts = attempt + 1;
-                failed = Some(FailedAttempt {
-                    dissection,
-                    attempt,
-                    failure,
-                    seed: None,
-                });
+    SEARCH_TLS.with(|tls| {
+        for attempt in 0..limit {
+            if attempt - discards >= crate::budget::MINIMUM_BASELINE
+                && deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                attempts = attempt;
                 break;
             }
+            let rng_state = if pure || hooks.progress.is_some() {
+                rng.state()
+            } else {
+                [0; 4]
+            };
+            if let Some(progress) = hooks.progress.as_deref_mut() {
+                progress(SearchEvent::TryingDraw {
+                    attempt,
+                    discards,
+                    rng_state,
+                });
+            }
+            let (args, dissection) = if pure {
+                let Some(args) = generator.sample_head_pure(rng) else {
+                    discards += 1;
+                    continue;
+                };
+                (args, None)
+            } else {
+                let Some(dissection) = generator.sample(rng) else {
+                    discards += 1;
+                    continue;
+                };
+                let args = dissection.head.clone();
+                (args, Some(dissection))
+            };
+            if let Some(progress) = hooks.progress.as_deref_mut() {
+                progress(SearchEvent::RunningAttempt { attempt });
+            }
+            match evaluate_with_tls(tls, &law, args, true) {
+                Evaluation::Holds => {}
+                Evaluation::Discarded => discards += 1,
+                Evaluation::Fails(failure) => {
+                    let dissection = match dissection {
+                        Some(d) => d,
+                        None => generator
+                            .sample(&mut Rng::from_state(rng_state))
+                            .expect(
+                                "pure generator redraw from saved state cannot discard",
+                            ),
+                    };
+                    attempts = attempt + 1;
+                    failed = Some(FailedAttempt {
+                        dissection,
+                        attempt,
+                        failure,
+                        seed: None,
+                    });
+                    break;
+                }
+            }
         }
-    }
+    });
     let recorder = recording
         .finish()
         .expect("the search's recorder is installed until finished");
