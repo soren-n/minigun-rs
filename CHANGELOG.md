@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.7.1 (2026-12-09)
+
+Macro ergonomics (`#[cfg(...)]` attributes on individual items in `main!`
+and O(1)-depth proc-macro `conj!`, plus closure `runner` support with
+borrowed parameters in `#[prop]`), tightened `footprint::load` and
+`changes::skeleton_digest` edge-case validation, and expanded self-test
+dogfooding (334 properties across 25 modules).
 
 - `minigun::main!` and `minigun::conj!` now accept attributes (such as
   `#[cfg(feature = "...")]`) on individual module and specification items,
