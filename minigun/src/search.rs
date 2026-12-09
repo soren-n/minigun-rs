@@ -2896,4 +2896,172 @@ mod tests {
         );
         assert!(!vecs(constant(1i32)).is_pure());
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn search_tls_nested_labels_cover_discards_and_panics_are_preserved() {
+        use super::{cover, label};
+
+        // 1. Duplicate labels, cover, and discards over random seeds.
+        crate::check_with_seed(
+            crate::prop(
+                "tls_labels_and_discards",
+                crate::generate::ints::<u64>(),
+                |seed| {
+                    let generator = int_range(0i32, 9);
+                    let mut expected_tested = 0usize;
+                    let mut expected_even = 0usize;
+                    let mut expected_discards = 0usize;
+                    let mut ref_rng = Rng::seed(seed);
+                    for _ in 0..40 {
+                        let x = generator.sample(&mut ref_rng).unwrap().head;
+                        if x == 7 {
+                            expected_discards += 1;
+                        } else {
+                            expected_tested += 1;
+                            if x % 2 == 0 {
+                                expected_even += 1;
+                            }
+                        }
+                    }
+
+                    let mut rng = Rng::seed(seed);
+                    let search = find_counter_example(
+                        &mut rng,
+                        |x: i32| {
+                            label("a");
+                            label("a");
+                            label("b");
+                            cover(0.1, x % 2 == 0, "even");
+                            cover(0.1, x % 2 == 0, "even");
+                            assume(x != 7);
+                            true
+                        },
+                        &generator,
+                        40,
+                        None,
+                        None,
+                        None,
+                    );
+                    if search.attempts != 40
+                        || search.discards != expected_discards
+                    {
+                        return false;
+                    }
+                    if search.labels.get("a").copied().unwrap_or(0)
+                        != expected_tested
+                        || search.labels.get("b").copied().unwrap_or(0)
+                            != expected_tested
+                        || search.labels.get("even").copied().unwrap_or(0)
+                            != expected_even
+                    {
+                        return false;
+                    }
+                    search.coverage.len() == 1
+                        && search.coverage[0].name == "even"
+                },
+            )
+            .attempts(25),
+            0x7150_C0DE,
+        );
+
+        // 2. Nested search: outer labels before AND after inner search (both
+        //    normal inner failure+shrink and inner generator unwind), plus
+        //    outer discard after inner search.
+        let outer = find_counter_example(
+            &mut Rng::seed(99),
+            |x: i32| {
+                label("outer_before");
+                if x % 3 == 0 {
+                    // Inner search finds a failing counterexample and shrinks it.
+                    let inner = find_counter_example(
+                        &mut Rng::seed(7),
+                        |y: i32| {
+                            label("inner");
+                            y < 3
+                        },
+                        &int_range(0i32, 10),
+                        30,
+                        None,
+                        None,
+                        None,
+                    );
+                    assert!(inner.counter_example.is_some());
+                    assert!(!inner.labels.contains_key("outer_before"));
+                    assert!(inner.labels.contains_key("inner"));
+                } else if x % 3 == 1 {
+                    // Inner search unwinds from a panicking generator.
+                    let bad_gen = int_range(0i32, 5)
+                        .map(|_: i32| -> i32 { panic!("gen boom") });
+                    let unwound = std::panic::catch_unwind(
+                        std::panic::AssertUnwindSafe(|| {
+                            let _ = find_counter_example(
+                                &mut Rng::seed(1),
+                                |_| true,
+                                &bad_gen,
+                                5,
+                                None,
+                                None,
+                                None,
+                            );
+                        }),
+                    );
+                    assert!(unwound.is_err());
+                }
+                if x == 5 {
+                    discard();
+                }
+                label("outer_after");
+                true
+            },
+            &int_range(0i32, 5),
+            30,
+            None,
+            None,
+            None,
+        );
+        let tested = outer.attempts - outer.discards;
+        assert_eq!(outer.labels.get("outer_before").copied(), Some(tested));
+        assert_eq!(outer.labels.get("outer_after").copied(), Some(tested));
+        assert!(!outer.labels.contains_key("inner"));
+
+        // 3. Swallowed inner panic vs escaping outer panic after nested search.
+        let panic_search = find_counter_example(
+            &mut Rng::seed(1),
+            |x: i32| {
+                let _ = std::panic::catch_unwind(|| panic!("swallowed"));
+                let _ = find_counter_example(
+                    &mut Rng::seed(2),
+                    |y: i32| {
+                        assert!(y < 2, "inner_panic");
+                        true
+                    },
+                    &int_range(0i32, 5),
+                    10,
+                    None,
+                    None,
+                    None,
+                );
+                assert!(x < 2, "outer_boom");
+                true
+            },
+            &int_range(0i32, 5),
+            30,
+            None,
+            None,
+            None,
+        );
+        let ce = panic_search.counter_example.expect("should fail");
+        assert!(
+            matches!(
+                ce.failure,
+                Failure::Panic {
+                    location: Some(_),
+                    ref message
+                } if message == "outer_boom"
+            ),
+            "unexpected failure: {:?}",
+            ce.failure
+        );
+    }
 }

@@ -748,6 +748,7 @@ fn bench_shrink(cfg: &Config) -> Vec<BenchResult> {
     out
 }
 
+#[allow(clippy::too_many_lines)]
 fn bench_attempts(cfg: &Config) -> Vec<BenchResult> {
     let mut out = Vec::new();
     let int_attempts = scale(20_000, cfg.quick);
@@ -820,6 +821,34 @@ fn bench_attempts(cfg: &Config) -> Vec<BenchResult> {
             let outcome = evaluate_property(
                 44,
                 &map_prop,
+                false,
+                &Allowance::new(limit),
+                None,
+            );
+            assert!(outcome.holds);
+            black_box(outcome.attempts);
+        },
+    ));
+
+    let labeled_attempts = scale(10_000, cfg.quick);
+    let labeled_prop =
+        prop("labeled int", int_range(-1_000i32, 1_000), |x: i32| {
+            minigun::label(if x < 0 { "neg" } else { "nonneg" });
+            minigun::cover(0.2, x % 2 == 0, "even");
+            x.checked_add(0) == Some(x)
+        });
+    out.push(measure(
+        "attempts",
+        "labeled",
+        "attempts/s",
+        labeled_attempts,
+        cfg.repeat,
+        None,
+        |n| {
+            let limit = usize::try_from(n).unwrap_or(usize::MAX);
+            let outcome = evaluate_property(
+                45,
+                &labeled_prop,
                 false,
                 &Allowance::new(limit),
                 None,
