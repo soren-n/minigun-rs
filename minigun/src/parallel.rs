@@ -17,7 +17,8 @@
 use std::collections::BTreeMap;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -58,11 +59,175 @@ struct Task {
     allowance: Allowance,
 }
 
-/// What a worker sends back: a counterexample found, or an outcome, the
-/// worker (now idle) and any temporary fixture paths the task created.
-enum Event {
+/// What a worker sends back to [`dispatch`]: a counterexample found, or a
+/// completed task's outcome, optional captured output, temporary fixture paths,
+/// and caller-specific metadata `D`.
+pub(crate) enum PoolEvent<D> {
     Found(usize, CounterExample),
-    Done(usize, usize, Outcome, Vec<PathBuf>),
+    Done {
+        index: usize,
+        worker: usize,
+        outcome: Box<Outcome>,
+        captured: Option<String>,
+        paths: Vec<PathBuf>,
+        extra: D,
+    },
+}
+
+/// Configuration for [`dispatch`].
+pub(crate) struct PoolConfig<'a> {
+    pub(crate) count: usize,
+    pub(crate) jobs: usize,
+    pub(crate) thread_prefix: &'a str,
+    pub(crate) cancelled: Option<Arc<AtomicBool>>,
+}
+
+/// Joins every worker thread and adopts any unread temporary fixture paths
+/// from the event channel on exit or unwind, so no worker outlives
+/// [`dispatch`] and no temporary path is leaked or removed while a worker
+/// still runs.
+struct Pool<T, D> {
+    cancelled: Option<Arc<AtomicBool>>,
+    workers: Vec<(mpsc::Sender<T>, thread::JoinHandle<()>)>,
+    events: mpsc::Receiver<PoolEvent<D>>,
+}
+
+impl<T, D> Drop for Pool<T, D> {
+    fn drop(&mut self) {
+        if let Some(cancelled) = &self.cancelled {
+            cancelled.store(true, Ordering::Relaxed);
+        }
+        // Drop all task senders first so idle workers leave their loop,
+        // then join every thread before draining any remaining Done
+        // events (all Sender clones are gone once every worker exits).
+        let handles: Vec<_> = self
+            .workers
+            .drain(..)
+            .map(|(_tasks, thread)| thread)
+            .collect();
+        for thread in handles {
+            // A worker panics only outside every catch, with its message
+            // already printed; its properties were all reported.
+            let _ = thread.join();
+        }
+        for event in self.events.try_iter() {
+            if let PoolEvent::Done { paths, .. } = event {
+                fixture::adopt(paths);
+            }
+        }
+    }
+}
+
+/// Drive `config.count` indexed tasks across up to `config.jobs` worker
+/// threads, reporting `start`, `found`, `captured_output`, and `outcome` to
+/// `sink` in strict index order while adopting every returned temporary fixture
+/// path into the caller's [`fixture::scope`] even on unwind.
+///
+/// # Panics
+///
+/// When `config.jobs` is zero, or a worker thread cannot be spawned.
+pub(crate) fn dispatch<T, D>(
+    config: &PoolConfig<'_>,
+    mut spawn_worker: impl FnMut(
+        usize,
+        mpsc::Receiver<T>,
+        mpsc::Sender<PoolEvent<D>>,
+    ) -> thread::JoinHandle<()>,
+    mut make_task: impl FnMut(usize) -> T,
+    mut on_done: impl FnMut(usize, D),
+    sink: &mut dyn Sink,
+) {
+    assert!(
+        config.jobs >= 1,
+        "{} evaluation needs a job, got jobs = 0",
+        config.thread_prefix
+    );
+    let count = config.count;
+    if count == 0 {
+        return;
+    }
+    let (sender, events) = mpsc::channel();
+    let mut pool = Pool {
+        cancelled: config.cancelled.clone(),
+        workers: Vec::new(),
+        events,
+    };
+    let mut idle = Vec::new();
+    for worker in 0..config.jobs.min(count) {
+        let (tasks, receiver) = mpsc::channel();
+        let thread = spawn_worker(worker, receiver, sender.clone());
+        pool.workers.push((tasks, thread));
+        idle.push(worker);
+    }
+    // The workers are taken in order, the first first. Only workers send
+    // events, so a worker that ended without its outcome is an error, not
+    // a wait forever.
+    idle.reverse();
+    drop(sender);
+
+    let mut outcomes: Vec<Option<(Outcome, Option<String>)>> =
+        vec![None; count];
+    let mut found: Vec<Option<CounterExample>> = vec![None; count];
+    let (mut next, mut head) = (0, 0);
+    let mut head_started = false;
+    while head < count {
+        // The head starts before it is sent, so its progress line is shown
+        // even when its law aborts the process at once.
+        if !head_started {
+            sink.start(head);
+            head_started = true;
+        }
+        while next < count {
+            let Some(worker) = idle.pop() else {
+                break;
+            };
+            let task = make_task(next);
+            pool.workers[worker]
+                .0
+                .send(task)
+                .expect("a worker takes tasks until they end");
+            next += 1;
+        }
+        // Report from the head of the order as far as the outcomes reach.
+        while head < count {
+            if !head_started {
+                sink.start(head);
+                head_started = true;
+            }
+            if let Some(example) = found[head].take() {
+                sink.found(head, &example);
+            }
+            let Some((outcome, captured)) = outcomes[head].take() else {
+                break;
+            };
+            if let Some(output) = captured {
+                sink.captured_output(head, output);
+            }
+            sink.outcome(head, outcome);
+            head += 1;
+            head_started = false;
+        }
+        if head == count {
+            break;
+        }
+        match pool.events.recv().expect("a worker sends each outcome") {
+            PoolEvent::Found(index, example) => found[index] = Some(example),
+            PoolEvent::Done {
+                index,
+                worker,
+                outcome,
+                captured,
+                paths,
+                extra,
+            } => {
+                fixture::adopt(paths);
+                on_done(index, extra);
+                outcomes[index] = Some((*outcome, captured));
+                idle.push(worker);
+            }
+        }
+    }
+    drop(pool);
 }
 
 /// The outcome of a property whose worker failed outside its law: its
@@ -93,7 +258,7 @@ fn run_task(
     seed: u64,
     task: &Task,
     spec: &Result<Spec, String>,
-    events: &mpsc::Sender<Event>,
+    events: &mpsc::Sender<PoolEvent<()>>,
 ) -> Outcome {
     let entry = &task.entry;
     let spec = match spec {
@@ -111,7 +276,7 @@ fn run_task(
     };
     let mut on_found = |example: &CounterExample| {
         // The receiver outlives every worker.
-        let _ = events.send(Event::Found(task.index, example.clone()));
+        let _ = events.send(PoolEvent::Found(task.index, example.clone()));
     };
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
         specify::evaluate_recorded(
@@ -141,7 +306,7 @@ fn work(
     worker: usize,
     root: &Path,
     tasks: &mpsc::Receiver<Task>,
-    events: &mpsc::Sender<Event>,
+    events: &mpsc::Sender<PoolEvent<()>>,
 ) {
     fixture::with_root(root, || {
         fixture::scope(|| {
@@ -156,8 +321,15 @@ fn work(
                     });
                 let outcome = run_task(seed, &task, spec, events);
                 let paths = fixture::detach();
-                if let Err(mpsc::SendError(Event::Done(_, _, _, paths))) =
-                    events.send(Event::Done(task.index, worker, outcome, paths))
+                if let Err(mpsc::SendError(PoolEvent::Done { paths, .. })) =
+                    events.send(PoolEvent::Done {
+                        index: task.index,
+                        worker,
+                        outcome: Box::new(outcome),
+                        captured: None,
+                        paths,
+                        extra: (),
+                    })
                 {
                     // The main thread dropped its receiver (e.g. unwinding);
                     // hand the paths back to this worker's own scope.
@@ -188,121 +360,35 @@ pub(crate) fn evaluate(
     finished: &mut dyn FnMut(&str),
     sink: &mut dyn Sink,
 ) {
-    /// Joins every worker thread and adopts any unread temporary fixture paths
-    /// from the event channel on exit or unwind, so no worker outlives
-    /// `evaluate` and no temporary path is leaked or removed while a worker
-    /// still runs.
-    struct Pool {
-        workers: Vec<(mpsc::Sender<Task>, thread::JoinHandle<()>)>,
-        events: mpsc::Receiver<Event>,
-    }
-    impl Drop for Pool {
-        fn drop(&mut self) {
-            // Drop all task senders first so idle workers leave their loop,
-            // then join every thread before draining any remaining Done
-            // events (all Sender clones are gone once every worker exits).
-            let handles: Vec<_> = self
-                .workers
-                .drain(..)
-                .map(|(_tasks, thread)| thread)
-                .collect();
-            for thread in handles {
-                // A worker panics only outside every catch, with its message
-                // already printed; its properties were all reported.
-                let _ = thread.join();
-            }
-            for event in self.events.try_iter() {
-                if let Event::Done(_, _, _, paths) = event {
-                    fixture::adopt(paths);
-                }
-            }
-        }
-    }
-
     assert!(jobs >= 1, "parallel evaluation needs a job, got jobs = 0");
-    let count = entries.len();
     let root = fixture::root();
-    let (sender, events) = mpsc::channel();
-    let mut pool = Pool {
-        workers: Vec::new(),
-        events,
-    };
-    let mut idle = Vec::new();
-    for worker in 0..jobs.min(count) {
-        let (tasks, receiver) = mpsc::channel();
-        let sender = sender.clone();
-        let root = root.clone();
-        let thread = thread::Builder::new()
-            .name(format!("minigun worker {}", worker + 1))
-            .spawn(move || work(seed, worker, &root, &receiver, &sender))
-            .unwrap_or_else(|error| {
-                panic!("cannot spawn a minigun worker: {error}")
-            });
-        pool.workers.push((tasks, thread));
-        idle.push(worker);
-    }
-    // The workers are taken in order, the first first. Only workers send
-    // events, so a worker that ended without its outcome is an error, not
-    // a wait forever.
-    idle.reverse();
-    drop(sender);
-    let mut outcomes: Vec<Option<Outcome>> = vec![None; count];
-    let mut found: Vec<Option<CounterExample>> = vec![None; count];
-    let (mut next, mut head) = (0, 0);
-    let mut head_started = false;
-    while head < count {
-        // The head starts before it is sent, so its progress line is shown
-        // even when its law aborts the process at once.
-        if !head_started {
-            sink.start(head);
-            head_started = true;
-        }
-        while next < count {
-            let Some(worker) = idle.pop() else {
-                break;
-            };
-            let entry = entries[next].clone();
-            let task = Task {
-                index: next,
+    dispatch(
+        &PoolConfig {
+            count: entries.len(),
+            jobs,
+            thread_prefix: "minigun worker",
+            cancelled: None,
+        },
+        |worker, receiver, sender| {
+            let root = root.clone();
+            thread::Builder::new()
+                .name(format!("minigun worker {}", worker + 1))
+                .spawn(move || work(seed, worker, &root, &receiver, &sender))
+                .unwrap_or_else(|error| {
+                    panic!("cannot spawn a minigun worker: {error}")
+                })
+        },
+        |index| {
+            let entry = entries[index].clone();
+            Task {
+                index,
                 allowance: allowance(&entry.desc),
                 entry,
-            };
-            pool.workers[worker]
-                .0
-                .send(task)
-                .expect("a worker takes tasks until they end");
-            next += 1;
-        }
-        // Report from the head of the order as far as the outcomes reach.
-        while head < count {
-            if !head_started {
-                sink.start(head);
-                head_started = true;
             }
-            if let Some(example) = found[head].take() {
-                sink.found(head, &example);
-            }
-            let Some(outcome) = outcomes[head].take() else {
-                break;
-            };
-            sink.outcome(head, outcome);
-            head += 1;
-            head_started = false;
-        }
-        if head == count {
-            break;
-        }
-        match pool.events.recv().expect("a worker sends each outcome") {
-            Event::Found(index, example) => found[index] = Some(example),
-            Event::Done(index, worker, outcome, paths) => {
-                fixture::adopt(paths);
-                finished(&entries[index].desc);
-                outcomes[index] = Some(outcome);
-                idle.push(worker);
-            }
-        }
-    }
-    drop(pool);
+        },
+        |index, ()| finished(&entries[index].desc),
+        sink,
+    );
 }
 
 #[cfg(test)]

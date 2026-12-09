@@ -19,11 +19,12 @@ use crate::search::{SearchEvent, ShrinkOutcome};
 use crate::specify::{self, Allowance, Prop, Spec};
 
 use super::protocol::{
-    self, Command, write_accepted_shrink, write_done, write_error, write_found,
-    write_node, write_preparing_shrink, write_replays_checked,
-    write_replays_finished, write_running_attempt, write_running_replay,
-    write_running_shrink, write_shrink_done, write_shrink_invalid,
-    write_temp_fixture, write_trying_draw, write_trying_replay,
+    self, Command, RunCommand, ShrinkCommand, write_accepted_shrink,
+    write_done, write_error, write_found, write_node, write_preparing_shrink,
+    write_replays_checked, write_replays_finished, write_running_attempt,
+    write_running_replay, write_running_shrink, write_shrink_done,
+    write_shrink_invalid, write_temp_fixture, write_trying_draw,
+    write_trying_replay,
 };
 use super::transport::{LineReader, ReadLine, Stream, decode_path};
 
@@ -87,12 +88,11 @@ pub(crate) fn run_worker(modules: &[Module], addr: &str) -> ExitCode {
                 } else {
                     path.to_path_buf()
                 };
-                let mut stream = hook_writer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let _ = write_temp_fixture(&mut *stream, &abs);
+                with_stream(&hook_writer, |stream| {
+                    let _ = write_temp_fixture(stream, &abs);
+                });
             },
-            || execute_command(modules, command, &writer),
+            || execute_command(modules, &command, &writer),
         );
     });
     let _ = io::stdout().flush();
@@ -100,43 +100,70 @@ pub(crate) fn run_worker(modules: &[Module], addr: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn send_event(writer: &Mutex<Stream>, event: &SearchEvent<'_>) {
+/// Lock the worker's IPC stream, recovering from mutex poisoning so frames
+/// continue to flow even if a prior hook panicked.
+fn with_stream<R>(
+    writer: &Mutex<Stream>,
+    f: impl FnOnce(&mut Stream) -> R,
+) -> R {
     let mut stream = writer
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = match *event {
-        SearchEvent::TryingReplay {
-            index,
-            replayed,
-            rng_state,
-        } => write_trying_replay(&mut *stream, index, replayed, rng_state),
-        SearchEvent::RunningReplay { index } => {
-            write_running_replay(&mut *stream, index)
+    f(&mut stream)
+}
+
+fn send_event(writer: &Mutex<Stream>, event: &SearchEvent<'_>) {
+    with_stream(writer, |stream| {
+        let _ = match *event {
+            SearchEvent::TryingReplay {
+                index,
+                replayed,
+                rng_state,
+            } => write_trying_replay(stream, index, replayed, rng_state),
+            SearchEvent::RunningReplay { index } => {
+                write_running_replay(stream, index)
+            }
+            SearchEvent::ReplaysFinished { replayed } => {
+                write_replays_finished(stream, replayed)
+            }
+            SearchEvent::TryingDraw {
+                attempt,
+                discards,
+                rng_state,
+            } => write_trying_draw(stream, attempt, discards, rng_state),
+            SearchEvent::RunningAttempt { attempt } => {
+                write_running_attempt(stream, attempt)
+            }
+            SearchEvent::PreparingShrink => write_preparing_shrink(stream),
+            SearchEvent::RunningShrink { index } => {
+                write_running_shrink(stream, index)
+            }
+            SearchEvent::AcceptedShrink {
+                index,
+                args,
+                arguments,
+                failure,
+            } => write_accepted_shrink(stream, index, args, arguments, failure),
+        };
+    });
+}
+
+fn resolve_prop<'a>(
+    modules: &[Module],
+    module_name: &str,
+    desc: &str,
+    storage: &'a mut Option<Spec>,
+    writer: &Mutex<Stream>,
+) -> Option<&'a Prop> {
+    match find_prop(modules, module_name, desc, storage) {
+        Ok(prop) => Some(prop),
+        Err(why) => {
+            with_stream(writer, |stream| {
+                let _ = write_error(stream, &why);
+            });
+            None
         }
-        SearchEvent::ReplaysFinished { replayed } => {
-            write_replays_finished(&mut *stream, replayed)
-        }
-        SearchEvent::TryingDraw {
-            attempt,
-            discards,
-            rng_state,
-        } => write_trying_draw(&mut *stream, attempt, discards, rng_state),
-        SearchEvent::RunningAttempt { attempt } => {
-            write_running_attempt(&mut *stream, attempt)
-        }
-        SearchEvent::PreparingShrink => write_preparing_shrink(&mut *stream),
-        SearchEvent::RunningShrink { index } => {
-            write_running_shrink(&mut *stream, index)
-        }
-        SearchEvent::AcceptedShrink {
-            index,
-            args,
-            arguments,
-            failure,
-        } => {
-            write_accepted_shrink(&mut *stream, index, args, arguments, failure)
-        }
-    };
+    }
 }
 
 fn find_prop<'a>(
@@ -165,96 +192,47 @@ fn find_prop<'a>(
 
 fn execute_command(
     modules: &[Module],
-    command: Command,
+    command: &Command,
     writer: &Mutex<Stream>,
 ) {
     match command {
-        Command::RunProperty {
-            module,
-            desc,
-            seed,
-            negated,
-            max_attempts,
-            deadline,
-            shrink_deadline,
-            recorded,
-        } => execute_run(
-            modules,
-            (&module, &desc),
-            (seed, negated, max_attempts),
-            (deadline, shrink_deadline),
-            &recorded,
-            writer,
-        ),
-        Command::Shrink {
-            module,
-            desc,
-            rng_state,
-            accepted_path,
-            start_index,
-            shrink_deadline,
-            expected_failure,
-        } => execute_shrink(
-            modules,
-            (&module, &desc),
-            rng_state,
-            (&accepted_path, start_index),
-            shrink_deadline,
-            &expected_failure,
-            writer,
-        ),
+        Command::RunProperty(run) => execute_run(modules, run, writer),
+        Command::Shrink(shrink) => execute_shrink(modules, shrink, writer),
     }
 }
 
-fn execute_run(
-    modules: &[Module],
-    (module, desc): (&str, &str),
-    (seed, negated, max_attempts): (u64, bool, usize),
-    (deadline, shrink_deadline): (
-        Option<std::time::Duration>,
-        Option<std::time::Duration>,
-    ),
-    recorded: &[specify::Recorded],
-    writer: &Mutex<Stream>,
-) {
+fn execute_run(modules: &[Module], run: &RunCommand, writer: &Mutex<Stream>) {
     let mut spec_slot = None;
-    let prop = match find_prop(modules, module, desc, &mut spec_slot) {
-        Ok(prop) => prop,
-        Err(why) => {
-            let mut stream = writer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = write_error(&mut *stream, &why);
-            return;
-        }
+    let Some(prop) =
+        resolve_prop(modules, &run.module, &run.desc, &mut spec_slot, writer)
+    else {
+        return;
     };
     let now = Instant::now();
     let allowance = Allowance {
-        max_attempts,
-        deadline: deadline.and_then(|d| now.checked_add(d)),
-        shrink_deadline: shrink_deadline.and_then(|d| now.checked_add(d)),
+        max_attempts: run.max_attempts,
+        deadline: run.deadline.and_then(|d| now.checked_add(d)),
+        shrink_deadline: run.shrink_deadline.and_then(|d| now.checked_add(d)),
     };
     let mut on_found = |example: &crate::search::CounterExample| {
-        let mut stream = writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = write_found(&mut *stream, example);
+        with_stream(writer, |stream| {
+            let _ = write_found(stream, example);
+        });
     };
     let mut on_replays_checked =
         |stale: &[specify::Recorded], valid: &[(u64, usize)]| {
-            let mut stream = writer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = write_replays_checked(&mut *stream, stale, valid);
+            with_stream(writer, |stream| {
+                let _ = write_replays_checked(stream, stale, valid);
+            });
         };
     let mut progress = |event: SearchEvent<'_>| send_event(writer, &event);
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         specify::evaluate_with_progress(
-            seed,
+            run.seed,
             prop,
-            negated,
+            run.negated,
             &allowance,
-            recorded,
+            &run.recorded,
             specify::EvalHooks {
                 on_found: Some(&mut on_found),
                 on_replays_checked: Some(&mut on_replays_checked),
@@ -262,58 +240,51 @@ fn execute_run(
             },
         )
     }));
-    let mut stream = writer
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match result {
+    with_stream(writer, |stream| match result {
         Ok(outcome) => {
-            let _ = write_done(&mut *stream, &outcome);
+            let _ = write_done(stream, &outcome);
         }
         Err(payload) => {
             let why = format!(
                 "it panicked outside its law: {}",
                 crate::search::payload_message(&*payload)
             );
-            let _ = write_error(&mut *stream, &why);
+            let _ = write_error(stream, &why);
         }
-    }
+    });
 }
 
 fn execute_shrink(
     modules: &[Module],
-    (module, desc): (&str, &str),
-    rng_state: [u64; 4],
-    (accepted_path, start_index): (&[usize], usize),
-    shrink_deadline: Option<std::time::Duration>,
-    expected_failure: &crate::search::Failure,
+    shrink: &ShrinkCommand,
     writer: &Mutex<Stream>,
 ) {
     let mut spec_slot = None;
-    let prop = match find_prop(modules, module, desc, &mut spec_slot) {
-        Ok(prop) => prop,
-        Err(why) => {
-            let mut stream = writer
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = write_error(&mut *stream, &why);
-            return;
-        }
+    let Some(prop) = resolve_prop(
+        modules,
+        &shrink.module,
+        &shrink.desc,
+        &mut spec_slot,
+        writer,
+    ) else {
+        return;
     };
-    let deadline = shrink_deadline.and_then(|d| Instant::now().checked_add(d));
+    let deadline = shrink
+        .shrink_deadline
+        .and_then(|d| Instant::now().checked_add(d));
     let mut on_node = |args: &str, arguments: &[crate::search::Argument]| {
-        let mut stream = writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let _ = write_node(&mut *stream, args, arguments);
+        with_stream(writer, |stream| {
+            let _ = write_node(stream, args, arguments);
+        });
     };
     let mut progress = |event: SearchEvent<'_>| send_event(writer, &event);
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
         prop.shrink_from(
             &crate::search::ShrinkRequest {
-                rng_state,
-                accepted_path,
-                start_index,
-                expected_failure,
+                rng_state: shrink.rng_state,
+                accepted_path: &shrink.accepted_path,
+                start_index: shrink.start_index,
+                expected_failure: &shrink.expected_failure,
                 deadline,
             },
             crate::search::ShrinkHooks {
@@ -322,22 +293,19 @@ fn execute_shrink(
             },
         )
     }));
-    let mut stream = writer
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match result {
+    with_stream(writer, |stream| match result {
         Ok(ShrinkOutcome::InvalidPath) => {
-            let _ = write_shrink_invalid(&mut *stream);
+            let _ = write_shrink_invalid(stream);
         }
         Ok(ShrinkOutcome::Finished { minimal, .. }) => {
-            let _ = write_shrink_done(&mut *stream, minimal);
+            let _ = write_shrink_done(stream, minimal);
         }
         Err(payload) => {
             let why = format!(
                 "it panicked while shrinking: {}",
                 crate::search::payload_message(&*payload)
             );
-            let _ = write_error(&mut *stream, &why);
+            let _ = write_error(stream, &why);
         }
-    }
+    });
 }

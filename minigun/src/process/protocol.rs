@@ -15,31 +15,39 @@ use crate::wire;
 
 use super::transport::{decode_path, encode_path};
 
+/// Payload of [`Command::RunProperty`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RunCommand {
+    pub(crate) module: String,
+    pub(crate) desc: String,
+    pub(crate) seed: u64,
+    pub(crate) negated: bool,
+    pub(crate) max_attempts: usize,
+    pub(crate) deadline: Option<Duration>,
+    pub(crate) shrink_deadline: Option<Duration>,
+    pub(crate) recorded: Vec<Recorded>,
+}
+
+/// Payload of [`Command::Shrink`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ShrinkCommand {
+    pub(crate) module: String,
+    pub(crate) desc: String,
+    pub(crate) rng_state: [u64; 4],
+    pub(crate) accepted_path: Vec<usize>,
+    pub(crate) start_index: usize,
+    pub(crate) shrink_deadline: Option<Duration>,
+    pub(crate) expected_failure: Failure,
+}
+
 /// Command sent from supervisor to a freshly spawned worker (one per worker).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Command {
     /// Evaluate a single property from scratch (with recorded replays).
-    RunProperty {
-        module: String,
-        desc: String,
-        seed: u64,
-        negated: bool,
-        max_attempts: usize,
-        deadline: Option<Duration>,
-        shrink_deadline: Option<Duration>,
-        recorded: Vec<Recorded>,
-    },
+    RunProperty(RunCommand),
     /// Resume shrinking from `accepted_path` in the dissection drawn by
     /// `rng_state`, skipping the first `start_index` children.
-    Shrink {
-        module: String,
-        desc: String,
-        rng_state: [u64; 4],
-        accepted_path: Vec<usize>,
-        start_index: usize,
-        shrink_deadline: Option<Duration>,
-        expected_failure: Failure,
-    },
+    Shrink(ShrinkCommand),
 }
 
 /// Event sent from worker to supervisor.
@@ -123,61 +131,49 @@ fn state_from_json(value: &Json) -> Result<[u64; 4], String> {
 /// Encode a [`Command`] as a single `\n`-terminated JSON line.
 pub(crate) fn encode_command(command: &Command) -> String {
     let json = match command {
-        Command::RunProperty {
-            module,
-            desc,
-            seed,
-            negated,
-            max_attempts,
-            deadline,
-            shrink_deadline,
-            recorded,
-        } => Json::Object(vec![
+        Command::RunProperty(run) => Json::Object(vec![
             ("cmd".into(), Json::Str("run".into())),
-            ("module".into(), Json::Str(module.clone())),
-            ("desc".into(), Json::Str(desc.clone())),
-            ("seed".into(), Json::Int(*seed)),
-            ("negated".into(), Json::Bool(*negated)),
-            ("max_attempts".into(), Json::count(*max_attempts)),
-            ("deadline".into(), opt_duration_to_json(*deadline)),
+            ("module".into(), Json::Str(run.module.clone())),
+            ("desc".into(), Json::Str(run.desc.clone())),
+            ("seed".into(), Json::Int(run.seed)),
+            ("negated".into(), Json::Bool(run.negated)),
+            ("max_attempts".into(), Json::count(run.max_attempts)),
+            ("deadline".into(), opt_duration_to_json(run.deadline)),
             (
                 "shrink_deadline".into(),
-                opt_duration_to_json(*shrink_deadline),
+                opt_duration_to_json(run.shrink_deadline),
             ),
             (
                 "recorded".into(),
                 Json::Array(
-                    recorded.iter().map(wire::recorded_to_json).collect(),
+                    run.recorded.iter().map(wire::recorded_to_json).collect(),
                 ),
             ),
         ]),
-        Command::Shrink {
-            module,
-            desc,
-            rng_state,
-            accepted_path,
-            start_index,
-            shrink_deadline,
-            expected_failure,
-        } => Json::Object(vec![
+        Command::Shrink(shrink) => Json::Object(vec![
             ("cmd".into(), Json::Str("shrink".into())),
-            ("module".into(), Json::Str(module.clone())),
-            ("desc".into(), Json::Str(desc.clone())),
-            ("rng_state".into(), state_to_json(*rng_state)),
+            ("module".into(), Json::Str(shrink.module.clone())),
+            ("desc".into(), Json::Str(shrink.desc.clone())),
+            ("rng_state".into(), state_to_json(shrink.rng_state)),
             (
                 "accepted_path".into(),
                 Json::Array(
-                    accepted_path.iter().copied().map(Json::count).collect(),
+                    shrink
+                        .accepted_path
+                        .iter()
+                        .copied()
+                        .map(Json::count)
+                        .collect(),
                 ),
             ),
-            ("start_index".into(), Json::count(*start_index)),
+            ("start_index".into(), Json::count(shrink.start_index)),
             (
                 "shrink_deadline".into(),
-                opt_duration_to_json(*shrink_deadline),
+                opt_duration_to_json(shrink.shrink_deadline),
             ),
             (
                 "expected_failure".into(),
-                wire::failure_to_json(expected_failure),
+                wire::failure_to_json(&shrink.expected_failure),
             ),
         ]),
     };
@@ -196,7 +192,7 @@ pub(crate) fn decode_command(line: &str) -> Result<Command, String> {
                 .iter()
                 .map(wire::recorded_from_json)
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(Command::RunProperty {
+            Ok(Command::RunProperty(RunCommand {
                 module: wire::as_str(wire::field(entries, "module")?)?.into(),
                 desc: wire::as_str(wire::field(entries, "desc")?)?.into(),
                 seed: wire::as_u64(wire::field(entries, "seed")?)?,
@@ -213,7 +209,7 @@ pub(crate) fn decode_command(line: &str) -> Result<Command, String> {
                     "shrink_deadline",
                 )?)?,
                 recorded,
-            })
+            }))
         }
         "shrink" => {
             let accepted_path =
@@ -221,7 +217,7 @@ pub(crate) fn decode_command(line: &str) -> Result<Command, String> {
                     .iter()
                     .map(wire::as_usize)
                     .collect::<Result<Vec<_>, _>>()?;
-            Ok(Command::Shrink {
+            Ok(Command::Shrink(ShrinkCommand {
                 module: wire::as_str(wire::field(entries, "module")?)?.into(),
                 desc: wire::as_str(wire::field(entries, "desc")?)?.into(),
                 rng_state: state_from_json(wire::field(entries, "rng_state")?)?,
@@ -238,7 +234,7 @@ pub(crate) fn decode_command(line: &str) -> Result<Command, String> {
                     entries,
                     "expected_failure",
                 )?)?,
-            })
+            }))
         }
         other => Err(format!("unknown command \"{other}\"")),
     }
@@ -630,7 +626,7 @@ mod tests {
 
     #[test]
     fn commands_round_trip() {
-        let run = Command::RunProperty {
+        let run = Command::RunProperty(super::RunCommand {
             module: "lists".into(),
             desc: "sorted\n\"quoted\"".into(),
             seed: u64::MAX,
@@ -643,12 +639,12 @@ mod tests {
                 3,
                 vec![("x".into(), "42".into())],
             )],
-        };
+        });
         let encoded = encode_command(&run);
         assert!(encoded.ends_with('\n'));
         assert_eq!(decode_command(encoded.trim_end_matches('\n')), Ok(run));
 
-        let shrink = Command::Shrink {
+        let shrink = Command::Shrink(super::ShrinkCommand {
             module: "crashes".into(),
             desc: "aborts".into(),
             rng_state: [0, 1, u64::MAX, 0xdead_beef_cafe_babe],
@@ -659,7 +655,7 @@ mod tests {
                 signal: Some(6),
                 code: None,
             },
-        };
+        });
         let encoded = encode_command(&shrink);
         assert_eq!(decode_command(encoded.trim_end_matches('\n')), Ok(shrink));
     }

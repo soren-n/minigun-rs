@@ -2074,12 +2074,14 @@ fn evaluate_modules(
             ProcessSummary::default()
         }
         WorkerMode::Processes => process::evaluate(
-            seed,
-            &module_names,
-            &entries,
-            jobs,
-            settings.attempt_timeout,
-            footprints,
+            process::ProcessConfig {
+                seed,
+                module_names: &module_names,
+                entries: &entries,
+                jobs,
+                attempt_timeout: settings.attempt_timeout,
+                footprints,
+            },
             &mut |desc| budget.borrow_mut().allowance(desc),
             &mut |desc| budget.borrow_mut().finished(desc),
             &mut sink,
