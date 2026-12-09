@@ -1088,6 +1088,122 @@ mod tests {
     }
 
     #[test]
+    fn skeleton_handles_item_delimiters_and_lexer_literals() {
+        // Const-generic `{ ... }` and `->` inside `<...>` on both `fn` and
+        // `impl`/`trait` must keep angle depth accurate.
+        assert_eq!(
+            skeleton_digest(
+                "impl<F: Fn(i32) -> i32, const N: usize> Foo<F, { N + 1 }> { \
+                 pub fn m<G: Fn() -> ()>() -> i32 { 1 } }"
+            ),
+            skeleton_digest(
+                "impl<F: Fn(i32) -> i32, const N: usize> Foo<F, { N + 1 }> { \
+                 pub fn m<G: Fn() -> ()>() -> i32 { 999 } }"
+            ),
+        );
+        // Changing the const-generic inside `impl<...>` alters the skeleton.
+        assert_ne!(
+            skeleton_digest(
+                "impl<const N: usize> Foo<{ N + 1 }> { pub fn m() { 1 } }"
+            ),
+            skeleton_digest(
+                "impl<const N: usize> Foo<{ N + 2 }> { pub fn m() { 1 } }"
+            ),
+        );
+        // Bodyless trait/extern declarations (`;`) vs default bodies (`{}`),
+        // followed by a subsequent item whose change must still be detected.
+        assert_eq!(
+            skeleton_digest(
+                "mod external; extern \"C\" { fn c_fn(x: i32); } \
+                 trait T<F: Fn() -> i32> { fn req(); fn def() -> i32 { 1 } }"
+            ),
+            skeleton_digest(
+                "mod external; extern \"C\" { fn c_fn(x: i32); } \
+                 trait T<F: Fn() -> i32> { fn req(); fn def() -> i32 { 2 } }"
+            ),
+        );
+        assert_ne!(
+            skeleton_digest(
+                "mod external; pub const K: i32 = 1; \
+                 trait T { fn req(); const C: i32 = 1; }"
+            ),
+            skeleton_digest(
+                "mod external; pub const K: i32 = 2; \
+                 trait T { fn req(); const C: i32 = 1; }"
+            ),
+        );
+        assert_ne!(
+            skeleton_digest("trait T { fn req(); const C: i32 = 1; }"),
+            skeleton_digest("trait T { fn req(); const C: i32 = 2; }"),
+        );
+        // Braced const expression inside `[...]` in a `fn` signature and `impl`
+        // header must be skipped intact rather than treated as the body `{`.
+        assert_eq!(
+            skeleton_digest(
+                "pub fn arr(x: [u8; { 1 + 2 }]) -> i32 { 1 } \
+                 impl Foo<[u8; { 1 + 2 }]> { pub fn m() -> i32 { 1 } }"
+            ),
+            skeleton_digest(
+                "pub fn arr(x: [u8; { 1 + 2 }]) -> i32 { 2 } \
+                 impl Foo<[u8; { 1 + 2 }]> { pub fn m() -> i32 { 2 } }"
+            ),
+        );
+        assert_ne!(
+            skeleton_digest("pub fn arr(x: [u8; { 1 + 2 }]) -> i32 { 1 }"),
+            skeleton_digest("pub fn arr(x: [u8; { 1 + 3 }]) -> i32 { 1 }"),
+        );
+        assert_ne!(
+            skeleton_digest(
+                "impl Foo<[u8; { 1 + 2 }]> { pub fn m() -> i32 { 1 } }"
+            ),
+            skeleton_digest(
+                "impl Foo<[u8; { 1 + 3 }]> { pub fn m() -> i32 { 1 } }"
+            ),
+        );
+        // Lexer coverage: byte/c/raw strings, escapes, byte chars, chars,
+        // lifetimes, raw idents, and unclosed literals/comments.
+        let lits_a = r##"
+            pub fn lex<'a>(x: &'a str) -> i32 {
+                let _s = "a\"b\\c";
+                let _bs = b"hi\"";
+                let _cs = c"hi";
+                let _br = br#"raw""#;
+                let _cr = cr#"c"#;
+                let _bc = b'x';
+                let _bce = b'\x41';
+                let _c = '\'';
+                let r#fn = 1;
+                r#fn + x.len() as i32
+            }
+        "##;
+        let lits_b = "pub fn lex<'a>(x: &'a str) -> i32 { 0 }";
+        assert_eq!(skeleton_digest(lits_a), skeleton_digest(lits_b));
+        assert_eq!(skeleton_digest("/* unclosed /* nested */"), None);
+        assert_eq!(skeleton_digest("pub const S: &str = \"unclosed;"), None);
+        assert_eq!(skeleton_digest("pub const B: u8 = b'x;"), None);
+        assert_eq!(skeleton_digest("pub const B: u8 = b'\\x41;"), None);
+    }
+
+    #[test]
+    fn skipped_dirs_match_between_changes_and_footprint() {
+        use std::path::Path;
+        for dir in crate::footprint::SKIPPED_DIRS {
+            assert!(
+                super::has_skipped_dir(Path::new(&format!("{dir}/file.rs"))),
+                "expected {dir} to be skipped"
+            );
+            assert!(
+                super::has_skipped_dir(Path::new(&format!(
+                    "nested/{dir}/file.rs"
+                ))),
+                "expected nested/{dir} to be skipped"
+            );
+        }
+        assert!(!super::has_skipped_dir(Path::new("src/target_file.rs")));
+        assert!(!super::has_skipped_dir(Path::new("src/lib.rs")));
+    }
+
+    #[test]
     fn listed_marks_every_file_module_level() {
         let root = temp_repo("listed");
         fs::create_dir_all(root.join("src")).unwrap();
