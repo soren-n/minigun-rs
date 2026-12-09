@@ -15,18 +15,6 @@ use crate::shrink::{self, Dissection, Product};
 /// Chance that [`options`] draws `None`, as minigun-py's `optional`.
 const NONE_CHANCE: f64 = 0.05;
 
-/// `dissection` with `None` offered after the alternatives of every
-/// node.
-fn with_none<T: Clone + 'static>(
-    dissection: Dissection<Option<T>>,
-) -> Dissection<Option<T>> {
-    let shrinks = dissection
-        .shrinks
-        .map(with_none)
-        .append(shrink::singleton(None));
-    Dissection::new(dissection.head, shrinks)
-}
-
 /// A generator of `Option`s: `None` with probability 5%, otherwise
 /// `Some` of a value from `generator`.
 ///
@@ -42,7 +30,7 @@ pub fn options<T: Clone + 'static>(
         if rng.probability() < NONE_CHANCE {
             return Some(shrink::singleton(None));
         }
-        Some(with_none(generator.sample(rng)?.map(Some)))
+        Some(shrink::option_some(generator.sample(rng)?))
     })
 }
 
@@ -57,11 +45,14 @@ pub fn results<T: Clone + 'static, E: Clone + 'static>(
     err: Generator<E>,
 ) -> Generator<Result<T, E>> {
     let cardinality = ok.cardinality() + err.cardinality();
+    let wrap_ok: std::rc::Rc<dyn Fn(T) -> Result<T, E>> = std::rc::Rc::new(Ok);
+    let wrap_err: std::rc::Rc<dyn Fn(E) -> Result<T, E>> =
+        std::rc::Rc::new(Err);
     Generator::new(cardinality, move |rng| {
         if rng.draw_bool() {
-            Some(ok.sample(rng)?.map(Ok))
+            Some(shrink::map_rc(ok.sample(rng)?, &wrap_ok))
         } else {
-            Some(err.sample(rng)?.map(Err))
+            Some(shrink::map_rc(err.sample(rng)?, &wrap_err))
         }
     })
 }
@@ -95,17 +86,19 @@ pub fn arrays<T: Clone + 'static, const N: usize>(
 ) -> Generator<[T; N]> {
     let exponent = Cardinality::finite(u64::try_from(N).unwrap_or(u64::MAX));
     let cardinality = generator.cardinality().pow(exponent);
-    Generator::new(cardinality, move |rng| {
-        let elements = (0..N)
-            .map(|_| generator.sample(rng))
-            .collect::<Option<Vec<_>>>()?;
-        Some(shrink::sequence(elements, N).map(|elements: Vec<T>| {
+    let to_array: std::rc::Rc<dyn Fn(Vec<T>) -> [T; N]> =
+        std::rc::Rc::new(|elements: Vec<T>| {
             // The sequence keeps N elements: no removals below N.
             let Ok(array) = <[T; N]>::try_from(elements) else {
                 unreachable!("a sequence of N elements keeps N")
             };
             array
-        }))
+        });
+    Generator::new(cardinality, move |rng| {
+        let elements = (0..N)
+            .map(|_| generator.sample(rng))
+            .collect::<Option<Vec<_>>>()?;
+        Some(shrink::map_rc(shrink::sequence(elements, N), &to_array))
     })
 }
 

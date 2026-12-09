@@ -26,7 +26,7 @@ use std::rc::Rc;
 
 use crate::float::Float;
 use crate::integer::Integer;
-use crate::stream::Stream;
+use crate::stream::{Source, Stream};
 
 /// A value together with a lazy stream of dissections of shrunk
 /// alternatives, ordered from most to least aggressive.
@@ -66,6 +66,20 @@ impl<T: 'static> Dissection<T> {
     }
 }
 
+struct MapDissectionSource<T, R> {
+    inner: Stream<Dissection<T>>,
+    func: Rc<dyn Fn(T) -> R>,
+}
+
+impl<T: 'static, R: 'static> Source<Dissection<R>>
+    for MapDissectionSource<T, R>
+{
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = Dissection<R>>> {
+        let func = Rc::clone(&self.func);
+        Box::new(self.inner.iter().map(move |child| map_rc(child, &func)))
+    }
+}
+
 pub(crate) fn map_rc<T: 'static, R: 'static>(
     dissection: Dissection<T>,
     func: &Rc<dyn Fn(T) -> R>,
@@ -74,12 +88,52 @@ pub(crate) fn map_rc<T: 'static, R: 'static>(
     if dissection.shrinks.is_known_empty() {
         return Dissection::new(head, Stream::empty());
     }
-    let child_func = Rc::clone(func);
     Dissection {
         head,
-        shrinks: dissection
-            .shrinks
-            .map(move |child| map_rc(child, &child_func)),
+        shrinks: Stream::from_source(Rc::new(MapDissectionSource {
+            inner: dissection.shrinks,
+            func: Rc::clone(func),
+        })),
+    }
+}
+
+/// The dissection of `Some(dissection)` with `None` offered as the last
+/// alternative of every node.
+pub(crate) fn option_some<T: 'static>(
+    dissection: Dissection<T>,
+) -> Dissection<Option<T>> {
+    if dissection.shrinks.is_known_empty() {
+        return Dissection::new(
+            Some(dissection.head),
+            Stream::inline([0; 3], option_none_only_iter::<T>),
+        );
+    }
+    Dissection::new(
+        Some(dissection.head),
+        Stream::from_source(Rc::new(OptionSomeSource {
+            inner: dissection.shrinks,
+        })),
+    )
+}
+
+fn option_none_only_iter<T: 'static>(
+    _data: [u64; 3],
+) -> Box<dyn Iterator<Item = Dissection<Option<T>>>> {
+    Box::new(std::iter::once(singleton(None)))
+}
+
+struct OptionSomeSource<T> {
+    inner: Stream<Dissection<T>>,
+}
+
+impl<T: 'static> Source<Dissection<Option<T>>> for OptionSomeSource<T> {
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = Dissection<Option<T>>>> {
+        Box::new(
+            self.inner
+                .iter()
+                .map(option_some)
+                .chain(std::iter::once(singleton(None))),
+        )
     }
 }
 
@@ -136,6 +190,23 @@ pub(crate) fn filter_rc<T: 'static>(
     Some(restrict(dissection, Rc::clone(predicate)))
 }
 
+struct RestrictSource<T> {
+    inner: Stream<Dissection<T>>,
+    predicate: Rc<dyn Fn(&T) -> bool>,
+}
+
+impl<T: 'static> Source<Dissection<T>> for RestrictSource<T> {
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = Dissection<T>>> {
+        Box::new(self.inner.iter().filter_map(move |child| {
+            if (self.predicate)(&child.head) {
+                Some(restrict(child, Rc::clone(&self.predicate)))
+            } else {
+                None
+            }
+        }))
+    }
+}
+
 fn restrict<T: 'static>(
     node: Dissection<T>,
     predicate: Rc<dyn Fn(&T) -> bool>,
@@ -143,13 +214,12 @@ fn restrict<T: 'static>(
     if node.shrinks.is_known_empty() {
         return node;
     }
-    let keep = Rc::clone(&predicate);
     Dissection {
         head: node.head,
-        shrinks: node
-            .shrinks
-            .filter(move |child| keep(&child.head))
-            .map(move |child| restrict(child, Rc::clone(&predicate))),
+        shrinks: Stream::from_source(Rc::new(RestrictSource {
+            inner: node.shrinks,
+            predicate,
+        })),
     }
 }
 
@@ -165,7 +235,27 @@ pub fn unfold<T: Clone + 'static>(
     value: T,
     trimmers: &[Trimmer<T>],
 ) -> Dissection<T> {
+    if trimmers.is_empty() {
+        return singleton(value);
+    }
     unfold_rc(value, trimmers.into())
+}
+
+struct UnfoldSource<T> {
+    value: T,
+    trimmers: Rc<[Trimmer<T>]>,
+}
+
+impl<T: Clone + 'static> Source<Dissection<T>> for UnfoldSource<T> {
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = Dissection<T>>> {
+        let len = self.trimmers.len();
+        let children = Rc::clone(&self.trimmers);
+        Box::new(
+            (0..len)
+                .flat_map(move |index| self.trimmers[index](&self.value).iter())
+                .map(move |shrunk| unfold_rc(shrunk, Rc::clone(&children))),
+        )
+    }
 }
 
 fn unfold_rc<T: Clone + 'static>(
@@ -173,14 +263,10 @@ fn unfold_rc<T: Clone + 'static>(
     trimmers: Rc<[Trimmer<T>]>,
 ) -> Dissection<T> {
     let parent = value.clone();
-    let shrinks = Stream::new(move || {
-        let parent = parent.clone();
-        let trims = Rc::clone(&trimmers);
-        let children = Rc::clone(&trimmers);
-        (0..trims.len())
-            .flat_map(move |index| trims[index](&parent).iter())
-            .map(move |shrunk| unfold_rc(shrunk, Rc::clone(&children)))
-    });
+    let shrinks = Stream::from_source(Rc::new(UnfoldSource {
+        value: parent,
+        trimmers,
+    }));
     Dissection::new(value, shrinks)
 }
 
@@ -654,6 +740,47 @@ fn string_inline_iter(
     })
 }
 
+struct StringSource {
+    text: String,
+    min_length: usize,
+}
+
+impl Source<Dissection<String>> for StringSource {
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = Dissection<String>>> {
+        let min_length = self.min_length;
+        if self.text.is_ascii() {
+            let len = self.text.len();
+            let removable = len.saturating_sub(min_length);
+            return Box::new(chunk_removals(len, removable).map(
+                move |(start, end)| {
+                    let mut shrunk = String::with_capacity(len - (end - start));
+                    shrunk.push_str(&self.text[..start]);
+                    shrunk.push_str(&self.text[end..]);
+                    string(shrunk, min_length)
+                },
+            ));
+        }
+        let mut offsets: Vec<usize> =
+            self.text.char_indices().map(|(i, _)| i).collect();
+        let char_count = offsets.len();
+        offsets.push(self.text.len());
+        let removable = char_count.saturating_sub(min_length);
+        let total_bytes = self.text.len();
+        Box::new(chunk_removals(char_count, removable).map(
+            move |(start, end)| {
+                let start_byte = offsets[start];
+                let end_byte = offsets[end];
+                let mut shrunk = String::with_capacity(
+                    total_bytes - (end_byte - start_byte),
+                );
+                shrunk.push_str(&self.text[..start_byte]);
+                shrunk.push_str(&self.text[end_byte..]);
+                string(shrunk, min_length)
+            },
+        ))
+    }
+}
+
 /// The dissection of a string that shrinks by removing chunks of
 /// characters, largest first, while at least `min_length` characters
 /// remain; characters themselves do not shrink. Positions count
@@ -682,17 +809,123 @@ pub fn string(value: String, min_length: usize) -> Dissection<String> {
             Stream::inline(data, string_inline_iter),
         );
     }
-    let parent: Rc<str> = Rc::from(value.as_str());
-    let shrinks = Stream::new(move || {
-        let chars: Rc<[char]> = parent.chars().collect();
-        let removable = chars.len().saturating_sub(min_length);
-        chunk_removals(chars.len(), removable).map(move |(start, end)| {
-            let shrunk: String =
-                chars[..start].iter().chain(&chars[end..]).collect();
-            string(shrunk, min_length)
-        })
-    });
+    let text = value.clone();
+    let shrinks =
+        Stream::from_source(Rc::new(StringSource { text, min_length }));
     Dissection::new(value, shrinks)
+}
+
+struct SequenceSource<T> {
+    elements: Vec<Dissection<T>>,
+    min_length: usize,
+}
+
+/// Lazy removal child: defers cloning the shortened `Vec<Dissection<T>>` until
+/// the candidate actually fails and its shrinks are entered.
+struct RemovedSequenceSource<T> {
+    parent: Rc<SequenceSource<T>>,
+    start: usize,
+    end: usize,
+}
+
+impl<T: Clone + 'static> Source<Dissection<Vec<T>>>
+    for RemovedSequenceSource<T>
+{
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = Dissection<Vec<T>>>> {
+        let len = self.parent.elements.len() - (self.end - self.start);
+        let mut shorter = Vec::with_capacity(len);
+        shorter.extend_from_slice(&self.parent.elements[..self.start]);
+        shorter.extend_from_slice(&self.parent.elements[self.end..]);
+        Rc::new(SequenceSource {
+            elements: shorter,
+            min_length: self.parent.min_length,
+        })
+        .iter()
+    }
+}
+
+/// Lazy element-replacement child: defers cloning `Vec<Dissection<T>>` until
+/// the candidate fails and its shrinks are entered.
+struct ReplacedSequenceSource<T> {
+    parent: Rc<SequenceSource<T>>,
+    index: usize,
+    child: Dissection<T>,
+}
+
+impl<T: Clone + 'static> Source<Dissection<Vec<T>>>
+    for ReplacedSequenceSource<T>
+{
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = Dissection<Vec<T>>>> {
+        let mut replaced = self.parent.elements.clone();
+        replaced[self.index] = self.child.clone();
+        Rc::new(SequenceSource {
+            elements: replaced,
+            min_length: self.parent.min_length,
+        })
+        .iter()
+    }
+}
+
+impl<T: Clone + 'static> Source<Dissection<Vec<T>>> for SequenceSource<T> {
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = Dissection<Vec<T>>>> {
+        let length = self.elements.len();
+        let min_length = self.min_length;
+        let removable = length.saturating_sub(min_length);
+        let removing = Rc::clone(&self);
+        let removals =
+            chunk_removals(length, removable).map(move |(start, end)| {
+                let new_len = length - (end - start);
+                let mut head = Vec::with_capacity(new_len);
+                let mut all_empty = new_len <= min_length;
+                for elem in &removing.elements[..start] {
+                    head.push(elem.head.clone());
+                    all_empty &= elem.shrinks.is_known_empty();
+                }
+                for elem in &removing.elements[end..] {
+                    head.push(elem.head.clone());
+                    all_empty &= elem.shrinks.is_known_empty();
+                }
+                let shrinks = if all_empty {
+                    Stream::empty()
+                } else {
+                    Stream::from_source(Rc::new(RemovedSequenceSource {
+                        parent: Rc::clone(&removing),
+                        start,
+                        end,
+                    }))
+                };
+                Dissection::new(head, shrinks)
+            });
+        let replacing = self;
+        let replacements = (0..length).flat_map(move |index| {
+            let children = replacing.elements[index].shrinks.iter();
+            let current = Rc::clone(&replacing);
+            children.map(move |child| {
+                let mut head = Vec::with_capacity(length);
+                let mut all_empty = length <= min_length;
+                for (i, elem) in current.elements.iter().enumerate() {
+                    if i == index {
+                        head.push(child.head.clone());
+                        all_empty &= child.shrinks.is_known_empty();
+                    } else {
+                        head.push(elem.head.clone());
+                        all_empty &= elem.shrinks.is_known_empty();
+                    }
+                }
+                let shrinks = if all_empty {
+                    Stream::empty()
+                } else {
+                    Stream::from_source(Rc::new(ReplacedSequenceSource {
+                        parent: Rc::clone(&current),
+                        index,
+                        child,
+                    }))
+                };
+                Dissection::new(head, shrinks)
+            })
+        });
+        Box::new(removals.chain(replacements))
+    }
 }
 
 /// The dissection of a vector from the dissections of its elements.
@@ -722,46 +955,105 @@ pub fn sequence<T: Clone + 'static>(
         let head = elements.into_iter().map(|e| e.head).collect();
         return Dissection::new(head, Stream::empty());
     }
-    sequence_node(Rc::new(elements), min_length)
-}
-
-fn sequence_node<T: Clone + 'static>(
-    elements: Rc<Vec<Dissection<T>>>,
-    min_length: usize,
-) -> Dissection<Vec<T>> {
     let head = elements
         .iter()
         .map(|element| element.head.clone())
         .collect();
-    if elements.len() <= min_length
-        && elements.iter().all(|e| e.shrinks.is_known_empty())
-    {
-        return Dissection::new(head, Stream::empty());
+    Dissection::new(
+        head,
+        Stream::from_source(Rc::new(SequenceSource {
+            elements,
+            min_length,
+        })),
+    )
+}
+
+struct BraidVecSource<T> {
+    elements: Vec<Dissection<T>>,
+}
+
+struct ReplacedBraidVecSource<T> {
+    parent: Rc<BraidVecSource<T>>,
+    index: usize,
+    child: Dissection<T>,
+}
+
+impl<T: Clone + 'static> Source<Dissection<Vec<T>>>
+    for ReplacedBraidVecSource<T>
+{
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = Dissection<Vec<T>>>> {
+        let mut replaced = self.parent.elements.clone();
+        replaced[self.index] = self.child.clone();
+        Rc::new(BraidVecSource { elements: replaced }).iter()
     }
-    let shrinks = Stream::new(move || {
-        let length = elements.len();
-        let removable = length.saturating_sub(min_length);
-        let removing = Rc::clone(&elements);
-        let removals =
-            chunk_removals(length, removable).map(move |(start, end)| {
-                let mut shorter = Vec::with_capacity(length - (end - start));
-                shorter.extend_from_slice(&removing[..start]);
-                shorter.extend_from_slice(&removing[end..]);
-                sequence_node(Rc::new(shorter), min_length)
-            });
-        let replacing = Rc::clone(&elements);
-        let replacements = (0..length).flat_map(move |index| {
-            let children = replacing[index].shrinks.iter();
-            let current = Rc::clone(&replacing);
-            children.map(move |child| {
-                let mut replaced = (*current).clone();
-                replaced[index] = child;
-                sequence_node(Rc::new(replaced), min_length)
-            })
-        });
-        removals.chain(replacements)
-    });
-    Dissection::new(head, shrinks)
+}
+
+type DissectionIter<T> = Box<dyn Iterator<Item = Dissection<T>>>;
+
+struct BraidVecIter<T> {
+    source: Rc<BraidVecSource<T>>,
+    initialized: bool,
+    active: Vec<(usize, DissectionIter<T>)>,
+    turn: usize,
+}
+
+impl<T: Clone + 'static> Iterator for BraidVecIter<T> {
+    type Item = Dissection<Vec<T>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if !self.initialized {
+            self.initialized = true;
+            self.active.reserve(self.source.elements.len());
+            for (index, elem) in self.source.elements.iter().enumerate() {
+                if !elem.shrinks.is_known_empty() {
+                    self.active.push((index, elem.shrinks.iter()));
+                }
+            }
+        }
+        while !self.active.is_empty() {
+            if self.turn >= self.active.len() {
+                self.turn = 0;
+            }
+            let (dim, ref mut iter) = self.active[self.turn];
+            if let Some(child) = iter.next() {
+                self.turn += 1;
+                let mut head = Vec::with_capacity(self.source.elements.len());
+                let mut all_empty = true;
+                for (i, elem) in self.source.elements.iter().enumerate() {
+                    if i == dim {
+                        head.push(child.head.clone());
+                        all_empty &= child.shrinks.is_known_empty();
+                    } else {
+                        head.push(elem.head.clone());
+                        all_empty &= elem.shrinks.is_known_empty();
+                    }
+                }
+                let shrinks = if all_empty {
+                    Stream::empty()
+                } else {
+                    Stream::from_source(Rc::new(ReplacedBraidVecSource {
+                        parent: Rc::clone(&self.source),
+                        index: dim,
+                        child,
+                    }))
+                };
+                return Some(Dissection::new(head, shrinks));
+            }
+            drop(self.active.remove(self.turn));
+        }
+        None
+    }
+}
+
+impl<T: Clone + 'static> Source<Dissection<Vec<T>>> for BraidVecSource<T> {
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = Dissection<Vec<T>>>> {
+        Box::new(BraidVecIter {
+            source: self,
+            initialized: false,
+            active: Vec::new(),
+            turn: 0,
+        })
+    }
 }
 
 /// The dissection of a vector from the dissections of its elements,
@@ -784,31 +1076,18 @@ fn sequence_node<T: Clone + 'static>(
 pub fn braid<T: Clone + 'static>(
     elements: Vec<Dissection<T>>,
 ) -> Dissection<Vec<T>> {
-    braid_node(&Rc::new(elements))
-}
-
-fn braid_node<T: Clone + 'static>(
-    elements: &Rc<Vec<Dissection<T>>>,
-) -> Dissection<Vec<T>> {
+    if elements.iter().all(|e| e.shrinks.is_known_empty()) {
+        let head = elements.into_iter().map(|e| e.head).collect();
+        return Dissection::new(head, Stream::empty());
+    }
     let head = elements
         .iter()
         .map(|element| element.head.clone())
         .collect();
-    let dimensions = (0..elements.len())
-        .map(|index| {
-            let current = Rc::clone(elements);
-            Stream::new(move || {
-                let children = current[index].shrinks.iter();
-                let current = Rc::clone(&current);
-                children.map(move |child| {
-                    let mut replaced = (*current).clone();
-                    replaced[index] = child;
-                    braid_node(&Rc::new(replaced))
-                })
-            })
-        })
-        .collect();
-    Dissection::new(head, Stream::braid(dimensions))
+    Dissection::new(
+        head,
+        Stream::from_source(Rc::new(BraidVecSource { elements })),
+    )
 }
 
 mod sealed {
@@ -875,13 +1154,10 @@ enum Weave {
     Braid,
 }
 
-impl Weave {
-    fn apply<T: 'static>(self, dimensions: Vec<Stream<T>>) -> Stream<T> {
-        match self {
-            Weave::Concat => Stream::concat(dimensions),
-            Weave::Braid => Stream::braid(dimensions),
-        }
-    }
+/// Single-`Rc` shrink source for tuples of dissections.
+struct TupleSource<P> {
+    tuple: P,
+    weave: Weave,
 }
 
 macro_rules! product_impls {
@@ -892,11 +1168,128 @@ macro_rules! product_impls {
             type Output = ($($T,)+);
 
             fn tuple(self) -> Dissection<Self::Output> {
-                combine_tuple(Rc::new(self), Weave::Concat)
+                combine_tuple(self, Weave::Concat)
             }
 
             fn product(self) -> Dissection<Self::Output> {
-                combine_tuple(Rc::new(self), Weave::Braid)
+                combine_tuple(self, Weave::Braid)
+            }
+        }
+
+        impl<$($T: Clone + 'static),+> Source<Dissection<($($T,)+)>>
+            for TupleSource<($(Dissection<$T>,)+)>
+        {
+            fn iter(
+                self: Rc<Self>,
+            ) -> Box<dyn Iterator<Item = Dissection<($($T,)+)>>> {
+                const N: usize = 0 $(+ { let _ = $index; 1 })+;
+
+                enum DimIter<$($T),+> {
+                    $($T(Box<dyn Iterator<Item = Dissection<$T>>>),)+
+                }
+
+                struct ConcatIter<$($T: Clone + 'static),+> {
+                    source: Rc<TupleSource<($(Dissection<$T>,)+)>>,
+                    next_dim: usize,
+                    current: Option<DimIter<$($T),+>>,
+                }
+
+                impl<$($T: Clone + 'static),+> Iterator for ConcatIter<$($T),+> {
+                    type Item = Dissection<($($T,)+)>;
+
+                    fn next(&mut self) -> Option<Self::Item> {
+                        loop {
+                            if let Some(current) = self.current.as_mut() {
+                                let next_item = match current {
+                                    $(DimIter::$T(iter) => iter.next().map(|child| {
+                                        let mut replaced = self.source.tuple.clone();
+                                        replaced.$index = child;
+                                        combine_tuple(replaced, Weave::Concat)
+                                    }),)+
+                                };
+                                if let Some(item) = next_item {
+                                    return Some(item);
+                                }
+                                self.current = None;
+                            }
+                            match self.next_dim {
+                                $($index => {
+                                    self.next_dim += 1;
+                                    if !self.source.tuple.$index.shrinks.is_known_empty() {
+                                        self.current = Some(DimIter::$T(
+                                            self.source.tuple.$index.shrinks.iter(),
+                                        ));
+                                    }
+                                })+
+                                _ => return None,
+                            }
+                        }
+                    }
+                }
+
+                struct BraidIter<$($T: Clone + 'static),+> {
+                    source: Rc<TupleSource<($(Dissection<$T>,)+)>>,
+                    initialized: bool,
+                    active: [Option<DimIter<$($T),+>>; N],
+                    len: usize,
+                    turn: usize,
+                }
+
+                impl<$($T: Clone + 'static),+> Iterator for BraidIter<$($T),+> {
+                    type Item = Dissection<($($T,)+)>;
+
+                    fn next(&mut self) -> Option<Self::Item> {
+                        if !self.initialized {
+                            self.initialized = true;
+                            $(
+                                if !self.source.tuple.$index.shrinks.is_known_empty() {
+                                    self.active[self.len] = Some(DimIter::$T(
+                                        self.source.tuple.$index.shrinks.iter(),
+                                    ));
+                                    self.len += 1;
+                                }
+                            )+
+                        }
+                        while self.len > 0 {
+                            if self.turn >= self.len {
+                                self.turn = 0;
+                            }
+                            let next_item = match self.active[self.turn].as_mut() {
+                                $(Some(DimIter::$T(iter)) => iter.next().map(|child| {
+                                    let mut replaced = self.source.tuple.clone();
+                                    replaced.$index = child;
+                                    combine_tuple(replaced, Weave::Braid)
+                                }),)+
+                                None => unreachable!(),
+                            };
+                            if let Some(item) = next_item {
+                                self.turn += 1;
+                                return Some(item);
+                            }
+                            for i in self.turn..self.len - 1 {
+                                self.active[i] = self.active[i + 1].take();
+                            }
+                            self.active[self.len - 1] = None;
+                            self.len -= 1;
+                        }
+                        None
+                    }
+                }
+
+                match self.weave {
+                    Weave::Concat => Box::new(ConcatIter {
+                        source: self,
+                        next_dim: 0,
+                        current: None,
+                    }),
+                    Weave::Braid => Box::new(BraidIter {
+                        source: self,
+                        initialized: false,
+                        active: [const { None }; N],
+                        len: 0,
+                        turn: 0,
+                    }),
+                }
             }
         }
 
@@ -904,27 +1297,17 @@ macro_rules! product_impls {
             type Output = ($($T,)+);
 
             fn combine(
-                current: Rc<Self>,
+                tuple: Self,
                 weave: Weave,
             ) -> Dissection<Self::Output> {
-                let head = ($(current.$index.head.clone(),)+);
-                let dimensions = vec![$({
-                    if current.$index.shrinks.is_known_empty() {
-                        Stream::empty()
-                    } else {
-                        let current = Rc::clone(&current);
-                        Stream::new(move || {
-                            let children = current.$index.shrinks.iter();
-                            let current = Rc::clone(&current);
-                            children.map(move |child| {
-                                let mut replaced = (*current).clone();
-                                replaced.$index = child;
-                                combine_tuple(Rc::new(replaced), weave)
-                            })
-                        })
-                    }
-                }),+];
-                Dissection::new(head, weave.apply(dimensions))
+                if $(tuple.$index.shrinks.is_known_empty())&&+ {
+                    return Dissection::new(($(tuple.$index.head,)+), Stream::empty());
+                }
+                let head = ($(tuple.$index.head.clone(),)+);
+                Dissection::new(
+                    head,
+                    Stream::from_source(Rc::new(TupleSource { tuple, weave })),
+                )
             }
         }
     )+};
@@ -934,14 +1317,14 @@ macro_rules! product_impls {
 trait CombineTuple: Clone + Sized + 'static {
     type Output: 'static;
 
-    fn combine(current: Rc<Self>, weave: Weave) -> Dissection<Self::Output>;
+    fn combine(tuple: Self, weave: Weave) -> Dissection<Self::Output>;
 }
 
 fn combine_tuple<P: CombineTuple>(
-    current: Rc<P>,
+    tuple: P,
     weave: Weave,
 ) -> Dissection<P::Output> {
-    P::combine(current, weave)
+    P::combine(tuple, weave)
 }
 
 product_impls! {

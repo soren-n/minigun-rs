@@ -25,7 +25,142 @@
 use std::fmt;
 use std::rc::Rc;
 
-type Iterate<T> = Rc<dyn Fn() -> Box<dyn Iterator<Item = T>>>;
+/// Internal iterator factory stored inside a shared [`Stream`].
+///
+/// Using a trait object with a `self: Rc<Self>` receiver lets combinators hold
+/// their state directly in one `Rc` allocation instead of wrapping an inner
+/// `Rc` inside a closure `Rc`.
+pub(crate) trait Source<T> {
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = T>>;
+}
+
+struct FnSource<F>(F);
+
+impl<T: 'static, I: Iterator<Item = T> + 'static, F: Fn() -> I + 'static>
+    Source<T> for FnSource<F>
+{
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = T>> {
+        Box::new((self.0)())
+    }
+}
+
+struct SingletonSource<T>(T);
+
+impl<T: Clone + 'static> Source<T> for SingletonSource<T> {
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = T>> {
+        Box::new(std::iter::once(self.0.clone()))
+    }
+}
+
+struct ConstantSource<T>(T);
+
+impl<T: Clone + 'static> Source<T> for ConstantSource<T> {
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = T>> {
+        Box::new(std::iter::repeat(self.0.clone()))
+    }
+}
+
+struct VecSource<T>(Vec<T>);
+
+impl<T: Clone + 'static> Source<T> for VecSource<T> {
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = T>> {
+        let len = self.0.len();
+        Box::new((0..len).map(move |index| self.0[index].clone()))
+    }
+}
+
+struct UnfoldSource<S, F> {
+    init: S,
+    step: F,
+}
+
+impl<T: 'static, S: Clone + 'static, F: Fn(S) -> Option<(T, S)> + 'static>
+    Source<T> for UnfoldSource<S, F>
+{
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = T>> {
+        let mut state = Some(self.init.clone());
+        Box::new(std::iter::from_fn(move || {
+            let (value, next) = (self.step)(state.take()?)?;
+            state = Some(next);
+            Some(value)
+        }))
+    }
+}
+
+struct MapSource<T, F> {
+    source: Stream<T>,
+    func: F,
+}
+
+impl<T: 'static, R: 'static, F: Fn(T) -> R + 'static> Source<R>
+    for MapSource<T, F>
+{
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = R>> {
+        Box::new(self.source.iter().map(move |value| (self.func)(value)))
+    }
+}
+
+struct FilterSource<T, F> {
+    source: Stream<T>,
+    predicate: F,
+}
+
+impl<T: 'static, F: Fn(&T) -> bool + 'static> Source<T> for FilterSource<T, F> {
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = T>> {
+        Box::new(
+            self.source
+                .iter()
+                .filter(move |value| (self.predicate)(value)),
+        )
+    }
+}
+
+struct PrependSource<T> {
+    value: T,
+    source: Stream<T>,
+}
+
+impl<T: Clone + 'static> Source<T> for PrependSource<T> {
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = T>> {
+        Box::new(std::iter::once(self.value.clone()).chain(self.source.iter()))
+    }
+}
+
+struct AppendSource<T> {
+    source: Stream<T>,
+    value: T,
+}
+
+impl<T: Clone + 'static> Source<T> for AppendSource<T> {
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = T>> {
+        Box::new(
+            self.source
+                .iter()
+                .chain(std::iter::once(self.value.clone())),
+        )
+    }
+}
+
+struct ConcatSource<T>(Vec<Stream<T>>);
+
+impl<T: 'static> Source<T> for ConcatSource<T> {
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = T>> {
+        let len = self.0.len();
+        Box::new((0..len).flat_map(move |index| self.0[index].iter()))
+    }
+}
+
+struct BraidSource<T>(Vec<Stream<T>>);
+
+impl<T: 'static> Source<T> for BraidSource<T> {
+    fn iter(self: Rc<Self>) -> Box<dyn Iterator<Item = T>> {
+        Box::new(Braid {
+            streams: Some(self),
+            iterators: Vec::new(),
+            index: 0,
+        })
+    }
+}
 
 /// Internal representation of a [`Stream`].
 ///
@@ -38,7 +173,7 @@ enum Repr<T> {
         data: [u64; 3],
         make: fn([u64; 3]) -> Box<dyn Iterator<Item = T>>,
     },
-    Shared(Iterate<T>),
+    Shared(Rc<dyn Source<T>>),
 }
 
 /// A lazy, re-traversable sequence of values of type `T`.
@@ -58,7 +193,7 @@ impl<T> Clone for Stream<T> {
                     data: *data,
                     make: *make,
                 },
-                Repr::Shared(iterate) => Repr::Shared(Rc::clone(iterate)),
+                Repr::Shared(source) => Repr::Shared(Rc::clone(source)),
             },
         }
     }
@@ -77,7 +212,7 @@ impl<T: 'static> Stream<T> {
         I: Iterator<Item = T> + 'static,
     {
         Stream {
-            repr: Repr::Shared(Rc::new(move || Box::new(iterate()))),
+            repr: Repr::Shared(Rc::new(FnSource(iterate))),
         }
     }
 
@@ -89,6 +224,13 @@ impl<T: 'static> Stream<T> {
     ) -> Stream<T> {
         Stream {
             repr: Repr::Inline { data, make },
+        }
+    }
+
+    /// A stream backed by a single shared [`Source`] allocation.
+    pub(crate) fn from_source(source: Rc<dyn Source<T>>) -> Stream<T> {
+        Stream {
+            repr: Repr::Shared(source),
         }
     }
 
@@ -108,7 +250,7 @@ impl<T: 'static> Stream<T> {
     where
         T: Clone,
     {
-        Stream::new(move || std::iter::once(value.clone()))
+        Stream::from_source(Rc::new(SingletonSource(value)))
     }
 
     /// An infinite stream repeating one value.
@@ -116,7 +258,7 @@ impl<T: 'static> Stream<T> {
     where
         T: Clone,
     {
-        Stream::new(move || std::iter::repeat(value.clone()))
+        Stream::from_source(Rc::new(ConstantSource(value)))
     }
 
     /// A stream over the items of a vector, in order.
@@ -128,11 +270,7 @@ impl<T: 'static> Stream<T> {
         if items.is_empty() {
             return Stream::empty();
         }
-        let items: Rc<[T]> = items.into();
-        Stream::new(move || {
-            let items = Rc::clone(&items);
-            (0..items.len()).map(move |index| items[index].clone())
-        })
+        Stream::from_source(Rc::new(VecSource(items)))
     }
 
     /// A stream unfolded from a step function over a state: `step`
@@ -141,16 +279,7 @@ impl<T: 'static> Stream<T> {
         init: S,
         step: impl Fn(S) -> Option<(T, S)> + 'static,
     ) -> Stream<T> {
-        let step = Rc::new(step);
-        Stream::new(move || {
-            let step = Rc::clone(&step);
-            let mut state = Some(init.clone());
-            std::iter::from_fn(move || {
-                let (value, next) = step(state.take()?)?;
-                state = Some(next);
-                Some(value)
-            })
-        })
+        Stream::from_source(Rc::new(UnfoldSource { init, step }))
     }
 
     /// A fresh iterator over the stream's values.
@@ -158,7 +287,7 @@ impl<T: 'static> Stream<T> {
         match &self.repr {
             Repr::Empty => Box::new(std::iter::empty()),
             Repr::Inline { data, make } => make(*data),
-            Repr::Shared(iterate) => iterate(),
+            Repr::Shared(source) => Rc::clone(source).iter(),
         }
     }
 
@@ -177,12 +306,10 @@ impl<T: 'static> Stream<T> {
         if self.is_known_empty() {
             return Stream::empty();
         }
-        let source = self.clone();
-        let func = Rc::new(func);
-        Stream::new(move || {
-            let func = Rc::clone(&func);
-            source.iter().map(move |value| func(value))
-        })
+        Stream::from_source(Rc::new(MapSource {
+            source: self.clone(),
+            func,
+        }))
     }
 
     /// The values that satisfy `predicate`.
@@ -194,12 +321,10 @@ impl<T: 'static> Stream<T> {
         if self.is_known_empty() {
             return Stream::empty();
         }
-        let source = self.clone();
-        let predicate = Rc::new(predicate);
-        Stream::new(move || {
-            let predicate = Rc::clone(&predicate);
-            source.iter().filter(move |value| predicate(value))
-        })
+        Stream::from_source(Rc::new(FilterSource {
+            source: self.clone(),
+            predicate,
+        }))
     }
 
     /// `value`, followed by the values of this stream.
@@ -211,8 +336,10 @@ impl<T: 'static> Stream<T> {
         if self.is_known_empty() {
             return Stream::singleton(value);
         }
-        let source = self.clone();
-        Stream::new(move || std::iter::once(value.clone()).chain(source.iter()))
+        Stream::from_source(Rc::new(PrependSource {
+            value,
+            source: self.clone(),
+        }))
     }
 
     /// The values of this stream, followed by `value`.
@@ -224,8 +351,10 @@ impl<T: 'static> Stream<T> {
         if self.is_known_empty() {
             return Stream::singleton(value);
         }
-        let source = self.clone();
-        Stream::new(move || source.iter().chain(std::iter::once(value.clone())))
+        Stream::from_source(Rc::new(AppendSource {
+            source: self.clone(),
+            value,
+        }))
     }
 
     /// The values of each stream in turn.
@@ -240,11 +369,7 @@ impl<T: 'static> Stream<T> {
         {
             return only;
         }
-        let streams: Rc<[Stream<T>]> = streams.into();
-        Stream::new(move || {
-            let streams = Rc::clone(&streams);
-            (0..streams.len()).flat_map(move |index| streams[index].iter())
-        })
+        Stream::from_source(Rc::new(ConcatSource(streams)))
     }
 
     /// The values of several streams interleaved round-robin: the first
@@ -261,12 +386,7 @@ impl<T: 'static> Stream<T> {
         {
             return only;
         }
-        let streams: Rc<[Stream<T>]> = streams.into();
-        Stream::new(move || Braid {
-            streams: Some(Rc::clone(&streams)),
-            iterators: Vec::new(),
-            index: 0,
-        })
+        Stream::from_source(Rc::new(BraidSource(streams)))
     }
 }
 
@@ -297,7 +417,7 @@ impl<T: 'static> IntoIterator for &Stream<T> {
 /// The iterator of [`Stream::braid`].
 struct Braid<T> {
     /// The streams, until the first `next` makes their iterators.
-    streams: Option<Rc<[Stream<T>]>>,
+    streams: Option<Rc<BraidSource<T>>>,
     iterators: Vec<Box<dyn Iterator<Item = T>>>,
     /// The iterator whose turn it is.
     index: usize,
@@ -308,7 +428,7 @@ impl<T: 'static> Iterator for Braid<T> {
 
     fn next(&mut self) -> Option<T> {
         if let Some(streams) = self.streams.take() {
-            self.iterators = streams.iter().map(Stream::iter).collect();
+            self.iterators = streams.0.iter().map(Stream::iter).collect();
         }
         while !self.iterators.is_empty() {
             if self.index >= self.iterators.len() {
